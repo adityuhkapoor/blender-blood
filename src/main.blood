@@ -1,0 +1,100 @@
+namespace blender_blood
+
+priv fn env_is_one(name: str) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        return v == "1"
+    }
+    false
+}
+
+priv fn write_out_quiet(s: str) -> i32 needs { std.sys.Stdio } {
+    let ok = try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok { 0i32 } else { 1i32 }
+}
+
+priv fn run_info() -> i32
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Process, blender_blood.sys_native.NativeSys }
+{
+    let plat = blender_blood.sys_native.platform_name(blender_blood.sys_native.platform())
+    let arch = if blender_blood.sys_native.is_arm64() { "arm64" } else { "other" }
+    let cpus = blender_blood.sys_native.cpu_count()
+    let real_bin = blender_blood.sys_native.discover_real_blender() ?? "not found"
+    let self_bin = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "unknown" }
+    let ver = blender_blood.cli.VERSION
+    let repo = blender_blood.cli.REPO_URL
+
+    let msg = "blender-blood v$ver (Blood 0.0.24)\n"
+    msg.push("repo: $repo\n")
+    msg.push("binary: $self_bin\n")
+    msg.push("platform: $plat/$arch (cpus=$cpus)\n")
+    msg.push("upstream_blender: $real_bin\n")
+    msg.push("formats: glb, gltf, obj+mtl, stl (bin/ascii), ply (bin/ascii), fbx (binary 7.x), blend (raw/gzip/zstd + SDNA)\n")
+    msg.push("features: inspect, audit (--max-tris), convert, decimate (QEM), lod, render (PBR+shadow+SSAO), turntable, safe execv fallback\n")
+    write_out_quiet(msg)
+}
+
+priv fn dispatch(args: Vec<str>) -> i32
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, blender_blood.sys_native.NativeSys }
+{
+    let passthrough = env_is_one("BLENDER_BLOOD_PASSTHROUGH")
+    let mode = blender_blood.cli.plan_dispatch(args, passthrough)
+
+    match mode {
+        blender_blood.cli.DispatchMode.ShowVersion => {
+            let ver = blender_blood.cli.VERSION
+            write_out_quiet("blender-blood $ver (Blood 0.0.24 native 3D pipeline)\n")
+        }
+        blender_blood.cli.DispatchMode.ShowHelp => {
+            write_out_quiet(blender_blood.cli.help_text())
+        }
+        blender_blood.cli.DispatchMode.NativeInfo => {
+            run_info()
+        }
+        blender_blood.cli.DispatchMode.BlendBackgroundInspect(blend_path) => {
+            blender_blood.cli.run_inspect_or_audit(["inspect", blend_path])
+        }
+        blender_blood.cli.DispatchMode.NativeSubcmd => {
+            let cmd = args[0u64]
+            if cmd == "inspect" || cmd == "audit" {
+                blender_blood.cli.run_inspect_or_audit(args)
+            } else if cmd == "convert" {
+                blender_blood.cli.run_convert(args)
+            } else if cmd == "decimate" {
+                blender_blood.cli.run_decimate(args)
+            } else if cmd == "lod" {
+                blender_blood.cli.run_lod(args)
+            } else if cmd == "render" {
+                blender_blood.cli.run_render_or_turntable(args, false)
+            } else if cmd == "turntable" {
+                blender_blood.cli.run_render_or_turntable(args, true)
+            } else if cmd == "demo" {
+                blender_blood.cli.run_demo(args)
+            } else {
+                write_out_quiet(blender_blood.cli.help_text())
+            }
+        }
+        blender_blood.cli.DispatchMode.FallbackUpstream => {
+            // Side-effect-safe pre-run execv fallback to upstream Blender.
+            if blender_blood.sys_native.discover_real_blender() is .Some(real_bin) {
+                return blender_blood.sys_native.exec_in_place(real_bin, args)
+            }
+            std.sys.Stdio.eprintln("blender-blood: upstream Blender not found for fallback (set BLENDER_BLOOD_REAL_BIN)")
+            127i32
+        }
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host, blender_blood.sys_native.NativeSys } {
+        let args = std.os.args()
+        let code = dispatch(args)
+        if code != 0i32 {
+            std.sys.Process.exit(code.to_u8())
+        }
+    }
+}

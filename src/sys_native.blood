@@ -1,0 +1,88 @@
+namespace blender_blood.sys_native
+
+@derive(Copy, Eq, Show)
+pub enum Platform {
+    MacOs,
+    Linux,
+    Windows,
+    Other,
+}
+
+pub shareable extern service NativeSys {
+    fn platform_id() -> i32 = "bb_platform_id";
+    fn is_arm64() -> i32 = "bb_is_arm64";
+    fn cpu_count() -> u64 = "bb_cpu_count";
+    fn exec_packed(prog: [u8], argv_buf: [u8], argc: u64) -> i32 = "bb_exec_packed";
+    fn is_executable_file(path: [u8]) -> i32 = "bb_is_executable_file";
+}
+
+pub fn platform() -> Platform needs { NativeSys } {
+    match NativeSys.platform_id() {
+        1 => Platform.MacOs,
+        2 => Platform.Linux,
+        3 => Platform.Windows,
+        _ => Platform.Other,
+    }
+}
+
+pub fn platform_name(p: Platform) -> str {
+    match p {
+        Platform.MacOs => "macos",
+        Platform.Linux => "linux",
+        Platform.Windows => "windows",
+        Platform.Other => "other",
+    }
+}
+
+pub fn is_arm64() -> bool needs { NativeSys } {
+    NativeSys.is_arm64() != 0i32
+}
+
+pub fn cpu_count() -> u64 needs { NativeSys } {
+    NativeSys.cpu_count()
+}
+
+pub fn is_executable(path: str) -> bool needs { NativeSys } {
+    NativeSys.is_executable_file(path) != 0i32
+}
+
+pub fn pack_argv(prog: str, args: Vec<str>) -> std.bytes.Bytes {
+    let total: u64 = prog.len() + 1u64
+    for a in args {
+        total = total + a.len() + 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str(prog)
+    out.push_byte(0u8)
+    for a in args {
+        out.push_str(a)
+        out.push_byte(0u8)
+    }
+    out
+}
+
+pub fn exec_in_place(prog: str, args: Vec<str>) -> i32 needs { NativeSys } {
+    let packed = pack_argv(prog, args)
+    let argc: u64 = args.len() + 1u64
+    NativeSys.exec_packed(prog, packed.view_of(), argc)
+}
+
+pub fn discover_real_blender() -> Option<str> needs { std.sys.Env, NativeSys } {
+    if std.sys.Env.var("BLENDER_BLOOD_REAL_BIN") is .Some(p) {
+        if !p.is_empty() && is_executable(p) {
+            return .Some(p)
+        }
+    }
+    let candidates: Vec<str> = [
+        "/Applications/Blender.app/Contents/MacOS/Blender",
+        "/opt/homebrew/bin/blender",
+        "/usr/local/bin/blender",
+        "/usr/bin/blender",
+    ]
+    for cand in candidates {
+        if is_executable(cand) {
+            return .Some(cand.clone())
+        }
+    }
+    .None
+}

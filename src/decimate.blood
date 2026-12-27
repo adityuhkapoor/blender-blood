@@ -1,0 +1,491 @@
+namespace blender_blood.decimate
+
+// Garland-Heckbert Quadric Error Metric (QEM) Edge-Collapse Mesh Decimator.
+// Preserves boundaries, sharp creases, and UVs with O(E log E) binary min-heap collapse.
+
+@derive(Show)
+priv struct Quadric {
+    a00: f64, a01: f64, a02: f64, a03: f64,
+    a11: f64, a12: f64, a13: f64,
+    a22: f64, a23: f64,
+    a33: f64,
+}
+
+priv fn quadric_zero() -> Quadric {
+    Quadric {
+        a00: 0.0, a01: 0.0, a02: 0.0, a03: 0.0,
+        a11: 0.0, a12: 0.0, a13: 0.0,
+        a22: 0.0, a23: 0.0,
+        a33: 0.0,
+    }
+}
+
+priv fn quadric_from_plane(a: f64, b: f64, c: f64, d: f64, weight: f64) -> Quadric {
+    Quadric {
+        a00: a * a * weight, a01: a * b * weight, a02: a * c * weight, a03: a * d * weight,
+        a11: b * b * weight, a12: b * c * weight, a13: b * d * weight,
+        a22: c * c * weight, a23: c * d * weight,
+        a33: d * d * weight,
+    }
+}
+
+priv fn quadric_add(p: Quadric, q: Quadric) -> Quadric {
+    Quadric {
+        a00: p.a00 + q.a00, a01: p.a01 + q.a01, a02: p.a02 + q.a02, a03: p.a03 + q.a03,
+        a11: p.a11 + q.a11, a12: p.a12 + q.a12, a13: p.a13 + q.a13,
+        a22: p.a22 + q.a22, a23: p.a23 + q.a23,
+        a33: p.a33 + q.a33,
+    }
+}
+
+priv fn quadric_eval(q: Quadric, v: blender_blood.math3d.Vec3) -> f64 {
+    let x = v.x
+    let y = v.y
+    let z = v.z
+    let err = q.a00 * x * x + 2.0 * q.a01 * x * y + 2.0 * q.a02 * x * z + 2.0 * q.a03 * x
+        + q.a11 * y * y + 2.0 * q.a12 * y * z + 2.0 * q.a13 * y
+        + q.a22 * z * z + 2.0 * q.a23 * z
+        + q.a33
+    if err < 0.0 { 0.0 } else { err }
+}
+
+priv fn det3(
+    a00: f64, a01: f64, a02: f64,
+    a10: f64, a11: f64, a12: f64,
+    a20: f64, a21: f64, a22: f64,
+) -> f64 {
+    a00 * (a11 * a22 - a12 * a21)
+        - a01 * (a10 * a22 - a12 * a20)
+        + a02 * (a10 * a21 - a11 * a20)
+}
+
+// Compute optimal collapse target position & cost for pair (v0, v1) with combined quadric Q.
+priv fn optimal_target(
+    q: Quadric,
+    p0: blender_blood.math3d.Vec3,
+    p1: blender_blood.math3d.Vec3,
+    is_boundary_pair: bool,
+) -> (blender_blood.math3d.Vec3, f64, f64) {
+    let d = det3(q.a00, q.a01, q.a02, q.a01, q.a11, q.a12, q.a02, q.a12, q.a22)
+    if !is_boundary_pair && std.f64.abs(d) > 1.0e-10 {
+        let dx = det3(-q.a03, q.a01, q.a02, -q.a13, q.a11, q.a12, -q.a23, q.a12, q.a22)
+        let dy = det3(q.a00, -q.a03, q.a02, q.a01, -q.a13, q.a12, q.a02, -q.a23, q.a22)
+        let dz = det3(q.a00, q.a01, -q.a03, q.a01, q.a11, -q.a13, q.a02, q.a12, -q.a23)
+        let opt = blender_blood.math3d.Vec3.new(dx / d, dy / d, dz / d)
+        // Sanity check: keep solved point within reasonable neighborhood of edge
+        let edge_len = p1.sub(p0).length()
+        let mid = p0.add(p1).scale(0.5)
+        if opt.sub(mid).length() <= edge_len * 2.5 + 1.0e-6 {
+            let cost = quadric_eval(q, opt)
+            let edge_vec = p1.sub(p0)
+            let elen2 = edge_vec.length_sq()
+            let t = if elen2 > 1.0e-12 {
+                blender_blood.math3d.clamp_f64(opt.sub(p0).dot(edge_vec) / elen2, 0.0, 1.0)
+            } else {
+                0.5
+            }
+            return (opt, cost, t)
+        }
+    }
+
+    // Fallback: evaluate endpoints and midpoint
+    let mid = p0.add(p1).scale(0.5)
+    let c0 = quadric_eval(q, p0)
+    let c1 = quadric_eval(q, p1)
+    let cm = quadric_eval(q, mid)
+    if c0 <= c1 && c0 <= cm {
+        (p0, c0, 0.0)
+    } else if c1 <= cm {
+        (p1, c1, 1.0)
+    } else {
+        (mid, cm, 0.5)
+    }
+}
+
+@derive(Copy, Show)
+priv struct HeapItem {
+    cost: f64,
+    v0: u32,
+    v1: u32,
+    ver0: u32,
+    ver1: u32,
+    target: blender_blood.math3d.Vec3,
+    t_param: f64,
+}
+
+priv fn heap_push(mut heap: Vec<HeapItem>, item: HeapItem) {
+    heap.push(item)
+    let idx = heap.len() - 1u64
+    while idx > 0u64 {
+        let parent = (idx - 1u64) / 2u64
+        if heap[idx].cost < heap[parent].cost {
+            let tmp = heap[idx]
+            heap[idx] = heap[parent]
+            heap[parent] = tmp
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<HeapItem>) -> Option<HeapItem> {
+    if heap.is_empty() {
+        return .None
+    }
+    let top = heap[0u64]
+    let last_idx = heap.len() - 1u64
+    let last = heap[last_idx]
+    heap.truncate(last_idx)
+    if !heap.is_empty() {
+        heap[0u64] = last
+        let idx: u64 = 0u64
+        let n = heap.len()
+        while true {
+            let left = idx * 2u64 + 1u64
+            let right = left + 1u64
+            let smallest = idx
+            if left < n && heap[left].cost < heap[smallest].cost {
+                smallest = left
+            }
+            if right < n && heap[right].cost < heap[smallest].cost {
+                smallest = right
+            }
+            if smallest != idx {
+                let tmp = heap[idx]
+                heap[idx] = heap[smallest]
+                heap[smallest] = tmp
+                idx = smallest
+            } else {
+                break
+            }
+        }
+    }
+    .Some(top)
+}
+
+priv fn edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a.to_u64() } else { b.to_u64() }
+    let hi = if a < b { b.to_u64() } else { a.to_u64() }
+    (lo << 32u64) | hi
+}
+
+@derive(Copy, Show)
+priv struct Tri {
+    v0: u32,
+    v1: u32,
+    v2: u32,
+    mat: i32,
+    alive: bool,
+    normal: blender_blood.math3d.Vec3,
+}
+
+// Decimate a Mesh using Garland-Heckbert QEM down to `target_tris`.
+pub fn decimate_to_tris(m: blender_blood.mesh.Mesh, target_tris: u64) -> blender_blood.mesh.Mesh {
+    let init_tris = m.indices.len() / 3u64
+    let vcount = m.positions.len()
+    if init_tris == 0u64 || vcount == 0u64 || target_tris >= init_tris {
+        // Clone mesh unchanged
+        let copy = blender_blood.mesh.Mesh.new(m.source_format)
+        for p in m.positions { copy.positions.push(p) }
+        for nrm in m.normals { copy.normals.push(nrm) }
+        for uv in m.uvs { copy.uvs.push(uv) }
+        for idx in m.indices { copy.indices.push(idx) }
+        for tm in m.tri_materials { copy.tri_materials.push(tm) }
+        for mat in m.materials { copy.materials.push(mat.clone_mat()) }
+        return copy
+    }
+
+    let min_tris = if target_tris < 4u64 { 4u64 } else { target_tris }
+    let has_uvs = m.uvs.len() == vcount && vcount > 0u64
+
+    let pos = Vec.with_capacity<blender_blood.math3d.Vec3>(vcount)
+    for p in m.positions { pos.push(p) }
+    let uvs = Vec.with_capacity<blender_blood.math3d.Vec2>(if has_uvs { vcount } else { 0u64 })
+    if has_uvs {
+        for u in m.uvs { uvs.push(u) }
+    }
+
+    let quadrics = Vec.with_capacity<Quadric>(vcount)
+    let qi: u64 = 0u64
+    while qi < vcount {
+        quadrics.push(quadric_zero())
+        qi = qi + 1u64
+    }
+    let versions = Vec.filled<u32>(vcount, 0u32)
+    let is_boundary = Vec.filled<bool>(vcount, false)
+    let v_alive = Vec.filled<bool>(vcount, true)
+
+    // Build triangles and vertex->triangle adjacency
+    let tris = Vec.with_capacity<Tri>(init_tris)
+    let v_tris = Vec.with_capacity<Vec<u32>>(vcount)
+    let vi: u64 = 0u64
+    while vi < vcount {
+        v_tris.push(Vec.new<u32>())
+        vi = vi + 1u64
+    }
+
+    let edge_counts = Map.new<u64, u32>()
+    let edge_first_tri = Map.new<u64, u32>()
+    let t: u64 = 0u64
+    let alive_tris: u64 = 0u64
+    while t < init_tris {
+        let base = t * 3u64
+        let a = m.indices[base]
+        let b = m.indices[base + 1u64]
+        let c = m.indices[base + 2u64]
+        let mat_i = if t < m.tri_materials.len() { m.tri_materials[t] } else { 0i32 }
+        if a == b || b == c || c == a || a.to_u64() >= vcount || b.to_u64() >= vcount || c.to_u64() >= vcount {
+            tris.push(Tri { v0: a, v1: b, v2: c, mat: mat_i, alive: false, normal: blender_blood.math3d.VEC3_Y })
+            t = t + 1u64
+            continue
+        }
+        let p0 = pos[a.to_u64()]
+        let p1 = pos[b.to_u64()]
+        let p2 = pos[c.to_u64()]
+        let cross = p1.sub(p0).cross(p2.sub(p0))
+        let area = 0.5 * cross.length()
+        let nrm = cross.normalize()
+        let d_plane = -nrm.dot(p0)
+        // Weight plane quadric by triangle area for better scale invariance
+        let w = if area > 1.0e-12 { area } else { 1.0e-6 }
+        let q = quadric_from_plane(nrm.x, nrm.y, nrm.z, d_plane, w)
+        quadrics[a.to_u64()] = quadric_add(quadrics[a.to_u64()], q)
+        quadrics[b.to_u64()] = quadric_add(quadrics[b.to_u64()], q)
+        quadrics[c.to_u64()] = quadric_add(quadrics[c.to_u64()], q)
+
+        let tid = t.to_u32()
+        tris.push(Tri { v0: a, v1: b, v2: c, mat: mat_i, alive: true, normal: nrm })
+        v_tris[a.to_u64()].push(tid)
+        v_tris[b.to_u64()].push(tid)
+        v_tris[c.to_u64()].push(tid)
+        alive_tris = alive_tris + 1u64
+
+        let pairs: [(u32, u32); 3] = [(a, b), (b, c), (c, a)]
+        let pi: u64 = 0u64
+        while pi < 3u64 {
+            let (u, v) = pairs[pi]
+            let ek = edge_key(u, v)
+            let cnt = edge_counts.lookup(ek) ?? 0u32
+            edge_counts.insert(ek, cnt + 1u32)
+            if cnt == 0u32 {
+                edge_first_tri.insert(ek, tid)
+            }
+            pi = pi + 1u64
+        }
+        t = t + 1u64
+    }
+
+    // Add strong perpendicular boundary preservation planes & populate initial edge heap
+    let heap = Vec.with_capacity<HeapItem>(edge_counts.len())
+    let edge_keys = edge_counts.keys_view()
+    let ek_i: u64 = 0u64
+    while ek_i < edge_keys.len() {
+        let ek = edge_keys[ek_i]
+        let cnt = edge_counts.lookup(ek) ?? 0u32
+        let u = (ek >> 32u64).to_u32()
+        let v = (ek & 0xFFFFFFFFu64).to_u32()
+        if cnt == 1u32 {
+            is_boundary[u.to_u64()] = true
+            is_boundary[v.to_u64()] = true
+            if edge_first_tri.lookup(ek) is .Some(ftid) {
+                let tnrm = tris[ftid.to_u64()].normal
+                let edge_dir = pos[v.to_u64()].sub(pos[u.to_u64()])
+                let elen = edge_dir.length()
+                let bplane_n = edge_dir.cross(tnrm).normalize()
+                if bplane_n.length_sq() > 0.5 {
+                    let bd = -bplane_n.dot(pos[u.to_u64()])
+                    let bq = quadric_from_plane(bplane_n.x, bplane_n.y, bplane_n.z, bd, elen * elen * 100.0)
+                    quadrics[u.to_u64()] = quadric_add(quadrics[u.to_u64()], bq)
+                    quadrics[v.to_u64()] = quadric_add(quadrics[v.to_u64()], bq)
+                }
+            }
+        }
+        ek_i = ek_i + 1u64
+    }
+
+    // Push all unique edges into heap
+    let ek_j: u64 = 0u64
+    while ek_j < edge_keys.len() {
+        let ek = edge_keys[ek_j]
+        let u = (ek >> 32u64).to_u32()
+        let v = (ek & 0xFFFFFFFFu64).to_u32()
+        let qsum = quadric_add(quadrics[u.to_u64()], quadrics[v.to_u64()])
+        let bpair = is_boundary[u.to_u64()] || is_boundary[v.to_u64()]
+        let (target, cost, t_param) = optimal_target(qsum, pos[u.to_u64()], pos[v.to_u64()], bpair)
+        let adj_cost = if is_boundary[u.to_u64()] != is_boundary[v.to_u64()] { cost + 1.0e4 } else { cost }
+        heap_push(mut heap, HeapItem {
+            cost: adj_cost,
+            v0: u,
+            v1: v,
+            ver0: 0u32,
+            ver1: 0u32,
+            target,
+            t_param,
+        })
+        ek_j = ek_j + 1u64
+    }
+
+    // Iterative edge collapse loop
+    while alive_tris > min_tris {
+        let .Some(item) = heap_pop(mut heap) else { break }
+        let u = item.v0.to_u64()
+        let v = item.v1.to_u64()
+        if u == v || !v_alive[u] || !v_alive[v] {
+            continue
+        }
+        if versions[u] != item.ver0 || versions[v] != item.ver1 {
+            continue
+        }
+
+        // Check if collapsing v -> u at item.target flips any surviving adjacent triangle normal
+        let flipped = false
+        let check_verts: [u64; 2] = [u, v]
+        let cv_i: u64 = 0u64
+        while cv_i < 2u64 && !flipped {
+            let cv = check_verts[cv_i]
+            let ti: u64 = 0u64
+            while ti < v_tris[cv].len() {
+                let tid = v_tris[cv][ti].to_u64()
+                let tr = tris[tid]
+                if !tr.alive {
+                    ti = ti + 1u64
+                    continue
+                }
+                let has_u = tr.v0.to_u64() == u || tr.v1.to_u64() == u || tr.v2.to_u64() == u
+                let has_v = tr.v0.to_u64() == v || tr.v1.to_u64() == v || tr.v2.to_u64() == v
+                if has_u && has_v {
+                    ti = ti + 1u64
+                    continue
+                }
+                let p0 = if tr.v0.to_u64() == u || tr.v0.to_u64() == v { item.target } else { pos[tr.v0.to_u64()] }
+                let p1 = if tr.v1.to_u64() == u || tr.v1.to_u64() == v { item.target } else { pos[tr.v1.to_u64()] }
+                let p2 = if tr.v2.to_u64() == u || tr.v2.to_u64() == v { item.target } else { pos[tr.v2.to_u64()] }
+                let new_n = p1.sub(p0).cross(p2.sub(p0)).normalize()
+                if new_n.length_sq() > 0.25 && tr.normal.dot(new_n) < 0.15 {
+                    flipped = true
+                    break
+                }
+                ti = ti + 1u64
+            }
+            cv_i = cv_i + 1u64
+        }
+        if flipped {
+            continue
+        }
+
+        // Execute collapse: move u to item.target, merge v into u
+        pos[u] = item.target
+        if has_uvs {
+            uvs[u] = uvs[u].lerp(uvs[v], item.t_param)
+        }
+        quadrics[u] = quadric_add(quadrics[u], quadrics[v])
+        if is_boundary[v] { is_boundary[u] = true }
+        v_alive[v] = false
+        versions[u] = versions[u] + 1u32
+        versions[v] = versions[v] + 1u32
+
+        // Update triangles incident to v: remove degenerate (u,v,*) tris, redirect v -> u
+        let v_list_len = v_tris[v].len()
+        let li: u64 = 0u64
+        while li < v_list_len {
+            let tid = v_tris[v][li].to_u64()
+            if tris[tid].alive {
+                if tris[tid].v0.to_u64() == v { tris[tid].v0 = item.v0 }
+                if tris[tid].v1.to_u64() == v { tris[tid].v1 = item.v0 }
+                if tris[tid].v2.to_u64() == v { tris[tid].v2 = item.v0 }
+                let tr = tris[tid]
+                if tr.v0 == tr.v1 || tr.v1 == tr.v2 || tr.v2 == tr.v0 {
+                    tris[tid].alive = false
+                    alive_tris = alive_tris - 1u64
+                } else {
+                    let nn = pos[tr.v1.to_u64()].sub(pos[tr.v0.to_u64()]).cross(pos[tr.v2.to_u64()].sub(pos[tr.v0.to_u64()])).normalize()
+                    tris[tid].normal = nn
+                    v_tris[u].push(tid.to_u32())
+                }
+            }
+            li = li + 1u64
+        }
+
+        // Refresh normals & collect unique neighbors of u to re-push updated collapse costs
+        let nbrs = Set.new<u32>()
+        let compact_utris = Vec.new<u32>()
+        let ui: u64 = 0u64
+        while ui < v_tris[u].len() {
+            let tid = v_tris[u][ui].to_u64()
+            if tris[tid].alive {
+                let tr = tris[tid]
+                let nn = pos[tr.v1.to_u64()].sub(pos[tr.v0.to_u64()]).cross(pos[tr.v2.to_u64()].sub(pos[tr.v0.to_u64()])).normalize()
+                tris[tid].normal = nn
+                compact_utris.push(tid.to_u32())
+                if tr.v0 != item.v0 && v_alive[tr.v0.to_u64()] { let _ = nbrs.insert(tr.v0) }
+                if tr.v1 != item.v0 && v_alive[tr.v1.to_u64()] { let _ = nbrs.insert(tr.v1) }
+                if tr.v2 != item.v0 && v_alive[tr.v2.to_u64()] { let _ = nbrs.insert(tr.v2) }
+            }
+            ui = ui + 1u64
+        }
+        v_tris[u] = move compact_utris
+
+        let nview = nbrs.items_view()
+        let ni: u64 = 0u64
+        while ni < nview.len() {
+            let nb = nview[ni]
+            let nbu = nb.to_u64()
+            let qsum = quadric_add(quadrics[u], quadrics[nbu])
+            let bpair = is_boundary[u] || is_boundary[nbu]
+            let (ntarget, ncost, nt) = optimal_target(qsum, pos[u], pos[nbu], bpair)
+            let adj_c = if is_boundary[u] != is_boundary[nbu] { ncost + 1.0e4 } else { ncost }
+            heap_push(mut heap, HeapItem {
+                cost: adj_c,
+                v0: item.v0,
+                v1: nb,
+                ver0: versions[u],
+                ver1: versions[nbu],
+                target: ntarget,
+                t_param: nt,
+            })
+            ni = ni + 1u64
+        }
+    }
+
+    // Compact surviving vertices & triangles into clean output Mesh
+    let out = blender_blood.mesh.Mesh.new(m.source_format)
+    for mat in m.materials {
+        out.materials.push(mat.clone_mat())
+    }
+    let remap = Vec.filled<i64>(vcount, -1i64)
+    let ti2: u64 = 0u64
+    while ti2 < tris.len() {
+        let tr = tris[ti2]
+        if tr.alive && tr.v0 != tr.v1 && tr.v1 != tr.v2 && tr.v2 != tr.v0 {
+            let verts: [u32; 3] = [tr.v0, tr.v1, tr.v2]
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let old_v = verts[k].to_u64()
+                let new_v = if remap[old_v] >= 0i64 {
+                    remap[old_v].to_u32()
+                } else {
+                    let nv = out.positions.len().to_u32()
+                    out.positions.push(pos[old_v])
+                    if has_uvs { out.uvs.push(uvs[old_v]) }
+                    remap[old_v] = nv.to_i64()
+                    nv
+                }
+                out.indices.push(new_v)
+                k = k + 1u64
+            }
+            out.tri_materials.push(tr.mat)
+        }
+        ti2 = ti2 + 1u64
+    }
+
+    blender_blood.mesh.recompute_normals(mut out)
+    out
+}
+
+pub fn decimate_ratio(m: blender_blood.mesh.Mesh, ratio: f64) -> blender_blood.mesh.Mesh {
+    let clamped = blender_blood.math3d.clamp_f64(ratio, 0.01, 1.0)
+    let init_tris = m.indices.len() / 3u64
+    let target = (init_tris.to_f64() * clamped).to_u64()
+    decimate_to_tris(m, target)
+}

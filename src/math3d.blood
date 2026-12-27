@@ -1,0 +1,490 @@
+namespace blender_blood.math3d
+
+pub const PI: f64 = 3.14159265358979323846
+pub const TAU: f64 = 6.28318530717958647692
+
+pub fn deg_to_rad(deg: f64) -> f64 {
+    deg * (PI / 180.0)
+}
+
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+pub fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+// ACES filmic tone mapping (Narkowicz 2015 fit).
+pub fn aces_tonemap(x: f64) -> f64 {
+    let v = if x < 0.0 { 0.0 } else { x }
+    let a = 2.51
+    let b = 0.03
+    let c = 2.43
+    let d = 0.59
+    let e = 0.14
+    clamp_f64((v * (a * v + b)) / (v * (c * v + d) + e), 0.0, 1.0)
+}
+
+pub fn linear_to_srgb_u8(linear: f64) -> u8 {
+    let c = clamp_f64(linear, 0.0, 1.0)
+    let srgb = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055
+    }
+    clamp_f64(srgb * 255.0 + 0.5, 0.0, 255.0).to_u8()
+}
+
+pub fn srgb_u8_to_linear(v: u8) -> f64 {
+    let c = v.to_f64() / 255.0
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f64.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+@derive(Copy, Show)
+pub struct Vec2 {
+    pub x: f64,
+    pub y: f64,
+}
+
+pub const VEC2_ZERO: Vec2 = Vec2 { x: 0.0, y: 0.0 }
+
+pub fn Vec2.new(x: f64, y: f64) -> Vec2 {
+    Vec2 { x, y }
+}
+
+pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x + b.x, y: a.y + b.y }
+}
+
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x - b.x, y: a.y - b.y }
+}
+
+pub fn Vec2.scale(v: Vec2, s: f64) -> Vec2 {
+    Vec2 { x: v.x * s, y: v.y * s }
+}
+
+pub fn Vec2.lerp(a: Vec2, b: Vec2, t: f64) -> Vec2 {
+    Vec2 { x: lerp_f64(a.x, b.x, t), y: lerp_f64(a.y, b.y, t) }
+}
+
+@derive(Copy, Show)
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+pub const VEC3_ZERO: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+pub const VEC3_ONE: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+pub const VEC3_Y: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3.neg(v: Vec3) -> Vec3 {
+    Vec3 { x: -v.x, y: -v.y, z: -v.z }
+}
+
+pub fn Vec3.scale(v: Vec3, s: f64) -> Vec3 {
+    Vec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+pub fn Vec3.mul_comp(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn Vec3.length_sq(v: Vec3) -> f64 {
+    v.x * v.x + v.y * v.y + v.z * v.z
+}
+
+pub fn Vec3.length(v: Vec3) -> f64 {
+    std.f64.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+}
+
+pub fn Vec3.normalize(v: Vec3) -> Vec3 {
+    let len = v.length()
+    if len <= 1.0e-12 {
+        VEC3_ZERO
+    } else {
+        Vec3 { x: v.x / len, y: v.y / len, z: v.z / len }
+    }
+}
+
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    Vec3 {
+        x: lerp_f64(a.x, b.x, t),
+        y: lerp_f64(a.y, b.y, t),
+        z: lerp_f64(a.z, b.z, t),
+    }
+}
+
+pub fn Vec3.min(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: std.f64.min(a.x, b.x),
+        y: std.f64.min(a.y, b.y),
+        z: std.f64.min(a.z, b.z),
+    }
+}
+
+pub fn Vec3.max(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: std.f64.max(a.x, b.x),
+        y: std.f64.max(a.y, b.y),
+        z: std.f64.max(a.z, b.z),
+    }
+}
+
+@derive(Copy, Show)
+pub struct Quat {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub w: f64,
+}
+
+pub const QUAT_IDENTITY: Quat = Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+
+pub fn Quat.normalize(q: Quat) -> Quat {
+    let len = std.f64.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if len <= 1.0e-12 {
+        QUAT_IDENTITY
+    } else {
+        Quat { x: q.x / len, y: q.y / len, z: q.z / len, w: q.w / len }
+    }
+}
+
+// Column-major 4x4 matrix (OpenGL / glTF convention: m[col * 4 + row]).
+@derive(Show)
+pub struct Mat4 {
+    pub m: [f64; 16],
+}
+
+pub fn Mat4.identity() -> Mat4 {
+    Mat4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+pub fn Mat4.from_trs(t: Vec3, r: Quat, s: Vec3) -> Mat4 {
+    let q = r.normalize()
+    let xx = q.x * q.x
+    let yy = q.y * q.y
+    let zz = q.z * q.z
+    let xy = q.x * q.y
+    let xz = q.x * q.z
+    let yz = q.y * q.z
+    let wx = q.w * q.x
+    let wy = q.w * q.y
+    let wz = q.w * q.z
+
+    Mat4 {
+        m: [
+            (1.0 - 2.0 * (yy + zz)) * s.x,
+            (2.0 * (xy + wz)) * s.x,
+            (2.0 * (xz - wy)) * s.x,
+            0.0,
+            (2.0 * (xy - wz)) * s.y,
+            (1.0 - 2.0 * (xx + zz)) * s.y,
+            (2.0 * (yz + wx)) * s.y,
+            0.0,
+            (2.0 * (xz + wy)) * s.z,
+            (2.0 * (yz - wx)) * s.z,
+            (1.0 - 2.0 * (xx + yy)) * s.z,
+            0.0,
+            t.x,
+            t.y,
+            t.z,
+            1.0,
+        ],
+    }
+}
+
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    let out: [f64; 16] = [0.0; 16]
+    let col: u64 = 0u64
+    while col < 4u64 {
+        let row: u64 = 0u64
+        while row < 4u64 {
+            let sum = a.m[0u64 * 4u64 + row] * b.m[col * 4u64 + 0u64]
+                + a.m[1u64 * 4u64 + row] * b.m[col * 4u64 + 1u64]
+                + a.m[2u64 * 4u64 + row] * b.m[col * 4u64 + 2u64]
+                + a.m[3u64 * 4u64 + row] * b.m[col * 4u64 + 3u64]
+            out[col * 4u64 + row] = sum
+            row = row + 1u64
+        }
+        col = col + 1u64
+    }
+    Mat4 { m: out }
+}
+
+pub fn Mat4.transform_point(mat: Mat4, p: Vec3) -> Vec3 {
+    let x = mat.m[0u64] * p.x + mat.m[4u64] * p.y + mat.m[8u64] * p.z + mat.m[12u64]
+    let y = mat.m[1u64] * p.x + mat.m[5u64] * p.y + mat.m[9u64] * p.z + mat.m[13u64]
+    let z = mat.m[2u64] * p.x + mat.m[6u64] * p.y + mat.m[10u64] * p.z + mat.m[14u64]
+    let w = mat.m[3u64] * p.x + mat.m[7u64] * p.y + mat.m[11u64] * p.z + mat.m[15u64]
+    if std.f64.abs(w) > 1.0e-12 && std.f64.abs(w - 1.0) > 1.0e-12 {
+        Vec3 { x: x / w, y: y / w, z: z / w }
+    } else {
+        Vec3 { x, y, z }
+    }
+}
+
+pub fn Mat4.transform_dir(mat: Mat4, d: Vec3) -> Vec3 {
+    let x = mat.m[0u64] * d.x + mat.m[4u64] * d.y + mat.m[8u64] * d.z
+    let y = mat.m[1u64] * d.x + mat.m[5u64] * d.y + mat.m[9u64] * d.z
+    let z = mat.m[2u64] * d.x + mat.m[6u64] * d.y + mat.m[10u64] * d.z
+    Vec3 { x, y, z }.normalize()
+}
+
+pub fn Mat4.look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let f = target.sub(eye).normalize()
+    let s = f.cross(up).normalize()
+    let u = s.cross(f)
+    Mat4 {
+        m: [
+            s.x, u.x, -f.x, 0.0,
+            s.y, u.y, -f.y, 0.0,
+            s.z, u.z, -f.z, 0.0,
+            -s.dot(eye), -u.dot(eye), f.dot(eye), 1.0,
+        ],
+    }
+}
+
+pub fn Mat4.perspective(fov_y_rad: f64, aspect: f64, near: f64, far: f64) -> Mat4 {
+    let f = 1.0 / std.f64.tan(fov_y_rad * 0.5)
+    let nf = 1.0 / (near - far)
+    Mat4 {
+        m: [
+            f / aspect, 0.0, 0.0, 0.0,
+            0.0, f, 0.0, 0.0,
+            0.0, 0.0, (far + near) * nf, -1.0,
+            0.0, 0.0, 2.0 * far * near * nf, 0.0,
+        ],
+    }
+}
+
+pub fn Mat4.ortho(left: f64, right: f64, bottom: f64, top: f64, near: f64, far: f64) -> Mat4 {
+    let rl = right - left
+    let tb = top - bottom
+    let fn_diff = far - near
+    Mat4 {
+        m: [
+            2.0 / rl, 0.0, 0.0, 0.0,
+            0.0, 2.0 / tb, 0.0, 0.0,
+            0.0, 0.0, -2.0 / fn_diff, 0.0,
+            -(right + left) / rl, -(top + bottom) / tb, -(far + near) / fn_diff, 1.0,
+        ],
+    }
+}
+
+@derive(Copy, Show)
+pub struct Aabb {
+    pub min: Vec3,
+    pub max: Vec3,
+    pub valid: bool,
+}
+
+pub fn Aabb.empty() -> Aabb {
+    Aabb {
+        min: Vec3 { x: 1.0e30, y: 1.0e30, z: 1.0e30 },
+        max: Vec3 { x: -1.0e30, y: -1.0e30, z: -1.0e30 },
+        valid: false,
+    }
+}
+
+pub fn Aabb.expand(b: Aabb, p: Vec3) -> Aabb {
+    if !b.valid {
+        Aabb { min: p, max: p, valid: true }
+    } else {
+        Aabb {
+            min: b.min.min(p),
+            max: b.max.max(p),
+            valid: true,
+        }
+    }
+}
+
+pub fn Aabb.center(b: Aabb) -> Vec3 {
+    if !b.valid {
+        VEC3_ZERO
+    } else {
+        b.min.add(b.max).scale(0.5)
+    }
+}
+
+pub fn Aabb.size(b: Aabb) -> Vec3 {
+    if !b.valid {
+        VEC3_ZERO
+    } else {
+        b.max.sub(b.min)
+    }
+}
+
+pub fn Aabb.radius(b: Aabb) -> f64 {
+    if !b.valid {
+        0.0
+    } else {
+        b.size().length() * 0.5
+    }
+}
+
+// Binary endian readers/writers
+pub fn read_u16_le(d: [u8], at: u64) -> u16 {
+    d[at].to_u16() | (d[at + 1u64].to_u16() << 8u16)
+}
+
+pub fn read_i16_le(d: [u8], at: u64) -> i16 {
+    read_u16_le(d, at).to_i16()
+}
+
+pub fn read_u16_be(d: [u8], at: u64) -> u16 {
+    (d[at].to_u16() << 8u16) | d[at + 1u64].to_u16()
+}
+
+pub fn read_u32_le(d: [u8], at: u64) -> u32 {
+    d[at].to_u32()
+        | (d[at + 1u64].to_u32() << 8u32)
+        | (d[at + 2u64].to_u32() << 16u32)
+        | (d[at + 3u64].to_u32() << 24u32)
+}
+
+pub fn read_i32_le(d: [u8], at: u64) -> i32 {
+    read_u32_le(d, at).to_i32()
+}
+
+pub fn read_u32_be(d: [u8], at: u64) -> u32 {
+    (d[at].to_u32() << 24u32)
+        | (d[at + 1u64].to_u32() << 16u32)
+        | (d[at + 2u64].to_u32() << 8u32)
+        | d[at + 3u64].to_u32()
+}
+
+pub fn read_i32_be(d: [u8], at: u64) -> i32 {
+    read_u32_be(d, at).to_i32()
+}
+
+pub fn read_u64_le(d: [u8], at: u64) -> u64 {
+    let lo = read_u32_le(d, at).to_u64()
+    let hi = read_u32_le(d, at + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+pub fn read_i64_le(d: [u8], at: u64) -> i64 {
+    read_u64_le(d, at).to_i64()
+}
+
+pub fn read_u64_be(d: [u8], at: u64) -> u64 {
+    let hi = read_u32_be(d, at).to_u64()
+    let lo = read_u32_be(d, at + 4u64).to_u64()
+    (hi << 32u64) | lo
+}
+
+pub fn read_i64_be(d: [u8], at: u64) -> i64 {
+    read_u64_be(d, at).to_i64()
+}
+
+pub fn read_f32_le(d: [u8], at: u64) -> f64 {
+    std.f32.from_bits(read_u32_le(d, at)).to_f64()
+}
+
+pub fn read_f32_be(d: [u8], at: u64) -> f64 {
+    std.f32.from_bits(read_u32_be(d, at)).to_f64()
+}
+
+pub fn read_f64_le(d: [u8], at: u64) -> f64 {
+    std.f64.from_bits(read_u64_le(d, at))
+}
+
+pub fn read_f64_be(d: [u8], at: u64) -> f64 {
+    std.f64.from_bits(read_u64_be(d, at))
+}
+
+pub fn push_f32_le(mut out: std.bytes.Bytes, v: f64) {
+    let bits = std.f32.to_bits(v.to_f32())
+    out.push_u32_le(bits)
+}
+
+pub fn push_f64_le(mut out: std.bytes.Bytes, v: f64) {
+    let bits = std.f64.to_bits(v)
+    out.push_u64_le(bits)
+}
+
+// Compact decimal formatting for JSON / OBJ / PLY output (up to 6 decimal places, no trailing noise).
+pub fn push_f64_fixed(mut out: std.bytes.Bytes, val: f64, decimals: u64) {
+    let x = if val != val { 0.0 } else { val }
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let scale: f64 = 1.0
+    let d: u64 = 0u64
+    while d < decimals {
+        scale = scale * 10.0
+        d = d + 1u64
+    }
+    let rounded = std.f64.floor(ax * scale + 0.5)
+    let int_scale = scale.to_u64()
+    if rounded >= 1.0e15 {
+        if neg { out.push_byte(45u8) }
+        out.push_u64(ax.to_u64())
+        return
+    }
+    let total = rounded.to_u64()
+    if neg && total > 0u64 {
+        out.push_byte(45u8)
+    }
+    let whole = total / int_scale
+    let frac = total % int_scale
+    out.push_u64(whole)
+    if decimals > 0u64 {
+        out.push_byte(46u8)
+        let div = int_scale / 10u64
+        while div > 0u64 {
+            let digit = ((frac / div) % 10u64).to_u8()
+            out.push_byte(48u8 + digit)
+            div = div / 10u64
+        }
+    }
+}
+
+pub fn format_f64(val: f64, decimals: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    push_f64_fixed(mut b, val, decimals)
+    try { b.to_str()? } catch { std.Malformed { .. } => "0" }
+}

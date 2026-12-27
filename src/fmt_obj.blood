@@ -1,0 +1,490 @@
+namespace blender_blood.fmt_obj
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+priv fn skip_ws(line: [u8], pos: u64) -> u64 {
+    let i = pos
+    let n = line.len()
+    while i < n && is_ws(line[i]) {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn next_tok_end(line: [u8], pos: u64) -> u64 {
+    let i = pos
+    let n = line.len()
+    while i < n && !is_ws(line[i]) {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn slice_to_str(s: [u8]) -> str {
+    std.text.from_utf8_lossy(s)
+}
+
+priv fn parse_f64_tok(tok: [u8]) -> f64 {
+    let s = slice_to_str(tok)
+    try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => 0.0 }
+}
+
+priv fn parse_i64_tok(tok: [u8]) -> Option<i64> {
+    if tok.is_empty() {
+        return .None
+    }
+    let s = slice_to_str(tok)
+    try {
+        Option.Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None
+    }
+}
+
+priv fn resolve_obj_index(idx: i64, count: u64) -> Option<u64> {
+    if idx > 0i64 {
+        let u = (idx - 1i64).to_u64()
+        if u < count { return .Some(u) }
+    } else if idx < 0i64 {
+        let back = (-idx).to_u64()
+        if back <= count {
+            return .Some(count - back)
+        }
+    }
+    .None
+}
+
+// Parse Wavefront MTL bytes into materials list.
+pub fn parse_mtl_bytes(data: [u8]) -> Vec<blender_blood.mesh.Material> {
+    let mats = Vec.new<blender_blood.mesh.Material>()
+    let cur_idx: i64 = -1i64
+    let at: u64 = 0u64
+    let n = data.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        let line = data[start..end]
+        let p = skip_ws(line, 0u64)
+        if p >= line.len() || line[p] == 35u8 {
+            continue
+        }
+        let kw_end = next_tok_end(line, p)
+        let kw = slice_to_str(line[p..kw_end])
+        let rest_p = skip_ws(line, kw_end)
+        if kw == "newmtl" {
+            let name = slice_to_str(line[rest_p..line.len()]).trim()
+            mats.push(blender_blood.mesh.Material.default_named(name))
+            cur_idx = (mats.len() - 1u64).to_i64()
+        } else if cur_idx >= 0i64 {
+            let ci = cur_idx.to_u64()
+            if kw == "Kd" {
+                let p0 = rest_p
+                let e0 = next_tok_end(line, p0)
+                let p1 = skip_ws(line, e0)
+                let e1 = next_tok_end(line, p1)
+                let p2 = skip_ws(line, e1)
+                let e2 = next_tok_end(line, p2)
+                if e2 > p2 {
+                    let r = parse_f64_tok(line[p0..e0])
+                    let g = parse_f64_tok(line[p1..e1])
+                    let b = parse_f64_tok(line[p2..e2])
+                    let a = mats[ci].base_color[3u64]
+                    mats[ci].base_color = [r, g, b, a]
+                }
+            } else if kw == "Ke" {
+                let p0 = rest_p
+                let e0 = next_tok_end(line, p0)
+                let p1 = skip_ws(line, e0)
+                let e1 = next_tok_end(line, p1)
+                let p2 = skip_ws(line, e1)
+                let e2 = next_tok_end(line, p2)
+                if e2 > p2 {
+                    mats[ci].emissive = [
+                        parse_f64_tok(line[p0..e0]),
+                        parse_f64_tok(line[p1..e1]),
+                        parse_f64_tok(line[p2..e2]),
+                    ]
+                }
+            } else if kw == "Pr" {
+                let e0 = next_tok_end(line, rest_p)
+                if e0 > rest_p {
+                    mats[ci].roughness = blender_blood.math3d.clamp_f64(parse_f64_tok(line[rest_p..e0]), 0.04, 1.0)
+                }
+            } else if kw == "Pm" {
+                let e0 = next_tok_end(line, rest_p)
+                if e0 > rest_p {
+                    mats[ci].metallic = blender_blood.math3d.clamp_f64(parse_f64_tok(line[rest_p..e0]), 0.0, 1.0)
+                }
+            } else if kw == "Ns" {
+                let e0 = next_tok_end(line, rest_p)
+                if e0 > rest_p {
+                    let ns = parse_f64_tok(line[rest_p..e0])
+                    let rough = std.f64.sqrt(2.0 / (ns + 2.0))
+                    mats[ci].roughness = blender_blood.math3d.clamp_f64(rough, 0.04, 1.0)
+                }
+            } else if kw == "d" {
+                let e0 = next_tok_end(line, rest_p)
+                if e0 > rest_p {
+                    let c = mats[ci].base_color
+                    mats[ci].base_color = [c[0u64], c[1u64], c[2u64], blender_blood.math3d.clamp_f64(parse_f64_tok(line[rest_p..e0]), 0.0, 1.0)]
+                }
+            } else if kw == "map_Kd" {
+                let tex = slice_to_str(line[rest_p..line.len()]).trim()
+                if !tex.is_empty() {
+                    mats[ci].has_base_color_tex = true
+                    mats[ci].texture_name = tex
+                }
+            }
+        }
+    }
+    mats
+}
+
+// Parse Wavefront OBJ bytes with optional preloaded materials and return companion mtllib names via warnings/metadata.
+pub fn parse_obj_bytes(data: [u8], preloaded_mats: Vec<blender_blood.mesh.Material>) -> blender_blood.mesh.Mesh fails { std.Malformed } {
+    let raw_pos = Vec.new<blender_blood.math3d.Vec3>()
+    let raw_nrm = Vec.new<blender_blood.math3d.Vec3>()
+    let raw_uv = Vec.new<blender_blood.math3d.Vec2>()
+
+    let out = blender_blood.mesh.Mesh.new("obj")
+    let mat_lookup = Map.new<str, i32>()
+    for pm in preloaded_mats {
+        let idx = out.materials.len().to_i32()
+        mat_lookup.insert(pm.name.clone(), idx)
+        out.materials.push(pm.clone_mat())
+    }
+
+    let vert_map = Map.new<str, u32>()
+    let cur_mat: i32 = -1i32
+    let cur_group = "default"
+    let group_tri_start: u64 = 0u64
+    let saw_any_obj_token = false
+
+    let at: u64 = 0u64
+    let n = data.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        let line = data[start..end]
+        let p = skip_ws(line, 0u64)
+        if p >= line.len() || line[p] == 35u8 {
+            continue
+        }
+        let kw_end = next_tok_end(line, p)
+        let kw_len = kw_end - p
+        let b0 = line[p]
+
+        // Fast-path single-byte & two-byte keywords without heap allocation
+        if kw_len == 1u64 && b0 == 118u8 {
+            // "v"
+            saw_any_obj_token = true
+            let p0 = skip_ws(line, kw_end)
+            let e0 = next_tok_end(line, p0)
+            let p1 = skip_ws(line, e0)
+            let e1 = next_tok_end(line, p1)
+            let p2 = skip_ws(line, e1)
+            let e2 = next_tok_end(line, p2)
+            if e2 > p2 {
+                raw_pos.push(blender_blood.math3d.Vec3.new(
+                    parse_f64_tok(line[p0..e0]),
+                    parse_f64_tok(line[p1..e1]),
+                    parse_f64_tok(line[p2..e2]),
+                ))
+            }
+        } else if kw_len == 2u64 && b0 == 118u8 && line[p + 1u64] == 110u8 {
+            // "vn"
+            saw_any_obj_token = true
+            let p0 = skip_ws(line, kw_end)
+            let e0 = next_tok_end(line, p0)
+            let p1 = skip_ws(line, e0)
+            let e1 = next_tok_end(line, p1)
+            let p2 = skip_ws(line, e1)
+            let e2 = next_tok_end(line, p2)
+            if e2 > p2 {
+                raw_nrm.push(blender_blood.math3d.Vec3.new(
+                    parse_f64_tok(line[p0..e0]),
+                    parse_f64_tok(line[p1..e1]),
+                    parse_f64_tok(line[p2..e2]),
+                ).normalize())
+            }
+        } else if kw_len == 2u64 && b0 == 118u8 && line[p + 1u64] == 116u8 {
+            // "vt"
+            saw_any_obj_token = true
+            let p0 = skip_ws(line, kw_end)
+            let e0 = next_tok_end(line, p0)
+            let p1 = skip_ws(line, e0)
+            let e1 = next_tok_end(line, p1)
+            if e1 > p1 {
+                raw_uv.push(blender_blood.math3d.Vec2.new(
+                    parse_f64_tok(line[p0..e0]),
+                    parse_f64_tok(line[p1..e1]),
+                ))
+            }
+        } else if kw_len == 1u64 && b0 == 102u8 {
+            // "f" (arbitrary n-gon fan triangulation)
+            saw_any_obj_token = true
+            let face_verts = Vec.new<u32>()
+            let fp = skip_ws(line, kw_end)
+            while fp < line.len() {
+                if line[fp] == 35u8 {
+                    break
+                }
+                let fe = next_tok_end(line, fp)
+                let tok = line[fp..fe]
+                // Parse v[/vt[/vn]]
+                let s1 = std.bytes.find_byte(tok, 0u64, tok.len(), 47u8)
+                let v_slice = tok[0u64..s1]
+                let vt_slice = tok[0u64..0u64]
+                let vn_slice = tok[0u64..0u64]
+                if s1 < tok.len() {
+                    let s2 = std.bytes.find_byte(tok, s1 + 1u64, tok.len(), 47u8)
+                    vt_slice = tok[(s1 + 1u64)..s2]
+                    if s2 < tok.len() {
+                        vn_slice = tok[(s2 + 1u64)..tok.len()]
+                    }
+                }
+                let v_idx_opt: Option<u64> = if parse_i64_tok(v_slice) is .Some(vi) {
+                    resolve_obj_index(vi, raw_pos.len())
+                } else {
+                    Option.None
+                }
+                if v_idx_opt is .Some(vi) {
+                    let ti_opt: Option<u64> = if parse_i64_tok(vt_slice) is .Some(ti) {
+                        resolve_obj_index(ti, raw_uv.len())
+                    } else {
+                        Option.None
+                    }
+                    let ni_opt: Option<u64> = if parse_i64_tok(vn_slice) is .Some(ni) {
+                        resolve_obj_index(ni, raw_nrm.len())
+                    } else {
+                        Option.None
+                    }
+                    let ti_key: i64 = if ti_opt is .Some(u) { u.to_i64() } else { -1i64 }
+                    let ni_key: i64 = if ni_opt is .Some(u) { u.to_i64() } else { -1i64 }
+                    let key = "$vi/$ti_key/$ni_key"
+                    let out_v = if vert_map.lookup(key) is .Some(existing) {
+                        existing
+                    } else {
+                        let new_idx = out.positions.len().to_u32()
+                        out.positions.push(raw_pos[vi])
+                        if ni_opt is .Some(ni) {
+                            out.normals.push(raw_nrm[ni])
+                        } else {
+                            out.normals.push(blender_blood.math3d.VEC3_ZERO)
+                        }
+                        if ti_opt is .Some(ti) {
+                            out.uvs.push(raw_uv[ti])
+                        } else {
+                            out.uvs.push(blender_blood.math3d.VEC2_ZERO)
+                        }
+                        vert_map.insert(move key, new_idx)
+                        new_idx
+                    }
+                    face_verts.push(out_v)
+                }
+                fp = skip_ws(line, fe)
+            }
+            if face_verts.len() >= 3u64 {
+                let k: u64 = 1u64
+                while k + 1u64 < face_verts.len() {
+                    out.indices.push(face_verts[0u64])
+                    out.indices.push(face_verts[k])
+                    out.indices.push(face_verts[k + 1u64])
+                    out.tri_materials.push(cur_mat)
+                    k = k + 1u64
+                }
+            }
+        } else {
+            let kw = slice_to_str(line[p..kw_end])
+            let rp = skip_ws(line, kw_end)
+            if kw == "o" || kw == "g" {
+                saw_any_obj_token = true
+                let cur_tris = out.indices.len() / 3u64
+                if cur_tris > group_tri_start {
+                    out.submeshes.push(blender_blood.mesh.SubMesh {
+                        name: cur_group.clone(),
+                        material_idx: cur_mat.to_i64(),
+                        tri_start: group_tri_start,
+                        tri_count: cur_tris - group_tri_start,
+                    })
+                    group_tri_start = cur_tris
+                }
+                let gname = slice_to_str(line[rp..line.len()]).trim()
+                if !gname.is_empty() {
+                    cur_group = gname
+                }
+            } else if kw == "usemtl" {
+                saw_any_obj_token = true
+                let mname = slice_to_str(line[rp..line.len()]).trim()
+                if !mname.is_empty() {
+                    if mat_lookup.lookup(mname) is .Some(idx) {
+                        cur_mat = idx
+                    } else {
+                        let idx = out.materials.len().to_i32()
+                        mat_lookup.insert(mname.clone(), idx)
+                        out.materials.push(blender_blood.mesh.Material.default_named(mname))
+                        cur_mat = idx
+                    }
+                }
+            }
+        }
+    }
+
+    if !saw_any_obj_token || (out.positions.is_empty() && raw_pos.is_empty()) {
+        fail std.Malformed { at: 0u64 }
+    }
+
+    // If OBJ had vertices but no faces (point cloud), preserve positions cleanly.
+    if out.positions.is_empty() && !raw_pos.is_empty() {
+        out.positions = move raw_pos
+    }
+
+    let final_tris = out.indices.len() / 3u64
+    if final_tris > group_tri_start {
+        out.submeshes.push(blender_blood.mesh.SubMesh {
+            name: cur_group,
+            material_idx: cur_mat.to_i64(),
+            tri_start: group_tri_start,
+            tri_count: final_tris - group_tri_start,
+        })
+    }
+
+    // Drop synthetic zero normals/uvs if the source OBJ had none, then compute smooth normals if missing.
+    if raw_uv.is_empty() {
+        out.uvs.clear()
+    }
+    if raw_nrm.is_empty() && final_tris > 0u64 {
+        blender_blood.mesh.recompute_normals(mut out)
+    } else if raw_nrm.is_empty() {
+        out.normals.clear()
+    }
+
+    out
+}
+
+pub fn load_obj_file(path: str) -> blender_blood.mesh.Mesh needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let raw = std.sys.Fs.read(path)?
+    // Quick scan for `mtllib` references in the OBJ header/body
+    let preloaded = Vec.new<blender_blood.mesh.Material>()
+    let parent_dir = try { std.path.parent(path)? } catch { std.NotFound => "." }
+    let at: u64 = 0u64
+    let n = raw.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(raw.view_of(), mut at)
+        let line = raw.view_of()[start..end]
+        let p = skip_ws(line, 0u64)
+        if p + 6u64 < line.len()
+            && line[p] == 109u8 && line[p + 1u64] == 116u8 && line[p + 2u64] == 108u8
+            && line[p + 3u64] == 108u8 && line[p + 4u64] == 105u8 && line[p + 5u64] == 98u8
+        {
+            let rp = skip_ws(line, p + 6u64)
+            let mtl_rel = slice_to_str(line[rp..line.len()]).trim()
+            if !mtl_rel.is_empty() {
+                let mtl_path = std.path.join(parent_dir, mtl_rel)
+                let mtl_bytes_opt: Option<Vec<u8>> = try {
+                    Option.Some(std.sys.Fs.read(mtl_path)?)
+                } catch {
+                    std.sys.IoError { .. } => Option.None
+                }
+                if mtl_bytes_opt is .Some(mb) {
+                    let parsed_mats = parse_mtl_bytes(mb.view_of())
+                    for pm in move parsed_mats {
+                        preloaded.push(move pm)
+                    }
+                }
+            }
+        }
+    }
+    parse_obj_bytes(raw.view_of(), preloaded)?
+}
+
+pub fn encode_obj_bytes(m: blender_blood.mesh.Mesh) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(m.positions.len() * 32u64 + m.indices.len() * 12u64 + 128u64)
+    out.push_str("# Exported by blender-blood\n")
+    out.push_str("o mesh\n")
+
+    let i: u64 = 0u64
+    while i < m.positions.len() {
+        let p = m.positions[i]
+        out.push_str("v ")
+        blender_blood.math3d.push_f64_fixed(mut out, p.x, 6u64)
+        out.push_byte(32u8)
+        blender_blood.math3d.push_f64_fixed(mut out, p.y, 6u64)
+        out.push_byte(32u8)
+        blender_blood.math3d.push_f64_fixed(mut out, p.z, 6u64)
+        out.push_byte(10u8)
+        i = i + 1u64
+    }
+
+    let has_uv = m.uvs.len() == m.positions.len() && !m.uvs.is_empty()
+    if has_uv {
+        let ui: u64 = 0u64
+        while ui < m.uvs.len() {
+            let uv = m.uvs[ui]
+            out.push_str("vt ")
+            blender_blood.math3d.push_f64_fixed(mut out, uv.x, 6u64)
+            out.push_byte(32u8)
+            blender_blood.math3d.push_f64_fixed(mut out, uv.y, 6u64)
+            out.push_byte(10u8)
+            ui = ui + 1u64
+        }
+    }
+
+    let has_nrm = m.normals.len() == m.positions.len() && !m.normals.is_empty()
+    if has_nrm {
+        let ni: u64 = 0u64
+        while ni < m.normals.len() {
+            let nrm = m.normals[ni]
+            out.push_str("vn ")
+            blender_blood.math3d.push_f64_fixed(mut out, nrm.x, 6u64)
+            out.push_byte(32u8)
+            blender_blood.math3d.push_f64_fixed(mut out, nrm.y, 6u64)
+            out.push_byte(32u8)
+            blender_blood.math3d.push_f64_fixed(mut out, nrm.z, 6u64)
+            out.push_byte(10u8)
+            ni = ni + 1u64
+        }
+    }
+
+    let last_mat: i32 = -2i32
+    let tris = m.indices.len() / 3u64
+    let t: u64 = 0u64
+    while t < tris {
+        if t < m.tri_materials.len() {
+            let mid = m.tri_materials[t]
+            if mid != last_mat && mid >= 0i32 && mid.to_u64() < m.materials.len() {
+                out.push_str("usemtl ")
+                out.push_str(m.materials[mid.to_u64()].name)
+                out.push_byte(10u8)
+                last_mat = mid
+            }
+        }
+        let base = t * 3u64
+        let a = m.indices[base].to_u64() + 1u64
+        let b = m.indices[base + 1u64].to_u64() + 1u64
+        let c = m.indices[base + 2u64].to_u64() + 1u64
+        out.push_str("f ")
+        if has_uv && has_nrm {
+            out.push_u64(a); out.push_byte(47u8); out.push_u64(a); out.push_byte(47u8); out.push_u64(a); out.push_byte(32u8)
+            out.push_u64(b); out.push_byte(47u8); out.push_u64(b); out.push_byte(47u8); out.push_u64(b); out.push_byte(32u8)
+            out.push_u64(c); out.push_byte(47u8); out.push_u64(c); out.push_byte(47u8); out.push_u64(c)
+        } else if has_nrm {
+            out.push_u64(a); out.push_str("//"); out.push_u64(a); out.push_byte(32u8)
+            out.push_u64(b); out.push_str("//"); out.push_u64(b); out.push_byte(32u8)
+            out.push_u64(c); out.push_str("//"); out.push_u64(c)
+        } else if has_uv {
+            out.push_u64(a); out.push_byte(47u8); out.push_u64(a); out.push_byte(32u8)
+            out.push_u64(b); out.push_byte(47u8); out.push_u64(b); out.push_byte(32u8)
+            out.push_u64(c); out.push_byte(47u8); out.push_u64(c)
+        } else {
+            out.push_u64(a); out.push_byte(32u8); out.push_u64(b); out.push_byte(32u8); out.push_u64(c)
+        }
+        out.push_byte(10u8)
+        t = t + 1u64
+    }
+
+    out.into_vec()
+}

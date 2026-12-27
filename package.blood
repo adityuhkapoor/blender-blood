@@ -1,0 +1,12 @@
+Package {
+    name: "blender_blood"
+    version: "0.1.0"
+    entry: "blender_blood.main"
+    ffi: Ffi {
+        symbols: ["bb_*"]
+        common: Link {
+            c_sources: ["c/sys_shim.c"]
+            c_flags: ["-O3"]
+        }
+    }
+}

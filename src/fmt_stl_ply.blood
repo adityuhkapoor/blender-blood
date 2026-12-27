@@ -1,0 +1,572 @@
+namespace blender_blood.fmt_stl_ply
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+priv fn skip_ws(line: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < line.len() && is_ws(line[i]) {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn next_tok_end(line: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < line.len() && !is_ws(line[i]) {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn parse_f64_slice(s: [u8]) -> f64 {
+    let txt = std.text.from_utf8_lossy(s)
+    try { std.num.parse_f64(txt)? } catch { std.Malformed { .. } => 0.0 }
+}
+
+priv fn parse_u64_slice(s: [u8]) -> u64 {
+    let txt = std.text.from_utf8_lossy(s)
+    try { std.num.parse_u64(txt)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+}
+
+// Quantized vertex deduplication key for STL triangles.
+priv fn vert_key(v: blender_blood.math3d.Vec3) -> str {
+    let qx = std.f64.floor(v.x * 100000.0 + 0.5).to_i64()
+    let qy = std.f64.floor(v.y * 100000.0 + 0.5).to_i64()
+    let qz = std.f64.floor(v.z * 100000.0 + 0.5).to_i64()
+    "$qx,$qy,$qz"
+}
+
+priv fn add_welded_vert(
+    mut m: blender_blood.mesh.Mesh,
+    mut vmap: Map<str, u32>,
+    p: blender_blood.math3d.Vec3,
+) -> u32 {
+    let k = vert_key(p)
+    if vmap.lookup(k) is .Some(idx) {
+        return idx
+    }
+    let idx = m.positions.len().to_u32()
+    m.positions.push(p)
+    vmap.insert(move k, idx)
+    idx
+}
+
+priv fn looks_like_binary_stl(data: [u8]) -> bool {
+    if data.len() < 84u64 {
+        return false
+    }
+    let tri_count = blender_blood.math3d.read_u32_le(data, 80u64).to_u64()
+    let expected = 84u64 + tri_count * 50u64
+    expected == data.len()
+}
+
+priv fn starts_with_solid(data: [u8]) -> bool {
+    if data.len() < 5u64 {
+        return false
+    }
+    data[0u64] == 115u8 && data[1u64] == 111u8 && data[2u64] == 108u8 && data[3u64] == 105u8 && data[4u64] == 100u8
+}
+
+// Parse binary or ASCII STL into canonical Mesh (auto-detecting binary even if header starts with "solid").
+pub fn parse_stl_bytes(data: [u8]) -> blender_blood.mesh.Mesh fails { std.Malformed } {
+    if data.len() < 15u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+
+    if looks_like_binary_stl(data) {
+        let tri_count = blender_blood.math3d.read_u32_le(data, 80u64).to_u64()
+        let out = blender_blood.mesh.Mesh.new("stl-binary")
+        let vmap = Map.new<str, u32>()
+        let off: u64 = 84u64
+        let t: u64 = 0u64
+        while t < tri_count {
+            if off + 50u64 > data.len() {
+                fail std.Malformed { at: off }
+            }
+            // Skip 12-byte facet normal (we recompute smooth normals cleanly)
+            let p0 = blender_blood.math3d.Vec3.new(
+                blender_blood.math3d.read_f32_le(data, off + 12u64),
+                blender_blood.math3d.read_f32_le(data, off + 16u64),
+                blender_blood.math3d.read_f32_le(data, off + 20u64),
+            )
+            let p1 = blender_blood.math3d.Vec3.new(
+                blender_blood.math3d.read_f32_le(data, off + 24u64),
+                blender_blood.math3d.read_f32_le(data, off + 28u64),
+                blender_blood.math3d.read_f32_le(data, off + 32u64),
+            )
+            let p2 = blender_blood.math3d.Vec3.new(
+                blender_blood.math3d.read_f32_le(data, off + 36u64),
+                blender_blood.math3d.read_f32_le(data, off + 40u64),
+                blender_blood.math3d.read_f32_le(data, off + 44u64),
+            )
+            let i0 = add_welded_vert(mut out, mut vmap, p0)
+            let i1 = add_welded_vert(mut out, mut vmap, p1)
+            let i2 = add_welded_vert(mut out, mut vmap, p2)
+            out.indices.push(i0)
+            out.indices.push(i1)
+            out.indices.push(i2)
+            out.tri_materials.push(0i32)
+            off = off + 50u64
+            t = t + 1u64
+        }
+        out.materials.push(blender_blood.mesh.Material.default_named("STL"))
+        blender_blood.mesh.recompute_normals(mut out)
+        return out
+    }
+
+    if !starts_with_solid(data) {
+        fail std.Malformed { at: 0u64 }
+    }
+
+    let out = blender_blood.mesh.Mesh.new("stl-ascii")
+    let vmap = Map.new<str, u32>()
+    let tri_buf = Vec.new<u32>()
+    let at: u64 = 0u64
+    let n = data.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        let line = data[start..end]
+        let p = skip_ws(line, 0u64)
+        if p >= line.len() {
+            continue
+        }
+        let ke = next_tok_end(line, p)
+        let kw = std.text.from_utf8_lossy(line[p..ke])
+        if kw == "vertex" {
+            let p0 = skip_ws(line, ke)
+            let e0 = next_tok_end(line, p0)
+            let p1 = skip_ws(line, e0)
+            let e1 = next_tok_end(line, p1)
+            let p2 = skip_ws(line, e1)
+            let e2 = next_tok_end(line, p2)
+            if e2 > p2 {
+                let v = blender_blood.math3d.Vec3.new(
+                    parse_f64_slice(line[p0..e0]),
+                    parse_f64_slice(line[p1..e1]),
+                    parse_f64_slice(line[p2..e2]),
+                )
+                tri_buf.push(add_welded_vert(mut out, mut vmap, v))
+                if tri_buf.len() == 3u64 {
+                    out.indices.push(tri_buf[0u64])
+                    out.indices.push(tri_buf[1u64])
+                    out.indices.push(tri_buf[2u64])
+                    out.tri_materials.push(0i32)
+                    tri_buf.clear()
+                }
+            }
+        }
+    }
+    if out.indices.is_empty() {
+        fail std.Malformed { at: 0u64 }
+    }
+    out.materials.push(blender_blood.mesh.Material.default_named("STL"))
+    blender_blood.mesh.recompute_normals(mut out)
+    out
+}
+
+// Export canonical Mesh as fast binary STL.
+pub fn encode_stl_binary(m: blender_blood.mesh.Mesh) -> Vec<u8> {
+    let tris = m.indices.len() / 3u64
+    let out = std.bytes.Bytes.with_capacity(84u64 + tris * 50u64)
+    let hdr = "blender-blood binary STL"
+    out.push_str(hdr)
+    let pad = hdr.len()
+    while pad < 80u64 {
+        out.push_byte(0u8)
+        pad = pad + 1u64
+    }
+    out.push_u32_le(tris.to_u32())
+    let t: u64 = 0u64
+    while t < tris {
+        let base = t * 3u64
+        let p0 = m.positions[m.indices[base].to_u64()]
+        let p1 = m.positions[m.indices[base + 1u64].to_u64()]
+        let p2 = m.positions[m.indices[base + 2u64].to_u64()]
+        let fnrm = p1.sub(p0).cross(p2.sub(p0)).normalize()
+        blender_blood.math3d.push_f32_le(mut out, fnrm.x)
+        blender_blood.math3d.push_f32_le(mut out, fnrm.y)
+        blender_blood.math3d.push_f32_le(mut out, fnrm.z)
+        blender_blood.math3d.push_f32_le(mut out, p0.x)
+        blender_blood.math3d.push_f32_le(mut out, p0.y)
+        blender_blood.math3d.push_f32_le(mut out, p0.z)
+        blender_blood.math3d.push_f32_le(mut out, p1.x)
+        blender_blood.math3d.push_f32_le(mut out, p1.y)
+        blender_blood.math3d.push_f32_le(mut out, p1.z)
+        blender_blood.math3d.push_f32_le(mut out, p2.x)
+        blender_blood.math3d.push_f32_le(mut out, p2.y)
+        blender_blood.math3d.push_f32_le(mut out, p2.z)
+        out.push_u16_le(0u16)
+        t = t + 1u64
+    }
+    out.into_vec()
+}
+
+// PLY reader (ASCII, binary_little_endian, binary_big_endian) & binary LE exporter.
+@derive(Copy, Eq, Show)
+priv enum PlyFormat {
+    Ascii,
+    BinaryLe,
+    BinaryBe,
+}
+
+@derive(Copy, Eq, Show)
+priv enum PlyType {
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    F32,
+    F64,
+}
+
+priv fn parse_ply_type(s: str) -> Option<PlyType> {
+    if s == "char" || s == "int8" { return .Some(PlyType.I8) }
+    if s == "uchar" || s == "uint8" { return .Some(PlyType.U8) }
+    if s == "short" || s == "int16" { return .Some(PlyType.I16) }
+    if s == "ushort" || s == "uint16" { return .Some(PlyType.U16) }
+    if s == "int" || s == "int32" { return .Some(PlyType.I32) }
+    if s == "uint" || s == "uint32" { return .Some(PlyType.U32) }
+    if s == "float" || s == "float32" { return .Some(PlyType.F32) }
+    if s == "double" || s == "float64" { return .Some(PlyType.F64) }
+    .None
+}
+
+priv fn ply_type_size(t: PlyType) -> u64 {
+    match t {
+        PlyType.I8 | PlyType.U8 => 1u64,
+        PlyType.I16 | PlyType.U16 => 2u64,
+        PlyType.I32 | PlyType.U32 | PlyType.F32 => 4u64,
+        PlyType.F64 => 8u64,
+    }
+}
+
+priv fn read_ply_scalar_f64(data: [u8], pos: u64, ty: PlyType, be: bool) -> f64 fails { std.Malformed } {
+    let sz = ply_type_size(ty)
+    if pos + sz > data.len() {
+        fail std.Malformed { at: pos }
+    }
+    match ty {
+        PlyType.I8 => data[pos].to_i8().to_f64(),
+        PlyType.U8 => data[pos].to_f64(),
+        PlyType.I16 => {
+            let u = if be { blender_blood.math3d.read_u16_be(data, pos) } else { blender_blood.math3d.read_u16_le(data, pos) }
+            u.to_i16().to_f64()
+        }
+        PlyType.U16 => {
+            let u = if be { blender_blood.math3d.read_u16_be(data, pos) } else { blender_blood.math3d.read_u16_le(data, pos) }
+            u.to_f64()
+        }
+        PlyType.I32 => {
+            let u = if be { blender_blood.math3d.read_i32_be(data, pos) } else { blender_blood.math3d.read_i32_le(data, pos) }
+            u.to_f64()
+        }
+        PlyType.U32 => {
+            let u = if be { blender_blood.math3d.read_u32_be(data, pos) } else { blender_blood.math3d.read_u32_le(data, pos) }
+            u.to_f64()
+        }
+        PlyType.F32 => {
+            if be { blender_blood.math3d.read_f32_be(data, pos) } else { blender_blood.math3d.read_f32_le(data, pos) }
+        }
+        PlyType.F64 => {
+            if be { blender_blood.math3d.read_f64_be(data, pos) } else { blender_blood.math3d.read_f64_le(data, pos) }
+        }
+    }
+}
+
+priv fn read_ply_scalar_u64(data: [u8], pos: u64, ty: PlyType, be: bool) -> u64 fails { std.Malformed } {
+    let sz = ply_type_size(ty)
+    if pos + sz > data.len() {
+        fail std.Malformed { at: pos }
+    }
+    match ty {
+        PlyType.I8 => data[pos].to_u64(),
+        PlyType.U8 => data[pos].to_u64(),
+        PlyType.I16 | PlyType.U16 => {
+            (if be { blender_blood.math3d.read_u16_be(data, pos) } else { blender_blood.math3d.read_u16_le(data, pos) }).to_u64()
+        }
+        PlyType.I32 | PlyType.U32 => {
+            (if be { blender_blood.math3d.read_u32_be(data, pos) } else { blender_blood.math3d.read_u32_le(data, pos) }).to_u64()
+        }
+        PlyType.F32 | PlyType.F64 => read_ply_scalar_f64(data, pos, ty, be)?.to_u64(),
+    }
+}
+
+priv struct PlyProp {
+    name: str,
+    ty: PlyType,
+}
+
+pub fn parse_ply_bytes(data: [u8]) -> blender_blood.mesh.Mesh fails { std.Malformed } {
+    if data.len() < 12u64 || data[0u64] != 112u8 || data[1u64] != 108u8 || data[2u64] != 121u8 {
+        fail std.Malformed { at: 0u64 }
+    }
+
+    let fmt = PlyFormat.Ascii
+    let vert_count: u64 = 0u64
+    let face_count: u64 = 0u64
+    let vert_props = Vec.new<PlyProp>()
+    let face_count_ty = PlyType.U8
+    let face_idx_ty = PlyType.I32
+    let in_element = ""
+    let saw_end = false
+
+    let at: u64 = 0u64
+    let n = data.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        let line_str = std.text.from_utf8_lossy(data[start..end]).trim()
+        if line_str == "end_header" {
+            saw_end = true
+            break
+        }
+        let parts = line_str.split(" ")
+        if parts.is_empty() {
+            continue
+        }
+        let kw = parts[0u64]
+        if kw == "format" && parts.len() >= 2u64 {
+            if parts[1u64] == "ascii" {
+                fmt = PlyFormat.Ascii
+            } else if parts[1u64] == "binary_little_endian" {
+                fmt = PlyFormat.BinaryLe
+            } else if parts[1u64] == "binary_big_endian" {
+                fmt = PlyFormat.BinaryBe
+            } else {
+                fail std.Malformed { at: start }
+            }
+        } else if kw == "element" && parts.len() >= 3u64 {
+            in_element = parts[1u64].clone()
+            let cnt = try { std.num.parse_u64(parts[2u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+            if in_element == "vertex" {
+                vert_count = cnt
+            } else if in_element == "face" {
+                face_count = cnt
+            }
+        } else if kw == "property" {
+            if in_element == "vertex" && parts.len() >= 3u64 && parts[1u64] != "list" {
+                if parse_ply_type(parts[1u64]) is .Some(pt) {
+                    vert_props.push(PlyProp { name: parts[2u64].clone(), ty: pt })
+                }
+            } else if in_element == "face" && parts.len() >= 5u64 && parts[1u64] == "list" {
+                if parse_ply_type(parts[2u64]) is .Some(ct) {
+                    face_count_ty = ct
+                }
+                if parse_ply_type(parts[3u64]) is .Some(it) {
+                    face_idx_ty = it
+                }
+            }
+        }
+    }
+
+    if !saw_end || vert_count == 0u64 {
+        fail std.Malformed { at: at }
+    }
+
+    let out = blender_blood.mesh.Mesh.new(match fmt {
+        PlyFormat.Ascii => "ply-ascii",
+        PlyFormat.BinaryLe => "ply-binary-le",
+        PlyFormat.BinaryBe => "ply-binary-be",
+    })
+
+    let has_nrm = false
+    let has_uv = false
+    for vp in vert_props {
+        if vp.name == "nx" { has_nrm = true }
+        if vp.name == "u" || vp.name == "s" || vp.name == "texture_u" { has_uv = true }
+    }
+
+    if fmt == PlyFormat.Ascii {
+        let vi: u64 = 0u64
+        while vi < vert_count {
+            if at >= n {
+                fail std.Malformed { at }
+            }
+            let start = at
+            let end = std.bytes.next_line(data, mut at)
+            let line = data[start..end]
+            let lp = skip_ws(line, 0u64)
+            let vx = 0.0
+            let vy = 0.0
+            let vz = 0.0
+            let nx = 0.0
+            let ny = 1.0
+            let nz = 0.0
+            let u = 0.0
+            let v = 0.0
+            let pi: u64 = 0u64
+            while pi < vert_props.len() && lp < line.len() {
+                let le = next_tok_end(line, lp)
+                let val = parse_f64_slice(line[lp..le])
+                let pname = vert_props[pi].name
+                if pname == "x" { vx = val }
+                else if pname == "y" { vy = val }
+                else if pname == "z" { vz = val }
+                else if pname == "nx" { nx = val }
+                else if pname == "ny" { ny = val }
+                else if pname == "nz" { nz = val }
+                else if pname == "u" || pname == "s" || pname == "texture_u" { u = val }
+                else if pname == "v" || pname == "t" || pname == "texture_v" { v = val }
+                lp = skip_ws(line, le)
+                pi = pi + 1u64
+            }
+            out.positions.push(blender_blood.math3d.Vec3.new(vx, vy, vz))
+            if has_nrm { out.normals.push(blender_blood.math3d.Vec3.new(nx, ny, nz).normalize()) }
+            if has_uv { out.uvs.push(blender_blood.math3d.Vec2.new(u, v)) }
+            vi = vi + 1u64
+        }
+
+        let fi: u64 = 0u64
+        while fi < face_count && at < n {
+            let start = at
+            let end = std.bytes.next_line(data, mut at)
+            let line = data[start..end]
+            let lp = skip_ws(line, 0u64)
+            let le = next_tok_end(line, lp)
+            let cnt = parse_u64_slice(line[lp..le])
+            lp = skip_ws(line, le)
+            let fverts = Vec.new<u32>()
+            let k: u64 = 0u64
+            while k < cnt && lp < line.len() {
+                let ke = next_tok_end(line, lp)
+                fverts.push(parse_u64_slice(line[lp..ke]).to_u32())
+                lp = skip_ws(line, ke)
+                k = k + 1u64
+            }
+            if fverts.len() >= 3u64 {
+                let j: u64 = 1u64
+                while j + 1u64 < fverts.len() {
+                    out.indices.push(fverts[0u64])
+                    out.indices.push(fverts[j])
+                    out.indices.push(fverts[j + 1u64])
+                    out.tri_materials.push(0i32)
+                    j = j + 1u64
+                }
+            }
+            fi = fi + 1u64
+        }
+    } else {
+        let be = fmt == PlyFormat.BinaryBe
+        let pos = at
+        let vi: u64 = 0u64
+        while vi < vert_count {
+            let vx = 0.0
+            let vy = 0.0
+            let vz = 0.0
+            let nx = 0.0
+            let ny = 1.0
+            let nz = 0.0
+            let u = 0.0
+            let v = 0.0
+            let pi: u64 = 0u64
+            while pi < vert_props.len() {
+                let ty = vert_props[pi].ty
+                let val = read_ply_scalar_f64(data, pos, ty, be)?
+                pos = pos + ply_type_size(ty)
+                let pname = vert_props[pi].name
+                if pname == "x" { vx = val }
+                else if pname == "y" { vy = val }
+                else if pname == "z" { vz = val }
+                else if pname == "nx" { nx = val }
+                else if pname == "ny" { ny = val }
+                else if pname == "nz" { nz = val }
+                else if pname == "u" || pname == "s" || pname == "texture_u" { u = val }
+                else if pname == "v" || pname == "t" || pname == "texture_v" { v = val }
+                pi = pi + 1u64
+            }
+            out.positions.push(blender_blood.math3d.Vec3.new(vx, vy, vz))
+            if has_nrm { out.normals.push(blender_blood.math3d.Vec3.new(nx, ny, nz).normalize()) }
+            if has_uv { out.uvs.push(blender_blood.math3d.Vec2.new(u, v)) }
+            vi = vi + 1u64
+        }
+
+        let fi: u64 = 0u64
+        while fi < face_count {
+            let cnt = read_ply_scalar_u64(data, pos, face_count_ty, be)?
+            pos = pos + ply_type_size(face_count_ty)
+            let fverts = Vec.with_capacity<u32>(cnt)
+            let k: u64 = 0u64
+            while k < cnt {
+                let idx = read_ply_scalar_u64(data, pos, face_idx_ty, be)?.to_u32()
+                pos = pos + ply_type_size(face_idx_ty)
+                fverts.push(idx)
+                k = k + 1u64
+            }
+            if fverts.len() >= 3u64 {
+                let j: u64 = 1u64
+                while j + 1u64 < fverts.len() {
+                    out.indices.push(fverts[0u64])
+                    out.indices.push(fverts[j])
+                    out.indices.push(fverts[j + 1u64])
+                    out.tri_materials.push(0i32)
+                    j = j + 1u64
+                }
+            }
+            fi = fi + 1u64
+        }
+    }
+
+    out.materials.push(blender_blood.mesh.Material.default_named("PLY"))
+    if !has_nrm && !out.indices.is_empty() {
+        blender_blood.mesh.recompute_normals(mut out)
+    }
+    out
+}
+
+pub fn encode_ply_binary(m: blender_blood.mesh.Mesh) -> Vec<u8> {
+    let vcount = m.positions.len()
+    let tris = m.indices.len() / 3u64
+    let has_nrm = m.normals.len() == vcount && !m.normals.is_empty()
+    let has_uv = m.uvs.len() == vcount && !m.uvs.is_empty()
+
+    let out = std.bytes.Bytes.with_capacity(256u64 + vcount * 32u64 + tris * 13u64)
+    out.push_str("ply\nformat binary_little_endian 1.0\ncomment Exported by blender-blood\n")
+    out.push_str("element vertex "); out.push_u64(vcount); out.push_byte(10u8)
+    out.push_str("property float x\nproperty float y\nproperty float z\n")
+    if has_nrm {
+        out.push_str("property float nx\nproperty float ny\nproperty float nz\n")
+    }
+    if has_uv {
+        out.push_str("property float s\nproperty float t\n")
+    }
+    out.push_str("element face "); out.push_u64(tris); out.push_byte(10u8)
+    out.push_str("property list uchar uint vertex_indices\n")
+    out.push_str("end_header\n")
+
+    let i: u64 = 0u64
+    while i < vcount {
+        let p = m.positions[i]
+        blender_blood.math3d.push_f32_le(mut out, p.x)
+        blender_blood.math3d.push_f32_le(mut out, p.y)
+        blender_blood.math3d.push_f32_le(mut out, p.z)
+        if has_nrm {
+            let nrm = m.normals[i]
+            blender_blood.math3d.push_f32_le(mut out, nrm.x)
+            blender_blood.math3d.push_f32_le(mut out, nrm.y)
+            blender_blood.math3d.push_f32_le(mut out, nrm.z)
+        }
+        if has_uv {
+            let uv = m.uvs[i]
+            blender_blood.math3d.push_f32_le(mut out, uv.x)
+            blender_blood.math3d.push_f32_le(mut out, uv.y)
+        }
+        i = i + 1u64
+    }
+
+    let t: u64 = 0u64
+    while t < tris {
+        let base = t * 3u64
+        out.push_byte(3u8)
+        out.push_u32_le(m.indices[base])
+        out.push_u32_le(m.indices[base + 1u64])
+        out.push_u32_le(m.indices[base + 2u64])
+        t = t + 1u64
+    }
+
+    out.into_vec()
+}

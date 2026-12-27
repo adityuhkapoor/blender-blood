@@ -1,0 +1,7 @@
+build/
+.blood/
+*.o
+*.a
+*.tmp
+.DS_Store
+/blender-blood

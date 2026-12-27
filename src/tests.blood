@@ -1,0 +1,484 @@
+namespace blender_blood.tests
+
+test "math3d vec3 mat4 quat aabb and f32 le round-trip" {
+    let a = blender_blood.math3d.Vec3.new(1.0, 2.0, 3.0)
+    let b = blender_blood.math3d.Vec3.new(4.0, -5.0, 6.0)
+    assert std.f64.abs(a.dot(b) - 12.0) < 1.0e-9
+    let c = a.cross(b)
+    assert std.f64.abs(c.dot(a)) < 1.0e-9
+    assert std.f64.abs(c.dot(b)) < 1.0e-9
+
+    let m = blender_blood.math3d.Mat4.from_trs(
+        blender_blood.math3d.Vec3.new(10.0, 20.0, 30.0),
+        blender_blood.math3d.QUAT_IDENTITY,
+        blender_blood.math3d.Vec3.new(2.0, 2.0, 2.0),
+    )
+    let tp = m.transform_point(blender_blood.math3d.Vec3.new(1.0, 2.0, 3.0))
+    assert std.f64.abs(tp.x - 12.0) < 1.0e-9
+    assert std.f64.abs(tp.y - 24.0) < 1.0e-9
+    assert std.f64.abs(tp.z - 36.0) < 1.0e-9
+
+    let buf = std.bytes.Bytes.new()
+    blender_blood.math3d.push_f32_le(mut buf, -3.25)
+    let decoded = blender_blood.math3d.read_f32_le(buf.view_of(), 0u64)
+    assert std.f64.abs(decoded - (-3.25)) < 1.0e-6
+}
+
+test "obj and mtl parsing with ngons negative indices and round-trip" {
+    let mtl_txt = "newmtl RedAlloy\nKd 0.8 0.1 0.1\nPm 0.75\nPr 0.25\nmap_Kd albedo.png\n"
+    let mats = blender_blood.fmt_obj.parse_mtl_bytes(mtl_txt)
+    assert mats.len() == 1u64
+    assert mats[0u64].name == "RedAlloy"
+    assert mats[0u64].has_base_color_tex
+    assert std.f64.abs(mats[0u64].metallic - 0.75) < 1.0e-6
+
+    // Pentagon face (5 verts -> 3 triangles via fan triangulation) + negative relative indices
+    let obj_txt = "o Pent\nusemtl RedAlloy\nv 0 0 0\nv 1 0 0\nv 1.5 1 0\nv 0.5 1.8 0\nv -0.5 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0.5 1\nvt 0 1\nf -5/-5 -4/-4 -3/-3 -2/-2 -1/-1\n"
+    let m = blender_blood.fmt_obj.parse_obj_bytes(obj_txt, mats)?
+    assert m.vertex_count() == 5u64
+    assert m.tri_count() == 3u64
+    assert m.materials.len() == 1u64
+    assert m.uvs.len() == 5u64
+    assert m.normals.len() == 5u64
+
+    // Round-trip OBJ encode -> decode
+    let encoded = blender_blood.fmt_obj.encode_obj_bytes(m)
+    let m2 = blender_blood.fmt_obj.parse_obj_bytes(encoded.view_of(), Vec.new<blender_blood.mesh.Material>())?
+    assert m2.tri_count() == 3u64
+    assert m2.vertex_count() == 5u64
+}
+
+test "obj rejects empty or garbage input" {
+    let failed = try {
+        let _ = blender_blood.fmt_obj.parse_obj_bytes("not valid obj content\n", Vec.new<blender_blood.mesh.Material>())?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+    assert failed
+}
+
+test "stl binary ascii and solid-prefixed binary round-trip" {
+    let box_m = blender_blood.mesh.make_box(2.0, 2.0, 2.0)
+    let stl_bin = blender_blood.fmt_stl_ply.encode_stl_binary(box_m)
+    assert stl_bin.len() == 84u64 + 12u64 * 50u64
+
+    let parsed = blender_blood.fmt_stl_ply.parse_stl_bytes(stl_bin.view_of())?
+    assert parsed.tri_count() == 12u64
+    assert parsed.vertex_count() == 8u64
+    let rep = blender_blood.audit.audit_mesh(parsed, .None)
+    assert rep.is_watertight
+
+    // Binary STL whose 80-byte header begins with "solid" must still be detected as binary!
+    let tricked = std.bytes.Bytes.with_capacity(stl_bin.len())
+    tricked.push_str("solid_binary_tricky_header")
+    let pad = tricked.len()
+    while pad < 80u64 { tricked.push_byte(0u8); pad = pad + 1u64 }
+    tricked.push_bytes(stl_bin.view_of()[80u64..stl_bin.len()])
+    let parsed_tricked = blender_blood.fmt_stl_ply.parse_stl_bytes(tricked.view_of())?
+    assert parsed_tricked.source_format == "stl-binary"
+    assert parsed_tricked.tri_count() == 12u64
+
+    // ASCII STL
+    let ascii = "solid tri\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid tri\n"
+    let parsed_a = blender_blood.fmt_stl_ply.parse_stl_bytes(ascii)?
+    assert parsed_a.source_format == "stl-ascii"
+    assert parsed_a.tri_count() == 1u64
+}
+
+test "ply binary and ascii round-trip and negative corrupt fixture" {
+    let sphere = blender_blood.mesh.make_uv_sphere(1.0, 8u32, 12u32)
+    let ply_bin = blender_blood.fmt_stl_ply.encode_ply_binary(sphere)
+    let parsed = blender_blood.fmt_stl_ply.parse_ply_bytes(ply_bin.view_of())?
+    assert parsed.tri_count() == sphere.tri_count()
+    assert parsed.vertex_count() == sphere.vertex_count()
+    assert parsed.uvs.len() == sphere.vertex_count()
+
+    let ply_ascii = "ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n1 1 0\n0 1 0\n4 0 1 2 3\n"
+    let pa = blender_blood.fmt_stl_ply.parse_ply_bytes(ply_ascii)?
+    assert pa.tri_count() == 2u64
+
+    // Truncated binary PLY must fail cleanly
+    let trunc_failed = try {
+        let _ = blender_blood.fmt_stl_ply.parse_ply_bytes(ply_bin.view_of()[0u64..140u64])?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+    assert trunc_failed
+}
+
+test "glb round-trip preserves geometry materials uvs normals and bounds" {
+    let torus = blender_blood.mesh.make_torus(1.0, 0.35, 16u32, 10u32)
+    let glb = blender_blood.fmt_gltf.encode_glb_bytes(torus)
+    assert glb.len() > 100u64
+
+    let loaded = blender_blood.fmt_gltf.parse_glb_bytes(glb.view_of())?
+    assert loaded.source_format == "glb"
+    assert loaded.vertex_count() == torus.vertex_count()
+    assert loaded.tri_count() == torus.tri_count()
+    assert loaded.materials.len() == 1u64
+    assert loaded.materials[0u64].name == "BrushedAlloy"
+    assert loaded.uvs.len() == loaded.vertex_count()
+    assert loaded.normals.len() == loaded.vertex_count()
+
+    let a1 = blender_blood.mesh.compute_aabb(torus)
+    let a2 = blender_blood.mesh.compute_aabb(loaded)
+    assert std.f64.abs(a1.max.x - a2.max.x) < 1.0e-4
+    assert std.f64.abs(a1.min.y - a2.min.y) < 1.0e-4
+}
+
+test "gltf json with base64 data uri node transform skin bones and animation" {
+    // Build tiny binary buffer: 3 vertices (36 bytes) + 3 u16 indices (6 bytes) = 42 bytes
+    let bin = std.bytes.Bytes.new()
+    blender_blood.math3d.push_f32_le(mut bin, 0.0); blender_blood.math3d.push_f32_le(mut bin, 0.0); blender_blood.math3d.push_f32_le(mut bin, 0.0)
+    blender_blood.math3d.push_f32_le(mut bin, 1.0); blender_blood.math3d.push_f32_le(mut bin, 0.0); blender_blood.math3d.push_f32_le(mut bin, 0.0)
+    blender_blood.math3d.push_f32_le(mut bin, 0.0); blender_blood.math3d.push_f32_le(mut bin, 1.0); blender_blood.math3d.push_f32_le(mut bin, 0.0)
+    bin.push_u16_le(0u16); bin.push_u16_le(1u16); bin.push_u16_le(2u16)
+    let b64 = std.enc.base64_str(bin.view_of(), std.enc.Base64.Standard)
+    let blen = bin.len()
+
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}],"
+    json.push("\"nodes\":[")
+    json.push("{\"name\":\"MeshNode\",\"mesh\":0,\"translation\":[5.0,2.0,0.0]},")
+    json.push("{\"name\":\"RootBone\",\"children\":[2],\"translation\":[0.0,1.0,0.0]},")
+    json.push("{\"name\":\"SpineBone\",\"children\":[3],\"translation\":[0.0,0.5,0.0]},")
+    json.push("{\"name\":\"HeadBone\",\"translation\":[0.0,0.4,0.0]}")
+    json.push("],")
+    json.push("\"skins\":[{\"joints\":[1,2,3]}],")
+    json.push("\"animations\":[{\"name\":\"Idle\",\"channels\":[{\"sampler\":0}],\"samplers\":[{\"input\":2}]}],")
+    json.push("\"meshes\":[{\"name\":\"Tri\",\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}],")
+    json.push("\"buffers\":[{\"byteLength\":$blen,\"uri\":\"data:application/octet-stream;base64,$b64\"}],")
+    json.push("\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6}],")
+    json.push("\"accessors\":[")
+    json.push("{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},")
+    json.push("{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},")
+    json.push("{\"bufferView\":0,\"componentType\":5126,\"count\":1,\"type\":\"SCALAR\",\"max\":[2.5]}")
+    json.push("]}")
+
+    let m = blender_blood.fmt_gltf.parse_gltf_bytes(json, Vec.new<Vec<u8>>())?
+    assert m.tri_count() == 1u64
+    assert std.f64.abs(m.positions[0u64].x - 5.0) < 1.0e-5
+    assert std.f64.abs(m.positions[0u64].y - 2.0) < 1.0e-5
+    assert m.bones.len() == 3u64
+    assert m.bones[0u64].parent == -1i64
+    assert m.bones[1u64].parent == 0i64
+    assert m.bones[2u64].parent == 1i64
+    assert m.animations.len() == 1u64
+    assert std.f64.abs(m.animations[0u64].duration_sec - 2.5) < 1.0e-5
+
+    let rep = blender_blood.audit.audit_mesh(m, .None)
+    assert rep.bone_count == 3u64
+    assert rep.bone_max_depth == 3u64
+}
+
+test "glb rejects bad magic and truncated chunks" {
+    let bad_magic = try {
+        let _ = blender_blood.fmt_gltf.parse_glb_bytes("NOT_A_GLB_FILE_AT_ALL_0000")?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+    assert bad_magic
+}
+
+test "fbx binary 7.4 raw and zlib-compressed geometry plus bone hierarchy" {
+    let box_m = blender_blood.mesh.make_box(1.0, 2.0, 3.0)
+    box_m.bones.push(blender_blood.mesh.Bone {
+        name: "Hips",
+        parent: -1i64,
+        translation: blender_blood.math3d.VEC3_ZERO,
+        has_inverse_bind: false,
+    })
+    box_m.bones.push(blender_blood.mesh.Bone {
+        name: "Torso",
+        parent: 0i64,
+        translation: blender_blood.math3d.Vec3.new(0.0, 1.0, 0.0),
+        has_inverse_bind: false,
+    })
+
+    // Raw uncompressed arrays
+    let raw_fbx = blender_blood.fmt_fbx.encode_fbx74_minimal(box_m, false)
+    let p_raw = blender_blood.fmt_fbx.parse_fbx_bytes(raw_fbx.view_of())?
+    assert p_raw.vertex_count() == 8u64
+    assert p_raw.tri_count() == 12u64
+    assert p_raw.bones.len() == 2u64
+    assert p_raw.bones[0u64].name == "Hips"
+    assert p_raw.bones[1u64].parent == 0i64
+
+    // Zlib-compressed arrays
+    let comp_fbx = blender_blood.fmt_fbx.encode_fbx74_minimal(box_m, true)
+    let p_comp = blender_blood.fmt_fbx.parse_fbx_bytes(comp_fbx.view_of())?
+    assert p_comp.vertex_count() == 8u64
+    assert p_comp.tri_count() == 12u64
+    assert p_comp.bones.len() == 2u64
+
+    // Corrupt FBX header fails cleanly
+    let bad = try {
+        let _ = blender_blood.fmt_fbx.parse_fbx_bytes("BadFBXHeader01234567890123456789")?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+    assert bad
+}
+
+priv fn make_test_id_block(id_name: str, total_size: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(total_size)
+    let z: u64 = 0u64
+    while z < 16u64 { b.push_byte(0u8); z = z + 1u64 }
+    let i: u64 = 0u64
+    while i < id_name.len() && b.len() < total_size {
+        b.push_byte(id_name.byte(i))
+        i = i + 1u64
+    }
+    while b.len() < total_size { b.push_byte(0u8) }
+    b
+}
+
+priv fn push_test_bhead(mut out: std.bytes.Bytes, code: [u8], sdna_nr: i32, payload: [u8], large_bhead: bool) {
+    out.push_bytes(code)
+    if large_bhead {
+        out.push_u32_le(sdna_nr.to_u32())
+        out.push_u64_le(0u64)
+        out.push_u64_le(payload.len())
+        out.push_u64_le(1u64)
+    } else {
+        out.push_u32_le(payload.len().to_u32())
+        out.push_u64_le(0u64)
+        out.push_u32_le(sdna_nr.to_u32())
+        out.push_u32_le(1u32)
+    }
+    out.push_bytes(payload)
+}
+
+priv fn build_synthetic_blend(large_bhead: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    if large_bhead {
+        out.push_str("BLENDER17-01v0502")
+    } else {
+        out.push_str("BLENDER-v402")
+    }
+
+    let rend = std.bytes.Bytes.with_capacity(72u64)
+    rend.push_u32_le(1u32)
+    rend.push_u32_le(250u32)
+    rend.push_str("Scene")
+    while rend.len() < 72u64 { rend.push_byte(0u8) }
+    push_test_bhead(mut out, b"REND", 0i32, rend.view_of(), large_bhead)
+
+    let sc = make_test_id_block("SCScene", 88u64)
+    push_test_bhead(mut out, b"SC\0\0", 0i32, sc.view_of(), large_bhead)
+
+    let ob = make_test_id_block("OBHeroCube", 88u64)
+    push_test_bhead(mut out, b"OB\0\0", 0i32, ob.view_of(), large_bhead)
+
+    let me = make_test_id_block("MEHeroCube", 92u64)
+    me.put_u32_le(84u64, 8u32)
+    me.put_u32_le(88u64, 6u32)
+    push_test_bhead(mut out, b"ME\0\0", 1i32, me.view_of(), large_bhead)
+
+    let ma = make_test_id_block("MAStudioMat", 88u64)
+    push_test_bhead(mut out, b"MA\0\0", 0i32, ma.view_of(), large_bhead)
+
+    let dna = std.bytes.Bytes.with_capacity(256u64)
+    dna.push_str("SDNA")
+    dna.push_str("NAME")
+    dna.push_u32_le(7u32)
+    let names_list: Vec<str> = ["*next", "*prev", "name[66]", "id", "pad[2]", "verts_num", "faces_num"]
+    for nm in names_list {
+        dna.push_str(nm)
+        dna.push_byte(0u8)
+    }
+    while dna.len() % 4u64 != 0u64 { dna.push_byte(0u8) }
+
+    dna.push_str("TYPE")
+    dna.push_u32_le(5u32)
+    let types_list: Vec<str> = ["void", "char", "int", "ID", "Mesh"]
+    for ty in types_list {
+        dna.push_str(ty)
+        dna.push_byte(0u8)
+    }
+    while dna.len() % 4u64 != 0u64 { dna.push_byte(0u8) }
+
+    dna.push_str("TLEN")
+    dna.push_u16_le(0u16)
+    dna.push_u16_le(1u16)
+    dna.push_u16_le(4u16)
+    dna.push_u16_le(82u16)
+    dna.push_u16_le(92u16)
+    while dna.len() % 4u64 != 0u64 { dna.push_byte(0u8) }
+
+    dna.push_str("STRC")
+    dna.push_u32_le(2u32)
+    dna.push_u16_le(3u16); dna.push_u16_le(3u16)
+    dna.push_u16_le(0u16); dna.push_u16_le(0u16)
+    dna.push_u16_le(0u16); dna.push_u16_le(1u16)
+    dna.push_u16_le(1u16); dna.push_u16_le(2u16)
+    dna.push_u16_le(4u16); dna.push_u16_le(4u16)
+    dna.push_u16_le(3u16); dna.push_u16_le(3u16)
+    dna.push_u16_le(1u16); dna.push_u16_le(4u16)
+    dna.push_u16_le(2u16); dna.push_u16_le(5u16)
+    dna.push_u16_le(2u16); dna.push_u16_le(6u16)
+
+    push_test_bhead(mut out, b"DNA1", 0i32, dna.view_of(), large_bhead)
+
+    let empty = std.bytes.Bytes.new()
+    push_test_bhead(mut out, b"ENDB", 0i32, empty.view_of(), large_bhead)
+
+    out.into_vec()
+}
+
+test "blend binary inspector classic 12-byte large-bhead 17-byte gzip and zstd" {
+    // 1) Classic 12-byte Blender 4.02
+    let b4 = build_synthetic_blend(false)
+    let r4 = blender_blood.fmt_blend.inspect_blend_bytes(b4.view_of())?
+    assert r4.header_format == "classic-12"
+    assert r4.blender_version == "4.02"
+    assert r4.compression == "none"
+    assert r4.sdna_structs == 2u64
+    assert r4.objects.len() == 1u64
+    assert r4.objects[0u64] == "HeroCube"
+    assert r4.meshes.len() == 1u64
+    assert r4.meshes[0u64].verts == 8i64
+    assert r4.meshes[0u64].faces == 6i64
+    assert r4.render_frame_start == 1i32
+    assert r4.render_frame_end == 250i32
+
+    // 2) Blender 5.0+ 17-byte LargeBHead8
+    let b5 = build_synthetic_blend(true)
+    let r5 = blender_blood.fmt_blend.inspect_blend_bytes(b5.view_of())?
+    assert r5.header_format == "large-bhead-17"
+    assert r5.blender_version == "5.02"
+    assert r5.meshes.len() == 1u64
+    assert r5.meshes[0u64].verts == 8i64
+
+    // 3) Gzip-compressed .blend
+    let gz = std.compress.gzip.compress(b4.view_of())
+    let rgz = blender_blood.fmt_blend.inspect_blend_bytes(gz.view_of())?
+    assert rgz.compression == "gzip"
+    assert rgz.objects.len() == 1u64
+
+    // 4) Zstd-compressed .blend
+    let zs = std.compress.zstd.compress(b5.view_of())
+    let rzs = blender_blood.fmt_blend.inspect_blend_bytes(zs.view_of())?
+    assert rzs.compression == "zstd"
+    assert rzs.blender_version == "5.02"
+    assert rzs.materials.len() == 1u64
+    assert rzs.materials[0u64] == "StudioMat"
+
+    // 5) Corrupt .blend fails cleanly
+    let bad = try {
+        let _ = blender_blood.fmt_blend.inspect_blend_bytes("NOT_A_BLEND_FILE_123456")?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+    assert bad
+}
+
+test "audit detects watertightness degenerates non-manifold and tri budget" {
+    let box_m = blender_blood.mesh.make_box(2.0, 2.0, 2.0)
+    let r_pass = blender_blood.audit.audit_mesh(box_m, .Some(12u64))
+    assert r_pass.is_watertight
+    assert r_pass.degenerate_triangles == 0u64
+    assert r_pass.non_manifold_edges == 0u64
+    assert r_pass.boundary_edges == 0u64
+    assert std.f64.abs(r_pass.surface_area - 24.0) < 1.0e-5
+    assert std.f64.abs(r_pass.signed_volume - 8.0) < 1.0e-5
+    assert r_pass.budget_passed
+
+    let r_fail = blender_blood.audit.audit_mesh(box_m, .Some(10u64))
+    assert !r_fail.budget_passed
+
+    // Add a degenerate triangle and an extra triangle sharing an edge (non-manifold)
+    box_m.indices.push(0u32); box_m.indices.push(0u32); box_m.indices.push(1u32)
+    box_m.indices.push(0u32); box_m.indices.push(1u32); box_m.indices.push(2u32)
+    let r_bad = blender_blood.audit.audit_mesh(box_m, .None)
+    assert r_bad.degenerate_triangles == 1u64
+    assert r_bad.non_manifold_edges > 0u64
+    assert !r_bad.is_watertight
+}
+
+test "mesh transforms scale center ground and flip winding" {
+    let box_m = blender_blood.mesh.make_box(2.0, 2.0, 2.0)
+    blender_blood.mesh.scale_mesh(mut box_m, 2.0)
+    let a1 = blender_blood.mesh.compute_aabb(box_m)
+    assert std.f64.abs(a1.size().y - 4.0) < 1.0e-6
+
+    blender_blood.mesh.ground_mesh(mut box_m)
+    let a2 = blender_blood.mesh.compute_aabb(box_m)
+    assert std.f64.abs(a2.min.y) < 1.0e-6
+    assert std.f64.abs(a2.max.y - 4.0) < 1.0e-6
+
+    blender_blood.mesh.center_mesh(mut box_m)
+    let a3 = blender_blood.mesh.compute_aabb(box_m)
+    assert std.f64.abs(a3.center().y) < 1.0e-6
+}
+
+test "qem decimation reduces triangle count while preserving bounding volume" {
+    let sphere = blender_blood.mesh.make_uv_sphere(1.0, 16u32, 24u32)
+    let orig_tris = sphere.tri_count()
+    assert orig_tris > 600u64
+
+    let dec = blender_blood.decimate.decimate_ratio(sphere, 0.35)
+    let new_tris = dec.tri_count()
+    assert new_tris < orig_tris / 2u64
+    assert new_tris >= 150u64
+
+    // Bounding box should stay close to unit sphere [-1, 1]
+    let b = blender_blood.mesh.compute_aabb(dec)
+    assert b.size().x > 1.7 && b.size().x < 2.2
+    assert b.size().y > 1.7 && b.size().y < 2.2
+    assert b.size().z > 1.7 && b.size().z < 2.2
+    assert dec.normals.len() == dec.vertex_count()
+    assert dec.uvs.len() == dec.vertex_count()
+}
+
+test "headless pbr shadow ssao render and turnaround contact sheet produce valid non-blank pngs" {
+    let sphere = blender_blood.mesh.make_uv_sphere(1.0, 14u32, 20u32)
+    let opts = blender_blood.render.RenderOptions.default()
+    opts.width = 160u32
+    opts.height = 160u32
+    let fb = blender_blood.render.render_mesh(sphere, opts)
+    let png = blender_blood.render.encode_png(fb)
+    let info = blender_blood.render.validate_png(png.view_of())?
+    assert info.width == 160u32
+    assert info.height == 160u32
+    assert info.bit_depth == 8u8
+    assert info.color_type == 6u8
+
+    // Verify rendered object actually shades pixels (center pixel differs from corner background)
+    let corner_r = fb.pixels[0u64]
+    let center_idx = (80u64 * 160u64 + 80u64) * 4u64
+    let center_r = fb.pixels[center_idx]
+    assert center_r != corner_r
+
+    // 4-view turnaround contact sheet
+    let topts = blender_blood.render.RenderOptions.default()
+    topts.width = 96u32
+    topts.height = 96u32
+    let sheet = blender_blood.render.render_turntable(sphere, [0.0, 90.0, 180.0, 35.0], topts)
+    let sheet_png = blender_blood.render.encode_png(sheet)
+    let sinfo = blender_blood.render.validate_png(sheet_png.view_of())?
+    assert sinfo.width == 96u32 * 2u32 + 2u32
+    assert sinfo.height == 96u32 * 2u32 + 2u32
+}
+
+test "cli dispatch planner enforces side-effect-safe pre-run fallback for bpy scripts" {
+    assert blender_blood.cli.plan_dispatch(["--version"], false) == blender_blood.cli.DispatchMode.ShowVersion
+    assert blender_blood.cli.plan_dispatch(["--help"], false) == blender_blood.cli.DispatchMode.ShowHelp
+    assert blender_blood.cli.plan_dispatch(["inspect", "mesh.glb"], false) == blender_blood.cli.DispatchMode.NativeSubcmd
+    assert blender_blood.cli.plan_dispatch(["-b", "scene.blend"], false)
+        == blender_blood.cli.DispatchMode.BlendBackgroundInspect("scene.blend")
+
+    // Arbitrary python scripts MUST trigger upstream fallback before any side effects
+    assert blender_blood.cli.plan_dispatch(["-b", "scene.blend", "-P", "script.py"], false)
+        == blender_blood.cli.DispatchMode.FallbackUpstream
+    assert blender_blood.cli.plan_dispatch(["--background", "--python-expr", "import bpy"], false)
+        == blender_blood.cli.DispatchMode.FallbackUpstream
+    assert blender_blood.cli.plan_dispatch(["-b", "scene.blend", "-f", "1"], false)
+        == blender_blood.cli.DispatchMode.FallbackUpstream
+    assert blender_blood.cli.plan_dispatch(["inspect", "mesh.glb"], true)
+        == blender_blood.cli.DispatchMode.FallbackUpstream
+}

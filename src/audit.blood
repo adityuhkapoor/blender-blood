@@ -1,0 +1,270 @@
+namespace blender_blood.audit
+
+// Fast Pure-Blood 3D Mesh & Rig Audit Engine.
+// Computes triangle/vertex budgets, bounding box/extents, surface area, signed volume,
+// UV coverage, degenerate triangles, boundary & non-manifold edges, watertightness,
+// skeleton hierarchy depth, and material/texture inventory.
+
+@derive(Show)
+pub struct AuditReport {
+    pub source_format: str,
+    pub vertex_count: u64,
+    pub triangle_count: u64,
+    pub submesh_count: u64,
+    pub material_count: u64,
+    pub textured_material_count: u64,
+    pub bone_count: u64,
+    pub bone_max_depth: u64,
+    pub animation_count: u64,
+    pub bbox_min: blender_blood.math3d.Vec3,
+    pub bbox_max: blender_blood.math3d.Vec3,
+    pub bbox_size: blender_blood.math3d.Vec3,
+    pub surface_area: f64,
+    pub signed_volume: f64,
+    pub has_normals: bool,
+    pub has_uvs: bool,
+    pub uv_coverage_pct: f64,
+    pub uv_out_of_bounds_verts: u64,
+    pub degenerate_triangles: u64,
+    pub boundary_edges: u64,
+    pub non_manifold_edges: u64,
+    pub is_watertight: bool,
+    pub budget_max_tris: Option<u64>,
+    pub budget_passed: bool,
+    pub material_names: Vec<str>,
+    pub bone_names: Vec<str>,
+}
+
+priv fn undirected_edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a.to_u64() } else { b.to_u64() }
+    let hi = if a < b { b.to_u64() } else { a.to_u64() }
+    (lo << 32u64) | hi
+}
+
+priv fn record_edge(mut edges: Map<u64, u32>, a: u32, b: u32) {
+    let k = undirected_edge_key(a, b)
+    let prev = edges.lookup(k) ?? 0u32
+    edges.insert(k, prev + 1u32)
+}
+
+priv fn compute_bone_depth(bones: Vec<blender_blood.mesh.Bone>) -> u64 {
+    let max_d: u64 = 0u64
+    let i: u64 = 0u64
+    let n = bones.len()
+    while i < n {
+        let d: u64 = 1u64
+        let cur = bones[i].parent
+        let guard: u64 = 0u64
+        while cur >= 0i64 && cur.to_u64() < n && guard < n {
+            d = d + 1u64
+            cur = bones[cur.to_u64()].parent
+            guard = guard + 1u64
+        }
+        if d > max_d {
+            max_d = d
+        }
+        i = i + 1u64
+    }
+    max_d
+}
+
+pub fn audit_mesh(m: blender_blood.mesh.Mesh, max_tris_budget: Option<u64>) -> AuditReport {
+    let vcount = m.positions.len()
+    let tris = m.indices.len() / 3u64
+    let bounds = blender_blood.mesh.compute_aabb(m)
+    let bmin = if bounds.valid { bounds.min } else { blender_blood.math3d.VEC3_ZERO }
+    let bmax = if bounds.valid { bounds.max } else { blender_blood.math3d.VEC3_ZERO }
+    let bsize = if bounds.valid { bounds.size() } else { blender_blood.math3d.VEC3_ZERO }
+
+    let has_normals = m.normals.len() == vcount && vcount > 0u64
+    let has_uvs = m.uvs.len() == vcount && vcount > 0u64
+
+    let surface_area = 0.0
+    let signed_vol6 = 0.0
+    let uv_area = 0.0
+    let degenerate_tris: u64 = 0u64
+    let edges = Map.new<u64, u32>()
+
+    let t: u64 = 0u64
+    while t < tris {
+        let base = t * 3u64
+        let i0 = m.indices[base]
+        let i1 = m.indices[base + 1u64]
+        let i2 = m.indices[base + 2u64]
+        if i0 == i1 || i1 == i2 || i2 == i0
+            || i0.to_u64() >= vcount || i1.to_u64() >= vcount || i2.to_u64() >= vcount
+        {
+            degenerate_tris = degenerate_tris + 1u64
+            t = t + 1u64
+            continue
+        }
+        let p0 = m.positions[i0.to_u64()]
+        let p1 = m.positions[i1.to_u64()]
+        let p2 = m.positions[i2.to_u64()]
+        let cross = p1.sub(p0).cross(p2.sub(p0))
+        let area = 0.5 * cross.length()
+        if area <= 1.0e-12 {
+            degenerate_tris = degenerate_tris + 1u64
+        } else {
+            surface_area = surface_area + area
+            signed_vol6 = signed_vol6 + p0.dot(p1.cross(p2))
+        }
+
+        if has_uvs {
+            let u0 = m.uvs[i0.to_u64()]
+            let u1 = m.uvs[i1.to_u64()]
+            let u2 = m.uvs[i2.to_u64()]
+            let du1 = u1.x - u0.x
+            let dv1 = u1.y - u0.y
+            let du2 = u2.x - u0.x
+            let dv2 = u2.y - u0.y
+            uv_area = uv_area + 0.5 * std.f64.abs(du1 * dv2 - dv1 * du2)
+        }
+
+        record_edge(mut edges, i0, i1)
+        record_edge(mut edges, i1, i2)
+        record_edge(mut edges, i2, i0)
+        t = t + 1u64
+    }
+
+    let boundary_edges: u64 = 0u64
+    let non_manifold_edges: u64 = 0u64
+    let vals = edges.values_view()
+    let ei: u64 = 0u64
+    while ei < vals.len() {
+        let cnt = vals[ei]
+        if cnt == 1u32 {
+            boundary_edges = boundary_edges + 1u64
+        } else if cnt > 2u32 {
+            non_manifold_edges = non_manifold_edges + 1u64
+        }
+        ei = ei + 1u64
+    }
+
+    let uv_oob: u64 = 0u64
+    if has_uvs {
+        for uv in m.uvs {
+            if uv.x < -1.0e-4 || uv.x > 1.0001 || uv.y < -1.0e-4 || uv.y > 1.0001 {
+                uv_oob = uv_oob + 1u64
+            }
+        }
+    }
+
+    let tex_mats: u64 = 0u64
+    let mat_names = Vec.with_capacity<str>(m.materials.len())
+    for mat in m.materials {
+        if mat.has_base_color_tex { tex_mats = tex_mats + 1u64 }
+        mat_names.push(mat.name.clone())
+    }
+
+    let bone_names = Vec.with_capacity<str>(m.bones.len())
+    for b in m.bones {
+        bone_names.push(b.name.clone())
+    }
+
+    let is_watertight = tris > 0u64 && boundary_edges == 0u64 && non_manifold_edges == 0u64
+    let budget_passed = if max_tris_budget is .Some(limit) {
+        tris <= limit
+    } else {
+        true
+    }
+
+    AuditReport {
+        source_format: m.source_format.clone(),
+        vertex_count: vcount,
+        triangle_count: tris,
+        submesh_count: m.submeshes.len(),
+        material_count: m.materials.len(),
+        textured_material_count: tex_mats,
+        bone_count: m.bones.len(),
+        bone_max_depth: compute_bone_depth(m.bones),
+        animation_count: m.animations.len(),
+        bbox_min: bmin,
+        bbox_max: bmax,
+        bbox_size: bsize,
+        surface_area,
+        signed_volume: signed_vol6 / 6.0,
+        has_normals,
+        has_uvs,
+        uv_coverage_pct: blender_blood.math3d.clamp_f64(uv_area * 100.0, 0.0, 1000.0),
+        uv_out_of_bounds_verts: uv_oob,
+        degenerate_triangles: degenerate_tris,
+        boundary_edges,
+        non_manifold_edges,
+        is_watertight,
+        budget_max_tris: max_tris_budget,
+        budget_passed,
+        material_names: mat_names,
+        bone_names,
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b >= 32u8 { out.push_byte(b) }
+        i = i + 1u64
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_vec3_json(mut out: std.bytes.Bytes, v: blender_blood.math3d.Vec3) {
+    out.push_byte(91u8)
+    blender_blood.math3d.push_f64_fixed(mut out, v.x, 5u64); out.push_str(", ")
+    blender_blood.math3d.push_f64_fixed(mut out, v.y, 5u64); out.push_str(", ")
+    blender_blood.math3d.push_f64_fixed(mut out, v.z, 5u64)
+    out.push_byte(93u8)
+}
+
+priv fn push_str_arr(mut out: std.bytes.Bytes, arr: Vec<str>) {
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < arr.len() {
+        if i > 0u64 { out.push_str(", ") }
+        push_json_str(mut out, arr[i])
+        i = i + 1u64
+    }
+    out.push_byte(93u8)
+}
+
+pub fn format_audit_json(r: AuditReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\n")
+    out.push_str("  \"format\": "); push_json_str(mut out, r.source_format); out.push_str(",\n")
+    out.push_str("  \"vertices\": "); out.push_u64(r.vertex_count); out.push_str(",\n")
+    out.push_str("  \"triangles\": "); out.push_u64(r.triangle_count); out.push_str(",\n")
+    out.push_str("  \"submeshes\": "); out.push_u64(r.submesh_count); out.push_str(",\n")
+    out.push_str("  \"materials\": "); out.push_u64(r.material_count); out.push_str(",\n")
+    out.push_str("  \"textured_materials\": "); out.push_u64(r.textured_material_count); out.push_str(",\n")
+    out.push_str("  \"bones\": "); out.push_u64(r.bone_count); out.push_str(",\n")
+    out.push_str("  \"bone_max_depth\": "); out.push_u64(r.bone_max_depth); out.push_str(",\n")
+    out.push_str("  \"animations\": "); out.push_u64(r.animation_count); out.push_str(",\n")
+    out.push_str("  \"bbox_min\": "); push_vec3_json(mut out, r.bbox_min); out.push_str(",\n")
+    out.push_str("  \"bbox_max\": "); push_vec3_json(mut out, r.bbox_max); out.push_str(",\n")
+    out.push_str("  \"bbox_size\": "); push_vec3_json(mut out, r.bbox_size); out.push_str(",\n")
+    out.push_str("  \"surface_area\": "); blender_blood.math3d.push_f64_fixed(mut out, r.surface_area, 5u64); out.push_str(",\n")
+    out.push_str("  \"signed_volume\": "); blender_blood.math3d.push_f64_fixed(mut out, r.signed_volume, 5u64); out.push_str(",\n")
+    out.push_str("  \"has_normals\": "); out.push_str(if r.has_normals { "true" } else { "false" }); out.push_str(",\n")
+    out.push_str("  \"has_uvs\": "); out.push_str(if r.has_uvs { "true" } else { "false" }); out.push_str(",\n")
+    out.push_str("  \"uv_coverage_pct\": "); blender_blood.math3d.push_f64_fixed(mut out, r.uv_coverage_pct, 2u64); out.push_str(",\n")
+    out.push_str("  \"uv_out_of_bounds_verts\": "); out.push_u64(r.uv_out_of_bounds_verts); out.push_str(",\n")
+    out.push_str("  \"degenerate_triangles\": "); out.push_u64(r.degenerate_triangles); out.push_str(",\n")
+    out.push_str("  \"boundary_edges\": "); out.push_u64(r.boundary_edges); out.push_str(",\n")
+    out.push_str("  \"non_manifold_edges\": "); out.push_u64(r.non_manifold_edges); out.push_str(",\n")
+    out.push_str("  \"is_watertight\": "); out.push_str(if r.is_watertight { "true" } else { "false" }); out.push_str(",\n")
+    if r.budget_max_tris is .Some(lim) {
+        out.push_str("  \"budget_max_tris\": "); out.push_u64(lim); out.push_str(",\n")
+    } else {
+        out.push_str("  \"budget_max_tris\": null,\n")
+    }
+    out.push_str("  \"budget_passed\": "); out.push_str(if r.budget_passed { "true" } else { "false" }); out.push_str(",\n")
+    out.push_str("  \"material_names\": "); push_str_arr(mut out, r.material_names); out.push_str(",\n")
+    out.push_str("  \"bone_names\": "); push_str_arr(mut out, r.bone_names); out.push_str("\n")
+    out.push_str("}\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}

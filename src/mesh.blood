@@ -1,0 +1,413 @@
+namespace blender_blood.mesh
+
+@derive(Show)
+pub struct Material {
+    pub name: str,
+    pub base_color: [f64; 4],
+    pub metallic: f64,
+    pub roughness: f64,
+    pub emissive: [f64; 3],
+    pub has_base_color_tex: bool,
+    pub texture_name: str,
+}
+
+pub fn Material.default_named(name: str) -> Material {
+    Material {
+        name: name.clone(),
+        base_color: [0.76, 0.78, 0.82, 1.0],
+        metallic: 0.08,
+        roughness: 0.48,
+        emissive: [0.0, 0.0, 0.0],
+        has_base_color_tex: false,
+        texture_name: "",
+    }
+}
+
+pub fn Material.clone_mat(m: Material) -> Material {
+    Material {
+        name: m.name.clone(),
+        base_color: m.base_color,
+        metallic: m.metallic,
+        roughness: m.roughness,
+        emissive: m.emissive,
+        has_base_color_tex: m.has_base_color_tex,
+        texture_name: m.texture_name.clone(),
+    }
+}
+
+@derive(Show)
+pub struct Bone {
+    pub name: str,
+    pub parent: i64,
+    pub translation: blender_blood.math3d.Vec3,
+    pub has_inverse_bind: bool,
+}
+
+@derive(Show)
+pub struct AnimationClip {
+    pub name: str,
+    pub channel_count: u64,
+    pub duration_sec: f64,
+}
+
+@derive(Show)
+pub struct SubMesh {
+    pub name: str,
+    pub material_idx: i64,
+    pub tri_start: u64,
+    pub tri_count: u64,
+}
+
+@derive(Show)
+pub struct Mesh {
+    pub positions: Vec<blender_blood.math3d.Vec3>,
+    pub normals: Vec<blender_blood.math3d.Vec3>,
+    pub uvs: Vec<blender_blood.math3d.Vec2>,
+    pub indices: Vec<u32>,
+    pub tri_materials: Vec<i32>,
+    pub materials: Vec<Material>,
+    pub submeshes: Vec<SubMesh>,
+    pub bones: Vec<Bone>,
+    pub animations: Vec<AnimationClip>,
+    pub source_format: str,
+    pub warnings: Vec<str>,
+}
+
+pub fn Mesh.new(source_format: str) -> Mesh {
+    Mesh {
+        positions: Vec.new<blender_blood.math3d.Vec3>(),
+        normals: Vec.new<blender_blood.math3d.Vec3>(),
+        uvs: Vec.new<blender_blood.math3d.Vec2>(),
+        indices: Vec.new<u32>(),
+        tri_materials: Vec.new<i32>(),
+        materials: Vec.new<Material>(),
+        submeshes: Vec.new<SubMesh>(),
+        bones: Vec.new<Bone>(),
+        animations: Vec.new<AnimationClip>(),
+        source_format: source_format.clone(),
+        warnings: Vec.new<str>(),
+    }
+}
+
+pub fn Mesh.tri_count(m: Mesh) -> u64 {
+    m.indices.len() / 3u64
+}
+
+pub fn Mesh.vertex_count(m: Mesh) -> u64 {
+    m.positions.len()
+}
+
+pub fn compute_aabb(m: Mesh) -> blender_blood.math3d.Aabb {
+    let box_b = blender_blood.math3d.Aabb.empty()
+    let i: u64 = 0u64
+    let n = m.positions.len()
+    while i < n {
+        box_b = box_b.expand(m.positions[i])
+        i = i + 1u64
+    }
+    box_b
+}
+
+pub fn scale_mesh(mut m: Mesh, factor: f64) {
+    let i: u64 = 0u64
+    let n = m.positions.len()
+    while i < n {
+        m.positions[i] = m.positions[i].scale(factor)
+        i = i + 1u64
+    }
+    if factor < 0.0 {
+        flip_winding(mut m)
+    }
+}
+
+pub fn center_mesh(mut m: Mesh) {
+    let bounds = compute_aabb(m)
+    if !bounds.valid {
+        return
+    }
+    let c = bounds.center()
+    let i: u64 = 0u64
+    let n = m.positions.len()
+    while i < n {
+        m.positions[i] = m.positions[i].sub(c)
+        i = i + 1u64
+    }
+}
+
+pub fn ground_mesh(mut m: Mesh) {
+    let bounds = compute_aabb(m)
+    if !bounds.valid {
+        return
+    }
+    let dy = bounds.min.y
+    let i: u64 = 0u64
+    let n = m.positions.len()
+    while i < n {
+        let p = m.positions[i]
+        m.positions[i] = blender_blood.math3d.Vec3.new(p.x, p.y - dy, p.z)
+        i = i + 1u64
+    }
+}
+
+pub fn flip_winding(mut m: Mesh) {
+    let t: u64 = 0u64
+    let tris = m.indices.len() / 3u64
+    while t < tris {
+        let base = t * 3u64
+        let tmp = m.indices[base + 1u64]
+        m.indices[base + 1u64] = m.indices[base + 2u64]
+        m.indices[base + 2u64] = tmp
+        t = t + 1u64
+    }
+    let i: u64 = 0u64
+    while i < m.normals.len() {
+        m.normals[i] = m.normals[i].neg()
+        i = i + 1u64
+    }
+}
+
+// Recomputes area-weighted smooth vertex normals across all triangles.
+pub fn recompute_normals(mut m: Mesh) {
+    let vcount = m.positions.len()
+    let accum = Vec.filled<blender_blood.math3d.Vec3>(vcount, blender_blood.math3d.VEC3_ZERO)
+    let tris = m.indices.len() / 3u64
+    let t: u64 = 0u64
+    while t < tris {
+        let base = t * 3u64
+        let i0 = m.indices[base].to_u64()
+        let i1 = m.indices[base + 1u64].to_u64()
+        let i2 = m.indices[base + 2u64].to_u64()
+        if i0 < vcount && i1 < vcount && i2 < vcount {
+            let p0 = m.positions[i0]
+            let p1 = m.positions[i1]
+            let p2 = m.positions[i2]
+            let e1 = p1.sub(p0)
+            let e2 = p2.sub(p0)
+            let fn_area = e1.cross(e2)
+            accum[i0] = accum[i0].add(fn_area)
+            accum[i1] = accum[i1].add(fn_area)
+            accum[i2] = accum[i2].add(fn_area)
+        }
+        t = t + 1u64
+    }
+    m.normals = Vec.with_capacity<blender_blood.math3d.Vec3>(vcount)
+    let i: u64 = 0u64
+    while i < vcount {
+        let nrm = accum[i].normalize()
+        if nrm.length_sq() < 1.0e-12 {
+            m.normals.push(blender_blood.math3d.VEC3_Y)
+        } else {
+            m.normals.push(nrm)
+        }
+        i = i + 1u64
+    }
+}
+
+// Ensure tri_materials has one entry per triangle.
+pub fn ensure_tri_materials(mut m: Mesh, default_mat: i32) {
+    let tris = m.indices.len() / 3u64
+    if m.tri_materials.len() < tris {
+        m.tri_materials.reserve(tris - m.tri_materials.len())
+        while m.tri_materials.len() < tris {
+            m.tri_materials.push(default_mat)
+        }
+    }
+}
+
+// Procedural watertight box mesh (8 welded vertices, 12 triangles) for tests & benchmarks.
+pub fn make_box(sx: f64, sy: f64, sz: f64) -> Mesh {
+    let hx = sx * 0.5
+    let hy = sy * 0.5
+    let hz = sz * 0.5
+    let m = Mesh.new("procedural")
+    m.positions = [
+        blender_blood.math3d.Vec3.new(-hx, -hy, -hz),
+        blender_blood.math3d.Vec3.new(hx, -hy, -hz),
+        blender_blood.math3d.Vec3.new(hx, hy, -hz),
+        blender_blood.math3d.Vec3.new(-hx, hy, -hz),
+        blender_blood.math3d.Vec3.new(-hx, -hy, hz),
+        blender_blood.math3d.Vec3.new(hx, -hy, hz),
+        blender_blood.math3d.Vec3.new(hx, hy, hz),
+        blender_blood.math3d.Vec3.new(-hx, hy, hz),
+    ]
+    m.uvs = [
+        blender_blood.math3d.Vec2.new(0.0, 0.0),
+        blender_blood.math3d.Vec2.new(1.0, 0.0),
+        blender_blood.math3d.Vec2.new(1.0, 1.0),
+        blender_blood.math3d.Vec2.new(0.0, 1.0),
+        blender_blood.math3d.Vec2.new(0.0, 0.0),
+        blender_blood.math3d.Vec2.new(1.0, 0.0),
+        blender_blood.math3d.Vec2.new(1.0, 1.0),
+        blender_blood.math3d.Vec2.new(0.0, 1.0),
+    ]
+    m.indices = [
+        // Front (+Z)
+        4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
+        // Back (-Z)
+        1u32, 0u32, 3u32, 1u32, 3u32, 2u32,
+        // Right (+X)
+        5u32, 1u32, 2u32, 5u32, 2u32, 6u32,
+        // Left (-X)
+        0u32, 4u32, 7u32, 0u32, 7u32, 3u32,
+        // Top (+Y)
+        7u32, 6u32, 2u32, 7u32, 2u32, 3u32,
+        // Bottom (-Y)
+        0u32, 1u32, 5u32, 0u32, 5u32, 4u32,
+    ]
+    m.materials.push(Material.default_named("DefaultBox"))
+    ensure_tri_materials(mut m, 0i32)
+    recompute_normals(mut m)
+    m
+}
+
+// Procedural watertight UV sphere for QEM decimation, rendering, and benchmarking.
+pub fn make_uv_sphere(radius: f64, rings: u32, sectors: u32) -> Mesh {
+    let r = if rings < 3u32 { 3u32 } else { rings }
+    let s = if sectors < 4u32 { 4u32 } else { sectors }
+    let m = Mesh.new("procedural")
+
+    // Top pole (0)
+    m.positions.push(blender_blood.math3d.Vec3.new(0.0, radius, 0.0))
+    m.normals.push(blender_blood.math3d.Vec3.new(0.0, 1.0, 0.0))
+    m.uvs.push(blender_blood.math3d.Vec2.new(0.5, 1.0))
+
+    // Interior rings
+    let ri: u32 = 1u32
+    while ri < r {
+        let v_frac = ri.to_f64() / r.to_f64()
+        let phi = v_frac * blender_blood.math3d.PI
+        let sp = std.f64.sin(phi)
+        let cp = std.f64.cos(phi)
+        let si: u32 = 0u32
+        while si < s {
+            let u_frac = si.to_f64() / s.to_f64()
+            let theta = u_frac * blender_blood.math3d.TAU
+            let nx = sp * std.f64.cos(theta)
+            let ny = cp
+            let nz = sp * std.f64.sin(theta)
+            m.positions.push(blender_blood.math3d.Vec3.new(nx * radius, ny * radius, nz * radius))
+            m.normals.push(blender_blood.math3d.Vec3.new(nx, ny, nz))
+            m.uvs.push(blender_blood.math3d.Vec2.new(u_frac, 1.0 - v_frac))
+            si = si + 1u32
+        }
+        ri = ri + 1u32
+    }
+
+    // Bottom pole
+    let bottom_idx = m.positions.len().to_u32()
+    m.positions.push(blender_blood.math3d.Vec3.new(0.0, -radius, 0.0))
+    m.normals.push(blender_blood.math3d.Vec3.new(0.0, -1.0, 0.0))
+    m.uvs.push(blender_blood.math3d.Vec2.new(0.5, 0.0))
+
+    // Top cap
+    let si: u32 = 0u32
+    while si < s {
+        let next = (si + 1u32) % s
+        m.indices.push(0u32)
+        m.indices.push(1u32 + next)
+        m.indices.push(1u32 + si)
+        si = si + 1u32
+    }
+
+    // Middle quads
+    let ri2: u32 = 0u32
+    while ri2 + 2u32 < r {
+        let row_a = 1u32 + ri2 * s
+        let row_b = 1u32 + (ri2 + 1u32) * s
+        let si2: u32 = 0u32
+        while si2 < s {
+            let next = (si2 + 1u32) % s
+            let a0 = row_a + si2
+            let a1 = row_a + next
+            let b0 = row_b + si2
+            let b1 = row_b + next
+            m.indices.push(a0)
+            m.indices.push(a1)
+            m.indices.push(b0)
+            m.indices.push(a1)
+            m.indices.push(b1)
+            m.indices.push(b0)
+            si2 = si2 + 1u32
+        }
+        ri2 = ri2 + 1u32
+    }
+
+    // Bottom cap
+    let last_row = 1u32 + (r - 2u32) * s
+    let si3: u32 = 0u32
+    while si3 < s {
+        let next = (si3 + 1u32) % s
+        m.indices.push(last_row + si3)
+        m.indices.push(last_row + next)
+        m.indices.push(bottom_idx)
+        si3 = si3 + 1u32
+    }
+
+    let mat = Material.default_named("StudioClay")
+    mat.base_color = [0.78, 0.54, 0.38, 1.0]
+    mat.metallic = 0.15
+    mat.roughness = 0.35
+    m.materials.push(move mat)
+    ensure_tri_materials(mut m, 0i32)
+    m
+}
+
+// Procedural watertight torus for rendering & QEM benchmark.
+pub fn make_torus(major_r: f64, minor_r: f64, major_seg: u32, minor_seg: u32) -> Mesh {
+    let maj = if major_seg < 6u32 { 6u32 } else { major_seg }
+    let min_s = if minor_seg < 4u32 { 4u32 } else { minor_seg }
+    let m = Mesh.new("procedural")
+    let i: u32 = 0u32
+    while i < maj {
+        let u = i.to_f64() / maj.to_f64()
+        let theta = u * blender_blood.math3d.TAU
+        let ct = std.f64.cos(theta)
+        let st = std.f64.sin(theta)
+        let j: u32 = 0u32
+        while j < min_s {
+            let v = j.to_f64() / min_s.to_f64()
+            let phi = v * blender_blood.math3d.TAU
+            let cp = std.f64.cos(phi)
+            let sp = std.f64.sin(phi)
+            let rr = major_r + minor_r * cp
+            let x = rr * ct
+            let y = minor_r * sp
+            let z = rr * st
+            let nx = cp * ct
+            let ny = sp
+            let nz = cp * st
+            m.positions.push(blender_blood.math3d.Vec3.new(x, y, z))
+            m.normals.push(blender_blood.math3d.Vec3.new(nx, ny, nz))
+            m.uvs.push(blender_blood.math3d.Vec2.new(u, v))
+            j = j + 1u32
+        }
+        i = i + 1u32
+    }
+    let i2: u32 = 0u32
+    while i2 < maj {
+        let next_i = (i2 + 1u32) % maj
+        let j2: u32 = 0u32
+        while j2 < min_s {
+            let next_j = (j2 + 1u32) % min_s
+            let a = i2 * min_s + j2
+            let b = next_i * min_s + j2
+            let c = next_i * min_s + next_j
+            let d = i2 * min_s + next_j
+            m.indices.push(a)
+            m.indices.push(c)
+            m.indices.push(b)
+            m.indices.push(a)
+            m.indices.push(d)
+            m.indices.push(c)
+            j2 = j2 + 1u32
+        }
+        i2 = i2 + 1u32
+    }
+    let mat = Material.default_named("BrushedAlloy")
+    mat.base_color = [0.68, 0.74, 0.84, 1.0]
+    mat.metallic = 0.65
+    mat.roughness = 0.28
+    m.materials.push(move mat)
+    ensure_tri_materials(mut m, 0i32)
+    m
+}
