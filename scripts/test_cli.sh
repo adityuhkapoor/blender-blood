@@ -677,6 +677,23 @@ if command -v ffmpeg >/dev/null 2>&1; then
     fi
 fi
 
+# Explicit film CRF must survive encoder selection. Check the bitstream, not just the codec name.
+for invalid in 52 -1 abc; do
+    if "$BIN" film "$TMP/demo_film.json" "$TMP/invalid.mp4" --crf "$invalid" 2>"$TMP/crf_error"; then
+        fail "film accepted invalid --crf $invalid"
+    fi
+    grep -q -- '--crf requires' "$TMP/crf_error" || fail "unexpected invalid CRF error"
+done
+if "$BIN" film "$TMP/demo_film.json" "$TMP/invalid.mp4" --crf 15 --fast-mobile 2>"$TMP/crf_error"; then
+    fail "film accepted both explicit CRF and a fixed bitrate"
+fi
+grep -q -- 'cannot be combined' "$TMP/crf_error" || fail "unexpected CRF conflict error"
+if command -v ffmpeg >/dev/null 2>&1; then
+    "$BIN" film "$TMP/demo_film.json" "$TMP/film_crf.mp4" --engine raster --crf 15 --quiet
+    LC_ALL=C grep -aFq 'crf=15.0' "$TMP/film_crf.mp4" || fail "film lost explicit x264 CRF"
+fi
+pass "film explicit CRF and invalid rate control"
+
 # Static-geometry camera-pan BVH reuse check
 cat > "$TMP/static_cam.json" << 'EOF'
 {

@@ -3648,7 +3648,7 @@ priv fn is_video_output(path: str) -> bool {
 //      [--engine raster|mt|pathtrace] [--gpu auto|cpu|metal] [--threads N]
 //      [--samples N] [--bounces N] [--width W] [--height H] [--fps F]
 //      [--audio audio.wav] [--shot ID] [--frame N] [--start-frame N] [--end-frame N]
-//      [--resume] [--fast-png] [--mobile] [--fast-mobile] [--no-mobile]
+//      [--resume] [--fast-png] [--crf 0..51] [--audio-bitrate RATE] [--mobile] [--fast-mobile] [--no-mobile]
 pub fn run_film(args: Vec<str>) -> i32
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, blender_blood.sys_native.NativeSys, blender_blood.render_backend.NativeBackend }
 {
@@ -3672,7 +3672,7 @@ pub fn run_film(args: Vec<str>) -> i32
     let run_mobile = false
     let fast_mobile = false
     let quiet = false
-    let crf_val: u32 = 16u32
+    let ov_crf: Option<u32> = .None
     let audio_br: str = "192k"
 
     let i: u64 = 1u64
@@ -3742,8 +3742,13 @@ pub fn run_film(args: Vec<str>) -> i32
         }
         if a == "--resume" { resume = true; i = i + 1u64; continue }
         if a == "--fast-png" { fast_png = true; i = i + 1u64; continue }
-        if a == "--crf" && i + 1u64 < args.len() {
-            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v <= 51u64 { crf_val = v.to_u32() }
+        if a == "--crf" {
+            if i + 1u64 < args.len() && parse_u64_opt(args[i + 1u64]) is .Some(v) && v <= 51u64 {
+                ov_crf = .Some(v.to_u32())
+            } else {
+                std.sys.Stdio.eprintln("blender-blood film: --crf requires an integer from 0 to 51")
+                return 2i32
+            }
             i = i + 2u64; continue
         }
         if a == "--audio-bitrate" && i + 1u64 < args.len() {
@@ -3761,7 +3766,7 @@ pub fn run_film(args: Vec<str>) -> i32
     }
 
     if film_path.is_empty() || out_path.is_empty() {
-        std.sys.Stdio.eprintln("blender-blood film: usage: blender-blood film <film.json> <out.mp4|out.png|frames_dir> [--engine raster|mt|pathtrace] [--gpu auto|cpu|metal] [--threads N] [--samples N] [--bounces N] [--width W] [--height H] [--fps F] [--audio audio.wav] [--shot ID] [--frame N] [--start-frame N] [--end-frame N] [--resume] [--fast-png] [--mobile] [--fast-mobile]")
+        std.sys.Stdio.eprintln("blender-blood film: usage: blender-blood film <film.json> <out.mp4|out.png|frames_dir> [--engine raster|mt|pathtrace] [--gpu auto|cpu|metal] [--threads N] [--samples N] [--bounces N] [--width W] [--height H] [--fps F] [--audio audio.wav] [--shot ID] [--frame N] [--start-frame N] [--end-frame N] [--resume] [--fast-png] [--crf 0..51] [--audio-bitrate RATE] [--mobile] [--fast-mobile]")
         return 2i32
     }
 
@@ -3787,6 +3792,10 @@ pub fn run_film(args: Vec<str>) -> i32
     let threads = blender_blood.render_backend.resolve_threads_env(req_threads)
 
     let is_video = is_video_output(out_path)
+    if is_video && fast_mobile && ov_crf.is_some() {
+        std.sys.Stdio.eprintln("blender-blood film: --fast-mobile uses a fixed bitrate and cannot be combined with --crf")
+        return 2i32
+    }
     let is_single_png = blender_blood.cli.to_ascii_lower(out_path).ends_with(".png")
     let w = if is_video { (raw_w / 2u32) * 2u32 } else { raw_w }
     let h = if is_video { (raw_h / 2u32) * 2u32 } else { raw_h }
@@ -3900,7 +3909,13 @@ pub fn run_film(args: Vec<str>) -> i32
             ff_args.push("-movflags"); ff_args.push("+faststart")
         } else {
             ff_args.push("-c:v"); ff_args.push("libx264")
-            ff_args.push("-crf"); ff_args.push("$crf_val")
+            // A generic -crf can be translated to a hardware quality scale by
+            // ffmpeg-blood. An explicit request selects x264's own rate control.
+            if ov_crf is .Some(crf) {
+                ff_args.push("-x264-params"); ff_args.push("crf=$crf")
+            } else {
+                ff_args.push("-crf"); ff_args.push("16")
+            }
             ff_args.push("-preset"); ff_args.push("fast")
             ff_args.push("-colorspace"); ff_args.push("bt709")
             ff_args.push("-color_primaries"); ff_args.push("bt709")

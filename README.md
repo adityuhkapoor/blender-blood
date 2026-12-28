@@ -127,6 +127,9 @@ blender-blood card model.glb cutout.png --preset studio --transparent --no-floor
 blender-blood film-demo demo_film.json --width 540 --height 960 --fps 24 --frames 72
 blender-blood film demo_film.json lookdev.png --engine mt --gpu auto --shot 01 --frame 0
 blender-blood film demo_film.json film.mp4 --engine raster --audio score.wav --fast-mobile
+# Explicit CRF selects x264 for exact rate control, including with ffmpeg-blood on PATH.
+# Omit it to allow automatic encoder selection. The fixed-bitrate --fast-mobile mode is separate.
+blender-blood film demo_film.json master.mp4 --engine mt --crf 15 --audio score.wav --audio-bitrate 256k
 
 # Drop-in Blender CLI compatibility
 blender-blood -b scene.blend
