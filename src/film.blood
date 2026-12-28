@@ -1723,6 +1723,67 @@ pub fn evaluate_shot_dof(
     (ap, fd)
 }
 
+// Packs raw scene triangles directly into the flat 24 f32/tri layout for `build_bvh_fast`.
+priv fn pack_scene_tris_raw(sc: blender_blood.render.RenderScene) -> (Vec<f32>, Vec<i32>, u32) {
+    let tris = sc.indices.len() / 3u64
+    let vcount = sc.positions.len()
+    let has_cn = sc.corner_normals.len() == sc.indices.len()
+    let has_vn = sc.vertex_normals.len() == vcount
+    let has_cuv = sc.corner_uvs.len() == sc.indices.len()
+    let has_vuv = sc.vertex_uvs.len() == vcount
+
+    let tf = Vec.with_capacity<f32>(tris * 24u64)
+    let tm = Vec.with_capacity<i32>(tris)
+    let valid: u32 = 0u32
+    let t: u64 = 0u64
+    while t < tris {
+        let base = t * 3u64
+        let i0 = sc.indices[base].to_u64()
+        let i1 = sc.indices[base + 1u64].to_u64()
+        let i2 = sc.indices[base + 2u64].to_u64()
+        if i0 >= vcount || i1 >= vcount || i2 >= vcount {
+            t = t + 1u64
+            continue
+        }
+        let p0 = sc.positions[i0]
+        let p1 = sc.positions[i1]
+        let p2 = sc.positions[i2]
+        let e1 = p1.sub(p0)
+        let e2 = p2.sub(p0)
+        let cross = e1.cross(e2)
+        let len2 = cross.length_sq()
+        if len2 <= 1.0e-22 || !std.f64.is_finite(len2) {
+            t = t + 1u64
+            continue
+        }
+        let geo_n = cross.scale(1.0 / std.f64.sqrt(len2))
+        let n0_raw = if has_cn { sc.corner_normals[base] } else if has_vn { sc.vertex_normals[i0] } else { geo_n }
+        let n1_raw = if has_cn { sc.corner_normals[base + 1u64] } else if has_vn { sc.vertex_normals[i1] } else { geo_n }
+        let n2_raw = if has_cn { sc.corner_normals[base + 2u64] } else if has_vn { sc.vertex_normals[i2] } else { geo_n }
+        let n0 = if n0_raw.length_sq() > 1.0e-10 { n0_raw.normalize() } else { geo_n }
+        let n1 = if n1_raw.length_sq() > 1.0e-10 { n1_raw.normalize() } else { geo_n }
+        let n2 = if n2_raw.length_sq() > 1.0e-10 { n2_raw.normalize() } else { geo_n }
+        let uv0 = if has_cuv { sc.corner_uvs[base] } else if has_vuv { sc.vertex_uvs[i0] } else { blender_blood.math3d.VEC2_ZERO }
+        let uv1 = if has_cuv { sc.corner_uvs[base + 1u64] } else if has_vuv { sc.vertex_uvs[i1] } else { blender_blood.math3d.VEC2_ZERO }
+        let uv2 = if has_cuv { sc.corner_uvs[base + 2u64] } else if has_vuv { sc.vertex_uvs[i2] } else { blender_blood.math3d.VEC2_ZERO }
+        let mat_idx = if t < sc.tri_materials.len() { sc.tri_materials[t] } else { 0i32 }
+
+        tf.push(p0.x.to_f32()); tf.push(p0.y.to_f32()); tf.push(p0.z.to_f32())
+        tf.push(e1.x.to_f32()); tf.push(e1.y.to_f32()); tf.push(e1.z.to_f32())
+        tf.push(e2.x.to_f32()); tf.push(e2.y.to_f32()); tf.push(e2.z.to_f32())
+        tf.push(n0.x.to_f32()); tf.push(n0.y.to_f32()); tf.push(n0.z.to_f32())
+        tf.push(n1.x.to_f32()); tf.push(n1.y.to_f32()); tf.push(n1.z.to_f32())
+        tf.push(n2.x.to_f32()); tf.push(n2.y.to_f32()); tf.push(n2.z.to_f32())
+        tf.push(uv0.x.to_f32()); tf.push(uv0.y.to_f32())
+        tf.push(uv1.x.to_f32()); tf.push(uv1.y.to_f32())
+        tf.push(uv2.x.to_f32()); tf.push(uv2.y.to_f32())
+        tm.push(mat_idx)
+        valid = valid + 1u32
+        t = t + 1u64
+    }
+    (tf, tm, valid)
+}
+
 // Packs a list of RGBA8 images into Worker A's flat texture pool layout:
 // returns (rgba_bytes, tex_meta) where each texture has 4 u32 words:
 // [byte_offset, width, height, flags] (flags = 0 for straight RGBA8).
@@ -3838,6 +3899,8 @@ pub fn run_film(args: Vec<str>) -> i32
     let cached_tris_f32 = Vec.new<f32>()
     let cached_tri_mats = Vec.new<i32>()
     let cached_mats_f32 = Vec.new<f32>()
+    let cached_tex_data = Vec.new<u8>()
+    let cached_tex_meta = Vec.new<u32>()
     let cached_extras = blender_blood.pathtrace.PtSceneExtras.empty()
     let bvh_builds: u64 = 0u64
     let bvh_reuses: u64 = 0u64
@@ -3876,14 +3939,41 @@ pub fn run_film(args: Vec<str>) -> i32
             fb = blender_blood.render.render_scene(cached_sc, cam, w, h)
         } else if engine == "mt" {
             if !cached_bvh_ready && !cached_sc.indices.is_empty() {
-                cached_bvh = blender_blood.pathtrace.build_pt_bvh(cached_sc)
-                cached_nodes_f32 = blender_blood.pathtrace.pack_bvh_nodes_f32(cached_bvh)
-                let (tf, tm) = blender_blood.pathtrace.pack_bvh_tris_f32(cached_bvh)
-                cached_tris_f32 = tf
-                cached_tri_mats = tm
-                cached_mats_f32 = blender_blood.pathtrace.pack_materials_f32(cached_sc, cached_extras)
-                cached_bvh_ready = true
-                bvh_builds = bvh_builds + 1u64
+                let (raw_tf, raw_tm, valid_tris) = pack_scene_tris_raw(cached_sc)
+                if valid_tris > 0u32 {
+                    let (fast_nodes, order, ok) = blender_blood.render_backend.build_bvh_fast(raw_tf.view_of(), valid_tris)
+                    if ok && order.len() == valid_tris.to_u64() {
+                        let perm_tf = Vec.with_capacity<f32>(raw_tf.len())
+                        let perm_tm = Vec.with_capacity<i32>(raw_tm.len())
+                        let oi: u64 = 0u64
+                        while oi < order.len() {
+                            let src = order[oi].to_u64()
+                            let sbase = src * 24u64
+                            let k: u64 = 0u64
+                            while k < 24u64 {
+                                perm_tf.push(raw_tf[sbase + k])
+                                k = k + 1u64
+                            }
+                            perm_tm.push(raw_tm[src])
+                            oi = oi + 1u64
+                        }
+                        cached_nodes_f32 = fast_nodes
+                        cached_tris_f32 = perm_tf
+                        cached_tri_mats = perm_tm
+                    } else {
+                        cached_bvh = blender_blood.pathtrace.build_pt_bvh(cached_sc)
+                        cached_nodes_f32 = blender_blood.pathtrace.pack_bvh_nodes_f32(cached_bvh)
+                        let (tf, tm) = blender_blood.pathtrace.pack_bvh_tris_f32(cached_bvh)
+                        cached_tris_f32 = tf
+                        cached_tri_mats = tm
+                    }
+                    cached_mats_f32 = blender_blood.pathtrace.pack_materials_f32(cached_sc, cached_extras)
+                    let (tdata, tmeta) = pack_film_texture_pool(cached_sc.textures)
+                    cached_tex_data = tdata
+                    cached_tex_meta = tmeta
+                    cached_bvh_ready = true
+                    bvh_builds = bvh_builds + 1u64
+                }
             }
             if cached_bvh_ready {
                 let lights_f32 = blender_blood.pathtrace.pack_lights_f32(area_lights.view_of())
@@ -3897,13 +3987,17 @@ pub fn run_film(args: Vec<str>) -> i32
                     floor_y, spec.floor_roughness, spec.floor_reflect,
                     flags, env.width, env.height,
                 )
-                let used_id = blender_blood.render_backend.trace_pt_flat(
+                let (dof_ap, dof_fd) = evaluate_shot_dof(shot, local_u64.to_f64(), cam.eye, cam.target)
+                blender_blood.render_backend.set_pt_camera_fx(mut params.view_of_mut(), dof_ap, dof_fd, 0.0, 0.0)
+                let used_id = blender_blood.render_backend.trace_pt_flat_tex(
                     cached_nodes_f32.view_of(),
                     cached_tris_f32.view_of(),
                     cached_tri_mats.view_of(),
                     cached_mats_f32.view_of(),
                     lights_f32.view_of(),
                     env.rgb.view_of(),
+                    cached_tex_data.view_of(),
+                    cached_tex_meta.view_of(),
                     params.view_of(),
                     gpu_backend,
                     threads,
