@@ -93,6 +93,7 @@ pub fn is_native_subcmd(arg: str) -> bool {
         || arg == "sweep"
         || arg == "lod"
         || arg == "render"
+        || arg == "pathtrace"
         || arg == "mt-render"
         || arg == "gpu-info"
         || arg == "card"
@@ -381,7 +382,11 @@ pub fn help_text() -> str {
     s.push("  blender-blood lod       <in> <out_prefix> --lods 0.5,0.25,0.1 [--format glb|obj|stl|ply]\n")
     s.push("                                                                Batch multi-LOD QEM generation\n")
     s.push("  blender-blood render    <in> <out.png> [options]              Headless PBR + shadow + SSAO/rim-light PNG render\n")
-    s.push("                          [--width W] [--height H] [--angle DEG] [--elevation DEG] [--bg RRGGBB] [--preset studio|...] [--hdr env.hdr] [--transparent] [--anim NAME] [--frame F]\n")
+    s.push("                          [--engine raster|pathtrace] [--samples N] [--bounces N] [--width W] [--height H] [--angle DEG] [--elevation DEG] [--bg RRGGBB] [--preset studio|...] [--hdr env.hdr] [--transparent] [--anim NAME] [--frame F]\n")
+    s.push("  blender-blood pathtrace <in> <out.png> [options]              Multi-bounce BVH path tracer (GGX VNDF + soft area lights + IBL + denoiser)\n")
+    s.push("                          [--width W] [--height H] [--angle DEG] [--elevation DEG] [--samples N] [--bounces N] [--exposure EV]\n")
+    s.push("                          [--preset studio|product|dramatic|rim|neutral] [--hdri file.hdr] [--denoise|--no-denoise] [--transparent] [--no-floor]\n")
+    s.push("                          [--floor-roughness R] [--floor-reflect R] [--threads N] [--gpu auto|cuda|vulkan|cpu]\n")
     s.push("  blender-blood card      <in> <out.png|out_dir> [options]      Studio card with HDRI/IBL, 3pt+rim rig, atmospheric backdrop, reflective floor & batch --sizes\n")
     s.push("                          [--preset studio|dramatic|warm|cool|cyber|rim|neutral] [--hdr env.hdr] [--sizes hero,shop,square] [--transparent] [--backdrop atmosphere|gradient|solid]\n")
     s.push("  blender-blood mt-render <in> <out.png> [options]              Multi-threaded BVH path trace (pthreads/Win32 + optional CUDA)\n")
@@ -958,6 +963,8 @@ pub fn run_render_or_turntable(args: Vec<str>, is_turntable: bool) -> i32 needs 
     let preset = ""
     let hdr_path = ""
     let transparent = false
+    let engine = "raster"
+    let pt_opts = blender_blood.pathtrace.PtOptions.default()
 
     let i: u64 = 1u64
     while i < args.len() {
@@ -1019,18 +1026,48 @@ pub fn run_render_or_turntable(args: Vec<str>, is_turntable: bool) -> i32 needs 
         }
         if a == "--preset" && i + 1u64 < args.len() {
             preset = to_ascii_lower(args[i + 1u64])
+            pt_opts.preset = preset.clone()
             i = i + 2u64
             continue
         }
-        if a == "--hdr" && i + 1u64 < args.len() {
+        if (a == "--hdr" || a == "--hdri") && i + 1u64 < args.len() {
             hdr_path = args[i + 1u64].clone()
             i = i + 2u64
             continue
         }
-        if a == "--transparent" { transparent = true; i = i + 1u64; continue }
+        if a == "--transparent" { transparent = true; pt_opts.transparent_bg = true; i = i + 1u64; continue }
         if a == "--no-shadows" { opts.enable_shadows = false; i = i + 1u64; continue }
         if a == "--no-ssao" { opts.enable_ssao = false; i = i + 1u64; continue }
-        if a == "--no-ground" { opts.enable_ground = false; i = i + 1u64; continue }
+        if a == "--no-ground" { opts.enable_ground = false; pt_opts.enable_floor = false; i = i + 1u64; continue }
+        if a == "--no-floor" { pt_opts.enable_floor = false; i = i + 1u64; continue }
+        if a == "--engine" && i + 1u64 < args.len() { engine = to_ascii_lower(args[i + 1u64]); i = i + 2u64; continue }
+        if a == "--samples" && i + 1u64 < args.len() {
+            if parse_u64_arg(args[i + 1u64]) is .Some(v) && v > 0u64 { pt_opts.samples = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--bounces" && i + 1u64 < args.len() {
+            if parse_u64_arg(args[i + 1u64]) is .Some(v) { pt_opts.bounces = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--exposure" && i + 1u64 < args.len() {
+            if parse_f64_arg(args[i + 1u64]) is .Some(v) { pt_opts.exposure = v }
+            i = i + 2u64; continue
+        }
+        if a == "--floor-roughness" && i + 1u64 < args.len() {
+            if parse_f64_arg(args[i + 1u64]) is .Some(v) { pt_opts.floor_roughness = v }
+            i = i + 2u64; continue
+        }
+        if a == "--floor-reflect" && i + 1u64 < args.len() {
+            if parse_f64_arg(args[i + 1u64]) is .Some(v) { pt_opts.floor_reflect = v }
+            i = i + 2u64; continue
+        }
+        if a == "--threads" && i + 1u64 < args.len() {
+            if parse_u64_arg(args[i + 1u64]) is .Some(v) { pt_opts.threads = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--gpu" && i + 1u64 < args.len() { pt_opts.gpu_mode = to_ascii_lower(args[i + 1u64]); i = i + 2u64; continue }
+        if a == "--denoise" { pt_opts.denoise = true; i = i + 1u64; continue }
+        if a == "--no-denoise" { pt_opts.denoise = false; i = i + 1u64; continue }
         if a.starts_with("-") { return unknown_flag(a) }
         if in_path.is_empty() { in_path = a.clone() }
         else if out_path.is_empty() { out_path = a.clone() }
@@ -1050,7 +1087,19 @@ pub fn run_render_or_turntable(args: Vec<str>, is_turntable: bool) -> i32 needs 
     let bg_t: [u8; 3] = if opts.bg_rgb is .Some(rgb) { rgb } else { [28u8, 32u8, 42u8] }
     let bg_b: [u8; 3] = if opts.bg_rgb is .Some(rgb) { rgb } else { [14u8, 16u8, 22u8] }
 
-    let fb = if !is_turntable && (!preset.is_empty() || !hdr_path.is_empty() || transparent) {
+    let use_pt = !is_turntable && (engine == "pathtrace" || engine == "pt" || engine == "cycles")
+    let fb = if use_pt {
+        let cam = blender_blood.render.CameraSpec.orbit(bounds, opts.azimuth_deg, opts.elevation_deg, opts.fov_deg, 1.18)
+        cam.enable_shadows = opts.enable_shadows
+        cam.enable_ssao = opts.enable_ssao
+        cam.enable_ground = opts.enable_ground
+        cam.bg_top = bg_t
+        cam.bg_bot = bg_b
+        let extras = blender_blood.pathtrace.load_scene_extras(in_path, scene)
+        pt_opts.bg_top = bg_t
+        pt_opts.bg_bot = bg_b
+        blender_blood.pathtrace.pathtrace_scene_with_extras(scene, extras, cam, opts.width, opts.height, pt_opts, hdr_path)
+    } else if !is_turntable && (!preset.is_empty() || !hdr_path.is_empty() || transparent) {
         let p_name = if preset.is_empty() { "studio" } else { preset }
         let copts = blender_blood.card.CardOptions.from_preset(p_name)
         copts.azimuth_deg = opts.azimuth_deg

@@ -97,6 +97,8 @@ priv fn dispatch(mut args: Vec<str>) -> i32
                 blender_blood.cli.run_lod(args)
             } else if cmd == "render" {
                 blender_blood.cli.run_render_or_turntable(args, false)
+            } else if cmd == "pathtrace" {
+                blender_blood.pathtrace.run_pathtrace(args)
             } else if cmd == "mt-render" {
                 blender_blood.render_backend.run_mt_render(args)
             } else if cmd == "gpu-info" {

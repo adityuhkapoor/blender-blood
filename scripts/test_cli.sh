@@ -622,4 +622,25 @@ grep -q '"ibl":' "$TMP/card_hdr2.json" || fail "card hdr manifest missing ibl"
 file "$TMP/card_hdr2.png" | grep -q "160 x 200" || fail "card hdr2 dims"
 pass "studio card transparent cutout, render --preset, --save-hdr, and custom Radiance .hdr IBL"
 
+# 18. Native multi-bounce BVH path tracer (standalone + --engine pathtrace on render/shots)
+"$BIN" pathtrace "$TMP/sphere.glb" "$TMP/pt_sphere.png" --width 128 --height 128 --samples 8 --bounces 3 --preset studio
+[ -s "$TMP/pt_sphere.png" ] || fail "pathtrace output empty"
+head -c 8 "$TMP/pt_sphere.png" | xxd -p | grep -qi "89504e470d0a1a0a" || fail "pt_sphere.png invalid PNG magic"
+"$BIN" inspect "$TMP/pt_sphere.png" | grep -q '"format": "png"' || fail "pt_sphere.png inspect failed"
+
+"$BIN" pathtrace "$TMP/sphere.glb" "$TMP/pt_cutout.png" --width 96 --height 96 --samples 4 --bounces 2 --transparent --no-floor --no-denoise
+[ -s "$TMP/pt_cutout.png" ] || fail "pathtrace transparent output empty"
+"$BIN" inspect "$TMP/pt_cutout.png" | grep -q '"format": "png"' || fail "pt_cutout.png inspect failed"
+
+"$BIN" render "$TMP/sphere.glb" "$TMP/render_pt.png" --engine pathtrace --width 96 --height 96 --samples 6 --bounces 2 --preset dramatic --threads 0 --gpu auto
+[ -s "$TMP/render_pt.png" ] || fail "render --engine pathtrace output empty"
+"$BIN" inspect "$TMP/render_pt.png" | grep -q '"format": "png"' || fail "render_pt.png inspect failed"
+
+mkdir -p "$TMP/pt_shots"
+"$BIN" shots "$TMP/sphere.glb" "$TMP/pt_shots" --preset six --engine pathtrace --width 64 --height 64 --samples 4 --bounces 2
+for v in front back left right top bottom; do
+    [ -s "$TMP/pt_shots/$v.png" ] || fail "missing pathtrace shot $v.png"
+done
+pass "pathtrace subcommand + --engine pathtrace on render and shots"
+
 echo "==> ALL $PASS CLI E2E TESTS PASSED!"
