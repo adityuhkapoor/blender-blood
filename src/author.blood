@@ -2125,7 +2125,7 @@ pub fn format_summary_json(s: BuildSummary) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => "{}\n" }
 }
 
-pub fn run_build(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_build(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let scene_path = ""
     let out_path = ""
     let pose_path = ""

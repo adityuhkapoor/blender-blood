@@ -1001,3 +1001,342 @@ test "decode_custom_normal_short2 keeps hemisphere and matches signed azimuth" {
     let n2 = blender_blood.fmt_blend.decode_custom_normal_short2(base_n, ref_dir, 16384i16, 16384i16)
     assert n2.dot(base_n) > 0.70 && n2.x < -0.70 && std.f64.abs(n2.y) < 1.0e-3
 }
+
+test "fallback ledger sanitization, grouping, sorting, rotation and clear" {
+    // 1) Sanitization never leaks paths, secrets, flag values, or args after "--"
+    let s1 = blender_blood.fallback_ledger.sanitize_summary([
+        "-b", "/var/tmp/private_dir/secret_scene.blend",
+        "-P", "/var/tmp/private_dir/my_tool.py",
+        "--python-expr=super_secret_token",
+        "--", "secret_arg_after_sep", "/var/tmp/leak.txt",
+    ])
+    assert s1 == "-b ext:.blend -P ext:.py --python-expr --"
+    assert !s1.contains("private_dir")
+    assert !s1.contains("secret_scene")
+    assert !s1.contains("super_secret_token")
+    assert !s1.contains("secret_arg_after_sep")
+    assert !s1.contains("/")
+
+    let s2 = blender_blood.fallback_ledger.sanitize_summary([
+        "convert", "asset_a.OBJ", "out_b.xyz", "--python-expr", "print(123)",
+    ])
+    assert s2 == "convert ext:.obj ext:.xyz --python-expr"
+
+    // 2) Classification distinguishes bpy-script vs unsupported
+    let (m_bpy, r_bpy) = blender_blood.fallback_ledger.classify_blocked_args(["-b", "a.blend", "-P", "x.py"])
+    assert m_bpy == "bpy-script" && r_bpy == "python-script-disabled"
+    let (m_unsup, r_unsup) = blender_blood.fallback_ledger.classify_blocked_args(["--factory-startup", "-E", "CYCLES"])
+    assert m_unsup == "unsupported" && r_unsup == "unsupported-blender-cli"
+
+    // 3) Grouping, sorting descending by count, unique example cap (3), malformed line skip
+    let lines = ""
+    lines.push("{\"ts\":100,\"tool\":\"blender-blood\",\"mode\":\"unsupported\",\"reason\":\"unknown-flag\",\"summary\":\"--foo\",\"elapsed_us\":10}\n")
+    lines.push("not-valid-json\n")
+    lines.push("{\"ts\":101,\"tool\":\"blender-blood\",\"mode\":\"bpy-script\",\"reason\":\"python-script-disabled\",\"summary\":\"-P ext:.py\",\"elapsed_us\":20}\n")
+    lines.push("{\"ts\":102,\"tool\":\"blender-blood\",\"mode\":\"bpy-script\",\"reason\":\"python-script-disabled\",\"summary\":\"-P ext:.py\",\"elapsed_us\":21}\n")
+    lines.push("{\"ts\":103,\"tool\":\"blender-blood\",\"mode\":\"bpy-script\",\"reason\":\"python-script-disabled\",\"summary\":\"--python-expr\",\"elapsed_us\":22}\n")
+    lines.push("{\"ts\":104,\"tool\":\"blender-blood\",\"mode\":\"bpy-script\",\"reason\":\"python-script-disabled\",\"summary\":\"-b ext:.blend -P ext:.py\",\"elapsed_us\":23}\n")
+    lines.push("{\"ts\":105,\"tool\":\"blender-blood\",\"mode\":\"bpy-script\",\"reason\":\"python-script-disabled\",\"summary\":\"--python ext:.py\",\"elapsed_us\":24}\n")
+    lines.push("{\"ts\":106,\"tool\":\"blender-blood\",\"mode\":\"explicit-bypass\",\"reason\":\"render-diff\",\"summary\":\"-b ext:.blend\",\"elapsed_us\":30}\n")
+
+    let stats = blender_blood.fallback_ledger.compute_stats_from_text("/tmp/test-ledger.jsonl", lines)
+    assert stats.total == 7u64
+    assert stats.groups.len() == 3u64
+    assert stats.groups[0u64].reason == "python-script-disabled"
+    assert stats.groups[0u64].mode == "bpy-script"
+    assert stats.groups[0u64].count == 5u64
+    assert stats.groups[0u64].examples.len() == 3u64
+    // Tie between unknown-flag and render-diff (both count 1): sorted by reason ascending
+    assert stats.groups[1u64].reason == "render-diff"
+    assert stats.groups[2u64].reason == "unknown-flag"
+
+    let json = blender_blood.fallback_ledger.format_stats_json(stats)
+    assert json.contains("\"log_path\":\"/tmp/test-ledger.jsonl\"")
+    assert json.contains("\"total\":7")
+    assert json.contains("\"groups\":[")
+    let table = blender_blood.fallback_ledger.format_stats_table(stats)
+    assert table.contains("python-script-disabled")
+    assert table.contains("COUNT")
+
+    // 4) Record, rotation at small max_bytes, and clear on disk
+    provide { std.sys.Host } {
+        let (seed_a, seed_b) = std.sys.Fs.temp_seed("bb_ledger")
+        let dir = "/tmp/bb_ledger_test_${seed_a}_${seed_b}"
+        let log_file = "$dir/fallbacks.jsonl"
+        let rot_file = "$log_file.1"
+        blender_blood.fallback_ledger.record_at(log_file, "bpy-script", "python-script-disabled", "-P ext:.py", 12u64, 180u64)?
+        blender_blood.fallback_ledger.record_at(log_file, "unsupported", "unknown-flag", "--bad", 5u64, 180u64)?
+        // Second write triggers rotation if first entry >= 180 bytes; write one more to guarantee rotation
+        blender_blood.fallback_ledger.record_at(log_file, "explicit-bypass", "check", "--version", 9u64, 180u64)?
+        assert std.sys.Fs.exists(rot_file)?
+        let cur_txt = std.sys.Fs.read_text(log_file)?
+        let rot_txt = std.sys.Fs.read_text(rot_file)?
+        let cur_stats = blender_blood.fallback_ledger.compute_stats_from_text(log_file, cur_txt)
+        let rot_stats = blender_blood.fallback_ledger.compute_stats_from_text(rot_file, rot_txt)
+        assert cur_stats.total >= 1u64
+        assert rot_stats.total >= 1u64
+
+        blender_blood.fallback_ledger.clear_log_at(log_file)
+        assert !std.sys.Fs.exists(log_file)?
+        assert !std.sys.Fs.exists(rot_file)?
+        let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    // 5) New native subcommands recognized by dispatch planner
+    assert blender_blood.cli.is_native_subcmd("fallback-stats")
+    assert blender_blood.cli.is_native_subcmd("gaps")
+    assert blender_blood.cli.is_native_subcmd("merge")
+    assert blender_blood.cli.plan_dispatch(["fallback-stats", "--json"], false) == blender_blood.cli.DispatchMode.NativeSubcmd
+    assert blender_blood.cli.plan_dispatch(["gaps"], false) == blender_blood.cli.DispatchMode.NativeSubcmd
+    assert blender_blood.cli.plan_dispatch(["merge", "out.glb", "a.obj", "b.obj"], false) == blender_blood.cli.DispatchMode.NativeSubcmd
+}
+
+test "gltf json and glb roundtrip preserve positions normals uvs and emissive material" {
+    let m = blender_blood.mesh.make_box(1.0, 2.0, 3.0)
+    m.materials[0u64].name = "GlowingSteel"
+    m.materials[0u64].base_color = [0.2, 0.4, 0.8, 1.0]
+    m.materials[0u64].metallic = 0.85
+    m.materials[0u64].roughness = 0.25
+    m.materials[0u64].emissive = [0.9, 0.3, 0.1]
+
+    // GLB roundtrip
+    let glb = blender_blood.fmt_gltf.encode_glb_bytes(m)
+    let p_glb = blender_blood.fmt_gltf.parse_glb_bytes(glb.view_of())?
+    assert p_glb.vertex_count() == m.vertex_count()
+    assert p_glb.tri_count() == m.tri_count()
+    assert p_glb.normals.len() == m.normals.len()
+    assert p_glb.uvs.len() == m.uvs.len()
+    assert p_glb.materials.len() == 1u64
+    assert p_glb.materials[0u64].name == "GlowingSteel"
+    assert std.f64.abs(p_glb.materials[0u64].metallic - 0.85) < 1.0e-3
+    assert std.f64.abs(p_glb.materials[0u64].roughness - 0.25) < 1.0e-3
+    assert std.f64.abs(p_glb.materials[0u64].emissive[0u64] - 0.9) < 1.0e-3
+    assert std.f64.abs(p_glb.materials[0u64].emissive[1u64] - 0.3) < 1.0e-3
+    assert std.f64.abs(p_glb.materials[0u64].emissive[2u64] - 0.1) < 1.0e-3
+    let vi: u64 = 0u64
+    while vi < m.vertex_count() {
+        assert std.f64.abs(p_glb.positions[vi].x - m.positions[vi].x) < 1.0e-5
+        assert std.f64.abs(p_glb.positions[vi].y - m.positions[vi].y) < 1.0e-5
+        assert std.f64.abs(p_glb.positions[vi].z - m.positions[vi].z) < 1.0e-5
+        assert std.f64.abs(p_glb.uvs[vi].x - m.uvs[vi].x) < 1.0e-5
+        assert std.f64.abs(p_glb.uvs[vi].y - m.uvs[vi].y) < 1.0e-5
+        vi = vi + 1u64
+    }
+
+    // Standalone .gltf JSON (embedded base64 data URI) roundtrip
+    let gltf_bytes = blender_blood.fmt_gltf.encode_gltf_json_bytes(m)
+    let gltf_txt = std.text.from_utf8_lossy(gltf_bytes.view_of())
+    assert gltf_txt.contains("data:application/octet-stream;base64,")
+    let p_gltf = blender_blood.fmt_gltf.parse_gltf_bytes(gltf_bytes.view_of(), Vec.new<Vec<u8>>())?
+    assert p_gltf.vertex_count() == m.vertex_count()
+    assert p_gltf.tri_count() == m.tri_count()
+    assert p_gltf.materials.len() == 1u64
+    assert p_gltf.materials[0u64].name == "GlowingSteel"
+    assert std.f64.abs(p_gltf.materials[0u64].emissive[0u64] - 0.9) < 1.0e-3
+}
+
+test "blend_scene_to_mesh_with_exts exports packed PNG and transforms cleanly to GLB" {
+    let positions: Vec<blender_blood.math3d.Vec3> = [
+        blender_blood.math3d.Vec3.new(0.0, 0.0, 0.0),
+        blender_blood.math3d.Vec3.new(2.0, 0.0, 0.0),
+        blender_blood.math3d.Vec3.new(0.0, 0.0, 3.0),
+    ]
+    let indices: Vec<u32> = [0u32, 1u32, 2u32]
+    let n0 = blender_blood.math3d.Vec3.new(0.0, 1.0, 0.0)
+    let corner_normals: Vec<blender_blood.math3d.Vec3> = [n0, n0, n0]
+    let corner_uvs: Vec<blender_blood.math3d.Vec2> = [
+        blender_blood.math3d.Vec2.new(0.25, 0.2),
+        blender_blood.math3d.Vec2.new(0.75, 0.2),
+        blender_blood.math3d.Vec2.new(0.5, 0.9),
+    ]
+    let tri_materials: Vec<i32> = [0i32]
+    let material_names: Vec<str> = ["PackedMat"]
+    let tri_sharp_face: Vec<bool> = [false]
+    let bm = blender_blood.fmt_blend.BlendMesh {
+        name: "TriMesh",
+        positions, indices, corner_normals, corner_uvs,
+        uv_layer_name: "UVMap",
+        tri_materials,
+        material_names,
+        has_custom_normals: true, custom_normal_count: 3u64,
+        raw_vert_count: 3u64, raw_face_count: 1u64,
+        sharp_face_count: 0u64, sharp_edge_count: 0u64,
+        nonfinite_vertices: 0u64, nan_vertices: 0u64,
+        tri_sharp_face,
+    }
+    let px = Vec.filled<u8>(16u64 * 4u64, 200u8)
+    let raw_png = blender_blood.render.encode_png(blender_blood.render.Framebuffer {
+        width: 4u32, height: 4u32, pixels: move px, depth: Vec.filled<f32>(16u64, 1.0f32),
+    })
+    let ma = blender_blood.fmt_blend.BlendMaterial {
+        name: "PackedMat", base_color: [1.0, 1.0, 1.0, 1.0], metallic: 0.4, roughness: 0.3,
+        emissive: [0.0, 0.0, 0.0], emission_strength: 0.0, base_color_image_name: "tex.png",
+    }
+    let im = blender_blood.fmt_blend.BlendImage { name: "tex.png", packed_bytes: raw_png }
+    let obj = blender_blood.fmt_blend.BlendObject {
+        name: "HeroTri", obj_type: 1i32, parent_name: "", mesh_name: "TriMesh",
+        loc: blender_blood.math3d.Vec3.new(1.0, 0.0, 0.0),
+        rot: blender_blood.math3d.VEC3_ZERO, quat: blender_blood.math3d.QUAT_IDENTITY, rot_mode: 1i32,
+        scale: blender_blood.math3d.VEC3_ONE,
+        local_mat: blender_blood.math3d.Mat4.from_trs(
+            blender_blood.math3d.Vec3.new(1.0, 0.0, 0.0),
+            blender_blood.math3d.QUAT_IDENTITY,
+            blender_blood.math3d.VEC3_ONE,
+        ),
+        world_mat: blender_blood.math3d.Mat4.from_trs(
+            blender_blood.math3d.Vec3.new(1.0, 0.0, 0.0),
+            blender_blood.math3d.QUAT_IDENTITY,
+            blender_blood.math3d.VEC3_ONE,
+        ),
+        hide_render: false, material_slots: ["PackedMat"], props: Map.new<str, str>(),
+    }
+    let mesh_index = Map.new<str, u64>(); mesh_index.insert("TriMesh", 0u64)
+    let material_index = Map.new<str, u64>(); material_index.insert("PackedMat", 0u64)
+    let image_index = Map.new<str, u64>(); image_index.insert("tex.png", 0u64)
+    let object_index = Map.new<str, u64>(); object_index.insert("HeroTri", 0u64)
+    let bscene = blender_blood.fmt_blend.BlendScene {
+        blender_version: "5.00", compression: "none",
+        objects: [obj], meshes: [bm], materials: [ma], images: [im],
+        cameras: Vec.new<blender_blood.fmt_blend.BlendCamera>(),
+        lights: Vec.new<blender_blood.fmt_blend.BlendLight>(),
+        mesh_index, material_index, image_index, object_index,
+    }
+
+    let (exported, exts) = blender_blood.fmt_blend.blend_scene_to_mesh_with_exts(bscene, true, true)
+    assert exported.vertex_count() == 3u64
+    assert exported.tri_count() == 1u64
+    assert exts.len() == 1u64
+    assert !exts[0u64].png_bytes.is_empty()
+    assert exported.submeshes.len() == 1u64
+    assert exported.submeshes[0u64].name == "HeroTri"
+
+    // Export to GLB with embedded PNG and parse back
+    let glb = blender_blood.fmt_gltf.encode_glb_with_ext(exported, exts, .None)
+    let loaded = blender_blood.fmt_gltf.parse_glb_bytes(glb.view_of())?
+    assert loaded.vertex_count() == 3u64
+    assert loaded.tri_count() == 1u64
+    assert loaded.materials.len() == 1u64
+    assert loaded.materials[0u64].name == "PackedMat"
+    assert loaded.materials[0u64].has_base_color_tex
+    // Vertex 2: local (0,0,3) + world (1,0,0) = (1,0,3) -> zup_to_yup => (1,3,0)
+    assert std.f64.abs(loaded.positions[2u64].x - 1.0) < 1.0e-5
+    assert std.f64.abs(loaded.positions[2u64].y - 3.0) < 1.0e-5
+    assert std.f64.abs(loaded.positions[2u64].z - 0.0) < 1.0e-5
+    // Corner normal (0,1,0) -> zup_to_yup => (0,0,-1)
+    assert std.f64.abs(loaded.normals[0u64].z - (-1.0)) < 1.0e-5
+    // UV V flipped for glTF: (0.5, 0.9) -> (0.5, 0.1)
+    assert std.f64.abs(loaded.uvs[2u64].x - 0.5) < 1.0e-5
+    assert std.f64.abs(loaded.uvs[2u64].y - 0.1) < 1.0e-5
+}
+
+test "mesh axis conversion, translate, rotate, and multi-material merge" {
+    let b = blender_blood.mesh.make_box(2.0, 2.0, 2.0)
+    let orig_p0 = b.positions[0u64]
+    blender_blood.mesh.zup_to_yup_mesh(mut b)
+    blender_blood.mesh.yup_to_zup_mesh(mut b)
+    assert std.f64.abs(b.positions[0u64].x - orig_p0.x) < 1.0e-9
+    assert std.f64.abs(b.positions[0u64].y - orig_p0.y) < 1.0e-9
+    assert std.f64.abs(b.positions[0u64].z - orig_p0.z) < 1.0e-9
+
+    blender_blood.mesh.translate_mesh(mut b, blender_blood.math3d.Vec3.new(3.0, 0.0, -1.0))
+    let ab = blender_blood.mesh.compute_aabb(b)
+    assert std.f64.abs(ab.center().x - 3.0) < 1.0e-6
+    assert std.f64.abs(ab.center().z - (-1.0)) < 1.0e-6
+
+    blender_blood.mesh.rotate_euler_deg(mut b, 0.0, 90.0, 0.0)
+    let ab2 = blender_blood.mesh.compute_aabb(b)
+    // Rotating center (3, 0, -1) by +90 deg around Y gives (-1, 0, -3)
+    assert std.f64.abs(ab2.center().x - (-1.0)) < 1.0e-5
+    assert std.f64.abs(ab2.center().z - (-3.0)) < 1.0e-5
+
+    let s = blender_blood.mesh.make_uv_sphere(1.0, 6u32, 8u32)
+    let merged = blender_blood.mesh.Mesh.new("merged")
+    blender_blood.mesh.merge_mesh(mut merged, b, "BoxPart")
+    blender_blood.mesh.merge_mesh(mut merged, s, "SpherePart")
+    assert merged.vertex_count() == b.vertex_count() + s.vertex_count()
+    assert merged.tri_count() == b.tri_count() + s.tri_count()
+    assert merged.materials.len() == 2u64
+    assert merged.submeshes.len() == 2u64
+    assert merged.submeshes[0u64].name == "BoxPart"
+    assert merged.submeshes[1u64].name == "SpherePart"
+    assert merged.tri_materials[0u64] == 0i32
+    assert merged.tri_materials[b.tri_count()] == 1i32
+
+    // Merge roundtrips cleanly through GLB
+    let glb = blender_blood.fmt_gltf.encode_glb_bytes(merged)
+    let loaded = blender_blood.fmt_gltf.parse_glb_bytes(glb.view_of())?
+    assert loaded.vertex_count() == merged.vertex_count()
+    assert loaded.tri_count() == merged.tri_count()
+    assert loaded.materials.len() == 2u64
+}
+
+test "compact blend_write roundtrips through load_blend_scene_bytes and exports GLB with packed PNG" {
+    let b = blender_blood.mesh.make_box(2.0, 2.0, 2.0)
+    let px = Vec.filled<u8>(16u64 * 4u64, 180u8)
+    let png = blender_blood.render.encode_png(blender_blood.render.Framebuffer {
+        width: 4u32, height: 4u32, pixels: move px, depth: Vec.filled<f32>(16u64, 1.0f32),
+    })
+    let spec = blender_blood.blend_write.BlendSceneSpec {
+        scene_name: "RoundTrip",
+        frame_start: 1i32,
+        frame_end: 10i32,
+        objects: [
+            blender_blood.blend_write.BlendObjectDesc {
+                name: "Crate",
+                mesh_idx: 0i64,
+                parent_idx: -1i64,
+                obmat: blender_blood.math3d.Mat4.from_trs(
+                    blender_blood.math3d.Vec3.new(0.0, 0.0, 2.0),
+                    blender_blood.math3d.QUAT_IDENTITY,
+                    blender_blood.math3d.VEC3_ONE,
+                ),
+            },
+        ],
+        meshes: [
+            blender_blood.blend_write.BlendMeshDesc { name: "CrateMesh", mesh: b },
+        ],
+        materials: [
+            blender_blood.blend_write.BlendMaterialDesc {
+                name: "CrateMat",
+                base_color: [0.9, 0.5, 0.2, 1.0],
+                metallic: 0.25,
+                roughness: 0.6,
+                coat_weight: 0.0,
+                coat_roughness: 0.0,
+                emissive: [0.0, 0.0, 0.0],
+                emissive_strength: 1.0,
+                image_idx: 0i64,
+            },
+        ],
+        images: [
+            blender_blood.blend_write.BlendImageDesc {
+                name: "crate.png",
+                png_bytes: png,
+                width: 4u32,
+                height: 4u32,
+            },
+        ],
+    }
+    let raw_blend = blender_blood.blend_write.encode_blend_bytes(spec)
+    let scene = blender_blood.fmt_blend.load_blend_scene_bytes(raw_blend.view_of())?
+    assert scene.objects.len() == 1u64
+    assert scene.objects[0u64].name == "Crate"
+    assert scene.meshes.len() == 1u64
+    assert scene.materials.len() == 1u64
+    assert scene.images.len() == 1u64
+    assert !scene.images[0u64].packed_bytes.is_empty()
+
+    let (m, exts) = blender_blood.fmt_blend.blend_scene_to_mesh_with_exts(scene, true, true)
+    assert m.tri_count() == 12u64
+    assert exts.len() == 1u64
+    assert !exts[0u64].png_bytes.is_empty()
+    let glb = blender_blood.fmt_gltf.encode_glb_with_ext(m, exts, .None)
+    let parsed = blender_blood.fmt_gltf.parse_glb_bytes(glb.view_of())?
+    assert parsed.tri_count() == 12u64
+    assert parsed.materials.len() == 1u64
+    assert parsed.materials[0u64].name == "CrateMat"
+    assert parsed.materials[0u64].has_base_color_tex
+    // World Z=2 converted to Y-up becomes Y=2 -> box [-1..1] shifted to [1..3]
+    let bounds = blender_blood.mesh.compute_aabb(parsed)
+    assert std.f64.abs(bounds.center().y - 2.0) < 1.0e-4
+}

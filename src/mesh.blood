@@ -149,6 +149,143 @@ pub fn ground_mesh(mut m: Mesh) {
     }
 }
 
+pub fn translate_mesh(mut m: Mesh, delta: blender_blood.math3d.Vec3) {
+    let i: u64 = 0u64
+    let n = m.positions.len()
+    while i < n {
+        m.positions[i] = m.positions[i].add(delta)
+        i = i + 1u64
+    }
+}
+
+pub fn rotate_euler_deg(mut m: Mesh, deg_x: f64, deg_y: f64, deg_z: f64) {
+    let q = blender_blood.author.quat_from_euler_deg(deg_x, deg_y, deg_z)
+    let mat = blender_blood.math3d.Mat4.from_trs(
+        blender_blood.math3d.VEC3_ZERO,
+        q,
+        blender_blood.math3d.VEC3_ONE,
+    )
+    let i: u64 = 0u64
+    let n = m.positions.len()
+    while i < n {
+        m.positions[i] = mat.transform_point(m.positions[i])
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < m.normals.len() {
+        m.normals[j] = mat.transform_dir(m.normals[j])
+        j = j + 1u64
+    }
+}
+
+pub fn zup_to_yup_mesh(mut m: Mesh) {
+    let i: u64 = 0u64
+    while i < m.positions.len() {
+        let p = m.positions[i]
+        m.positions[i] = blender_blood.math3d.Vec3.new(p.x, p.z, -p.y)
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < m.normals.len() {
+        let n = m.normals[j]
+        m.normals[j] = blender_blood.math3d.Vec3.new(n.x, n.z, -n.y)
+        j = j + 1u64
+    }
+}
+
+pub fn yup_to_zup_mesh(mut m: Mesh) {
+    let i: u64 = 0u64
+    while i < m.positions.len() {
+        let p = m.positions[i]
+        m.positions[i] = blender_blood.math3d.Vec3.new(p.x, -p.z, p.y)
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < m.normals.len() {
+        let n = m.normals[j]
+        m.normals[j] = blender_blood.math3d.Vec3.new(n.x, -n.z, n.y)
+        j = j + 1u64
+    }
+}
+
+// Merge `src` into `dst`, remapping material indices and submesh ranges, and
+// keeping normal/UV arrays aligned even when only one input provides them.
+pub fn merge_mesh(mut dst: Mesh, src: Mesh, part_name: str) {
+    let src_v = src.vertex_count()
+    let src_t = src.tri_count()
+    if src_v == 0u64 || src_t == 0u64 {
+        return
+    }
+    let dst_v_before = dst.vertex_count()
+    let dst_t_before = dst.tri_count()
+    let mat_offset = dst.materials.len().to_i32()
+    for mat in src.materials {
+        dst.materials.push(mat.clone_mat())
+    }
+
+    let need_nrm = dst.normals.len() == dst_v_before && dst_v_before > 0u64
+    let src_has_nrm = src.normals.len() == src_v
+    if (need_nrm || src_has_nrm) && dst.normals.len() != dst_v_before {
+        dst.normals = Vec.filled<blender_blood.math3d.Vec3>(dst_v_before, blender_blood.math3d.VEC3_Y)
+    }
+    let need_uv = dst.uvs.len() == dst_v_before && dst_v_before > 0u64
+    let src_has_uv = src.uvs.len() == src_v
+    if (need_uv || src_has_uv) && dst.uvs.len() != dst_v_before {
+        dst.uvs = Vec.filled<blender_blood.math3d.Vec2>(dst_v_before, blender_blood.math3d.VEC2_ZERO)
+    }
+
+    let v_off = dst_v_before.to_u32()
+    let i: u64 = 0u64
+    while i < src_v {
+        dst.positions.push(src.positions[i])
+        if dst.normals.len() == dst_v_before + i {
+            dst.normals.push(if src_has_nrm { src.normals[i] } else { blender_blood.math3d.VEC3_Y })
+        }
+        if dst.uvs.len() == dst_v_before + i {
+            dst.uvs.push(if src_has_uv { src.uvs[i] } else { blender_blood.math3d.VEC2_ZERO })
+        }
+        i = i + 1u64
+    }
+
+    let k: u64 = 0u64
+    while k < src_t * 3u64 {
+        dst.indices.push(src.indices[k] + v_off)
+        k = k + 1u64
+    }
+
+    let t: u64 = 0u64
+    while t < src_t {
+        let tm = if t < src.tri_materials.len() { src.tri_materials[t] } else { -1i32 }
+        let remapped = if tm >= 0i32 && tm.to_u64() < src.materials.len() { tm + mat_offset } else { -1i32 }
+        dst.tri_materials.push(remapped)
+        t = t + 1u64
+    }
+
+    if src.submeshes.is_empty() {
+        let first_mat: i64 = if !src.materials.is_empty() { mat_offset.to_i64() } else { -1i64 }
+        dst.submeshes.push(SubMesh {
+            name: part_name.clone(),
+            material_idx: first_mat,
+            tri_start: dst_t_before,
+            tri_count: src_t,
+        })
+    } else {
+        for sub in src.submeshes {
+            let sm = if sub.material_idx >= 0i64 && sub.material_idx.to_u64() < src.materials.len() {
+                sub.material_idx + mat_offset.to_i64()
+            } else {
+                -1i64
+            }
+            dst.submeshes.push(SubMesh {
+                name: sub.name.clone(),
+                material_idx: sm,
+                tri_start: dst_t_before + sub.tri_start,
+                tri_count: sub.tri_count,
+            })
+        }
+    }
+}
+
 pub fn flip_winding(mut m: Mesh) {
     let t: u64 = 0u64
     let tris = m.indices.len() / 3u64

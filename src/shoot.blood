@@ -496,7 +496,7 @@ priv fn save_png_fb(path: str, fb: blender_blood.render.Framebuffer) -> bool nee
 }
 
 // CLI: blender-blood compare <before.png> <after.png> <out.png> [--title T] [--left L] [--right R] [--width W] [--height H] [--gap G]
-pub fn run_compare(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_compare(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let pos = Vec.new<str>()
     let title = ""
     let left_label = "BEFORE"
@@ -558,7 +558,7 @@ pub fn run_compare(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 // CLI: blender-blood sheet <out.png> <img1.png> <img2.png> ... [--cols N] [--width W] [--height H] [--gap G] [--title T] [--labels A,B,...]
-pub fn run_sheet(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_sheet(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let pos = Vec.new<str>()
     let cols: u32 = 0u32
     let width: u32 = 0u32
@@ -626,7 +626,7 @@ pub fn run_sheet(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 // CLI: blender-blood shots <in> <out_dir> [--preset six|full|closeups] [--width W] [--height H] [--sheet OUT.png] [--prop-filter P] [--include PREFIX] [--exclude A,B] [--no-shadows] [--no-ssao] [--bg RRGGBB]
-pub fn run_shots(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_shots(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let in_path = ""
     let out_dir = ""
     let sheet_path = ""
@@ -709,7 +709,7 @@ pub fn run_shots(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
 
 // CLI: blender-blood reel <in> <out.mp4> [--frames N] [--fps F] [--width W] [--height H] [--elevation DEG] [--prop-filter P] [--include PREFIX] [--exclude A,B] [--mobile|--fast-mobile|--no-mobile] [--no-shadows] [--ssao] [--bg RRGGBB]
 pub fn run_reel(args: Vec<str>) -> i32
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, blender_blood.sys_native.NativeSys }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, blender_blood.sys_native.NativeSys }
 {
     let in_path = ""
     let out_path = ""

@@ -87,6 +87,7 @@ pub fn is_native_subcmd(arg: str) -> bool {
         || arg == "audit"
         || arg == "blend-audit"
         || arg == "convert"
+        || arg == "merge"
         || arg == "decimate"
         || arg == "sweep"
         || arg == "lod"
@@ -99,6 +100,8 @@ pub fn is_native_subcmd(arg: str) -> bool {
         || arg == "reel"
         || arg == "info"
         || arg == "demo"
+        || arg == "fallback-stats"
+        || arg == "gaps"
 }
 
 // Pure, side-effect-free pre-run dispatch planner.
@@ -169,34 +172,55 @@ pub fn unsupported_hint() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("[blender-blood] unsupported feature/flag — autonomous PR welcome: check 'gh pr list -R adityuhkapoor/blender-blood' first, fix via branch+PR, pass tests, and atomic-install.")
 }
 
-pub fn unknown_flag(flag: str) -> i32 needs { std.sys.Stdio } {
+pub fn unknown_flag(flag: str) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let safe = blender_blood.fallback_ledger.sanitize_summary([flag.clone()])
+    blender_blood.fallback_ledger.record("unsupported", "unknown-flag", safe, 0u64)
     std.sys.Stdio.eprintln("blender-blood: unknown flag: $flag")
     unsupported_hint()
     2i32
 }
 
-pub fn load_mesh_file(path: str) -> blender_blood.mesh.Mesh needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+pub fn load_mesh_and_exts(
+    path: str,
+    flip_blend_v: bool,
+) -> (blender_blood.mesh.Mesh, Vec<blender_blood.fmt_gltf.GlbMaterialExt>)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed }
+{
     let ext_fmt = detect_format_by_path(path)
     if ext_fmt == AssetFormat.Obj {
-        return blender_blood.fmt_obj.load_obj_file(path)?
+        return (blender_blood.fmt_obj.load_obj_file(path)?, Vec.new<blender_blood.fmt_gltf.GlbMaterialExt>())
     }
     if ext_fmt == AssetFormat.Gltf {
-        return blender_blood.fmt_gltf.load_gltf_file(path)?
+        return (blender_blood.fmt_gltf.load_gltf_file(path)?, Vec.new<blender_blood.fmt_gltf.GlbMaterialExt>())
     }
     let raw = std.sys.Fs.read(path)?
     let fmt = if ext_fmt != AssetFormat.Unknown { ext_fmt } else { detect_format_by_magic(raw.view_of()) }
     match fmt {
-        AssetFormat.Glb => blender_blood.fmt_gltf.parse_glb_bytes(raw.view_of())?,
-        AssetFormat.Gltf => blender_blood.fmt_gltf.parse_gltf_bytes(raw.view_of(), Vec.new<Vec<u8>>())?,
-        AssetFormat.Obj => blender_blood.fmt_obj.parse_obj_bytes(raw.view_of(), Vec.new<blender_blood.mesh.Material>())?,
-        AssetFormat.Stl => blender_blood.fmt_stl_ply.parse_stl_bytes(raw.view_of())?,
-        AssetFormat.Ply => blender_blood.fmt_stl_ply.parse_ply_bytes(raw.view_of())?,
-        AssetFormat.Fbx => blender_blood.fmt_fbx.parse_fbx_bytes(raw.view_of())?,
+        AssetFormat.Glb => (blender_blood.fmt_gltf.parse_glb_bytes(raw.view_of())?, Vec.new<blender_blood.fmt_gltf.GlbMaterialExt>()),
+        AssetFormat.Gltf => (blender_blood.fmt_gltf.parse_gltf_bytes(raw.view_of(), Vec.new<Vec<u8>>())?, Vec.new<blender_blood.fmt_gltf.GlbMaterialExt>()),
+        AssetFormat.Obj => (blender_blood.fmt_obj.parse_obj_bytes(raw.view_of(), Vec.new<blender_blood.mesh.Material>())?, Vec.new<blender_blood.fmt_gltf.GlbMaterialExt>()),
+        AssetFormat.Stl => (blender_blood.fmt_stl_ply.parse_stl_bytes(raw.view_of())?, Vec.new<blender_blood.fmt_gltf.GlbMaterialExt>()),
+        AssetFormat.Ply => (blender_blood.fmt_stl_ply.parse_ply_bytes(raw.view_of())?, Vec.new<blender_blood.fmt_gltf.GlbMaterialExt>()),
+        AssetFormat.Fbx => (blender_blood.fmt_fbx.parse_fbx_bytes(raw.view_of())?, Vec.new<blender_blood.fmt_gltf.GlbMaterialExt>()),
+        AssetFormat.Blend => {
+            let bs = blender_blood.fmt_blend.load_blend_scene_bytes(raw.view_of())?
+            let (bm, exts) = blender_blood.fmt_blend.blend_scene_to_mesh_with_exts(bs, true, flip_blend_v)
+            if bm.tri_count() == 0u64 {
+                fail std.Malformed { at: 0u64 }
+            }
+            (bm, exts)
+        },
         _ => {
             unsupported_hint()
             fail std.Malformed { at: 0u64 }
         },
     }
+}
+
+pub fn load_mesh_file(path: str) -> blender_blood.mesh.Mesh needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let (m, _) = load_mesh_and_exts(path, false)?
+    m
 }
 
 priv fn write_out_checked(data: [u8]) -> bool needs { std.sys.Stdio } {
@@ -208,20 +232,101 @@ priv fn write_out_checked(data: [u8]) -> bool needs { std.sys.Stdio } {
     }
 }
 
-pub fn save_mesh_file(path: str, m: blender_blood.mesh.Mesh) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn encode_mesh_as_blend(move m: blender_blood.mesh.Mesh, mat_exts: Vec<blender_blood.fmt_gltf.GlbMaterialExt>) -> Vec<u8> {
+    let mats = Vec.new<blender_blood.blend_write.BlendMaterialDesc>()
+    let imgs = Vec.new<blender_blood.blend_write.BlendImageDesc>()
+    let mi: u64 = 0u64
+    while mi < m.materials.len() {
+        let mat = m.materials[mi]
+        let img_idx: i64 = -1i64
+        let em_str = 1.0
+        let coat_w = 0.0
+        let coat_r = 0.0
+        if mi < mat_exts.len() {
+            em_str = mat_exts[mi].emissive_strength
+            coat_w = mat_exts[mi].coat_weight
+            coat_r = mat_exts[mi].coat_roughness
+            if !mat_exts[mi].png_bytes.is_empty() {
+                let pinfo: Option<blender_blood.render.PngInfo> = try {
+                    Option.Some(blender_blood.render.validate_png(mat_exts[mi].png_bytes.view_of())?)
+                } catch {
+                    std.Malformed { .. } => Option.None
+                }
+                let iw: u32 = if pinfo is .Some(pi) { pi.width } else { 0u32 }
+                let ih: u32 = if pinfo is .Some(pi) { pi.height } else { 0u32 }
+                let iname = if mat.texture_name.is_empty() { "${mat.name}.png" } else { mat.texture_name.clone() }
+                let png_copy = Vec.with_capacity<u8>(mat_exts[mi].png_bytes.len())
+                for pb in mat_exts[mi].png_bytes { png_copy.push(pb) }
+                img_idx = imgs.len().to_i64()
+                imgs.push(blender_blood.blend_write.BlendImageDesc {
+                    name: iname,
+                    png_bytes: png_copy,
+                    width: iw,
+                    height: ih,
+                })
+            }
+        }
+        mats.push(blender_blood.blend_write.BlendMaterialDesc {
+            name: mat.name.clone(),
+            base_color: mat.base_color,
+            metallic: mat.metallic,
+            roughness: mat.roughness,
+            coat_weight: coat_w,
+            coat_roughness: coat_r,
+            emissive: mat.emissive,
+            emissive_strength: em_str,
+            image_idx: img_idx,
+        })
+        mi = mi + 1u64
+    }
+    let spec = blender_blood.blend_write.BlendSceneSpec {
+        scene_name: "Scene",
+        frame_start: 1i32,
+        frame_end: 1i32,
+        objects: [
+            blender_blood.blend_write.BlendObjectDesc {
+                name: "Mesh",
+                mesh_idx: 0i64,
+                parent_idx: -1i64,
+                obmat: blender_blood.math3d.Mat4.identity(),
+            },
+        ],
+        meshes: [
+            blender_blood.blend_write.BlendMeshDesc {
+                name: "MeshData",
+                mesh: move m,
+            },
+        ],
+        materials: mats,
+        images: imgs,
+    }
+    blender_blood.blend_write.encode_blend_bytes(spec)
+}
+
+pub fn save_mesh_file_with_exts(
+    path: str,
+    move m: blender_blood.mesh.Mesh,
+    mat_exts: Vec<blender_blood.fmt_gltf.GlbMaterialExt>,
+) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let fmt = detect_format_by_path(path)
     let bytes = match fmt {
-        AssetFormat.Glb => blender_blood.fmt_gltf.encode_glb_bytes(m),
+        AssetFormat.Glb => blender_blood.fmt_gltf.encode_glb_with_ext(m, mat_exts, .None),
+        AssetFormat.Gltf => blender_blood.fmt_gltf.encode_gltf_json_bytes(m),
         AssetFormat.Obj => blender_blood.fmt_obj.encode_obj_bytes(m),
         AssetFormat.Stl => blender_blood.fmt_stl_ply.encode_stl_binary(m),
         AssetFormat.Ply => blender_blood.fmt_stl_ply.encode_ply_binary(m),
         AssetFormat.Fbx => blender_blood.fmt_fbx.encode_fbx74_minimal(m, true),
+        AssetFormat.Blend => encode_mesh_as_blend(move m, mat_exts),
         _ => {
             unsupported_hint()
             fail std.Malformed { at: 0u64 }
         },
     }
     std.sys.Fs.write(path, bytes)?
+}
+
+pub fn save_mesh_file(path: str, move m: blender_blood.mesh.Mesh) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    save_mesh_file_with_exts(path, move m, Vec.new<blender_blood.fmt_gltf.GlbMaterialExt>())?
 }
 
 pub fn help_text() -> str {
@@ -233,8 +338,11 @@ pub fn help_text() -> str {
     s.push("  blender-blood blend-audit <scene.blend> [options]             Native .blend geometry/normal/BVH/6-face texture audit\n")
     s.push("                          [--prop-filter KEY] [--prefix P] [--no-tex-coverage] [--assembled]\n")
     s.push("                          [--blank-threshold T] [--min-edge-density E] [--sliver R] [--strict] [--out FILE]\n")
-    s.push("  blender-blood convert   <in> <out> [options]                  Convert between GLB/OBJ/STL/PLY (FBX input supported)\n")
-    s.push("                          [--scale S] [--center] [--ground] [--recompute-normals] [--flip-winding] [--triangulate]\n")
+    s.push("  blender-blood convert   <in> <out> [options]                  Convert between GLB/glTF/OBJ/STL/PLY/FBX/.blend\n")
+    s.push("                          [--scale S] [--translate X,Y,Z] [--rotate X,Y,Z] [--axis zup-to-yup|yup-to-zup]\n")
+    s.push("                          [--center] [--ground] [--recompute-normals] [--flip-winding] [--triangulate]\n")
+    s.push("  blender-blood merge     <out> <in1> <in2> ... [options]       Merge multiple assets into one GLB/glTF/OBJ/STL/PLY/.blend\n")
+    s.push("                          [--scale S] [--axis zup-to-yup|yup-to-zup] [--center] [--ground] [--recompute-normals]\n")
     s.push("  blender-blood decimate  <in> <out> [--ratio R | --target-tris N]\n")
     s.push("                          [--budgets N,N,...] [--weights FILE] [--silhouette S] [--view X,Y,Z]\n")
     s.push("  blender-blood sweep     FRAME... [--against MESH]... [--clearance D] [--views N] [--size N]\n")
@@ -256,12 +364,13 @@ pub fn help_text() -> str {
     s.push("                          [--frames N] [--fps F] [--width W] [--height H] [--elevation DEG] [--mobile|--no-mobile]\n")
     s.push("  blender-blood demo      <out.glb|obj> [--shape sphere|torus|box] [--rings N] [--sectors N]\n")
     s.push("                                                                Generate a clean procedural 3D test mesh\n")
+    s.push("  blender-blood fallback-stats [--json] [--clear]               Summarize recorded unsupported flags/gaps/bypasses (alias: gaps)\n")
     s.push("  blender-blood info                                            Print build, CPU, and upstream Blender info\n\n")
     s.push("BLENDER CLI COMPATIBILITY:\n")
     s.push("  blender-blood -b <scene.blend>                                Instant sub-10ms .blend SDNA inspection\n")
     s.push("  blender-blood -b <scene.blend> -P script.py ...               Safe pre-run execv fallback to upstream Blender\n")
     s.push("  blender-blood --allow-upstream [args...]  Requires BLOOD_FALLBACK_REASON (also for passthrough)\n")
-    s.push("  Env: BLENDER_BLOOD_REAL_BIN=/path/to/Blender | BLENDER_BLOOD_PASSTHROUGH=1\n")
+    s.push("  Env: BLENDER_BLOOD_REAL_BIN=/path/to/Blender | BLENDER_BLOOD_PASSTHROUGH=1 | BLENDER_BLOOD_FALLBACK_LOG=<path|0>\n")
     s
 }
 
@@ -273,7 +382,7 @@ priv fn parse_u64_arg(s: str) -> Option<u64> {
     try { Option.Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
 }
 
-pub fn run_inspect_or_audit(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_inspect_or_audit(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let path = ""
     let max_tris: Option<u64> = .None
     let i: u64 = 1u64
@@ -361,11 +470,26 @@ pub fn run_inspect_or_audit(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.S
     if passed { 0i32 } else { 1i32 }
 }
 
-pub fn run_convert(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn parse_vec3_csv(s: str) -> Option<blender_blood.math3d.Vec3> {
+    let parts = s.split(",")
+    if parts.len() != 3u64 { return .None }
+    let .Some(x) = parse_f64_arg(parts[0u64].trim()) else { return .None }
+    let .Some(y) = parse_f64_arg(parts[1u64].trim()) else { return .None }
+    let .Some(z) = parse_f64_arg(parts[2u64].trim()) else { return .None }
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) { return .None }
+    .Some(blender_blood.math3d.Vec3.new(x, y, z))
+}
+
+pub fn run_convert(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let in_path = ""
     let out_path = ""
     let scale = 1.0
     let do_scale = false
+    let do_translate = false
+    let translate_vec = blender_blood.math3d.VEC3_ZERO
+    let do_rotate = false
+    let rotate_deg = blender_blood.math3d.VEC3_ZERO
+    let axis_mode = ""
     let do_center = false
     let do_ground = false
     let do_recompute_normals = false
@@ -378,7 +502,32 @@ pub fn run_convert(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
             if parse_f64_arg(args[i + 1u64]) is .Some(v) {
                 scale = v
                 do_scale = true
+            } else {
+                return invalid("invalid --scale value")
             }
+            i = i + 2u64
+            continue
+        }
+        if a == "--translate" && i + 1u64 < args.len() {
+            let .Some(v) = parse_vec3_csv(args[i + 1u64]) else { return invalid("expected X,Y,Z for --translate") }
+            translate_vec = v
+            do_translate = true
+            i = i + 2u64
+            continue
+        }
+        if a == "--rotate" && i + 1u64 < args.len() {
+            let .Some(v) = parse_vec3_csv(args[i + 1u64]) else { return invalid("expected X,Y,Z degrees for --rotate") }
+            rotate_deg = v
+            do_rotate = true
+            i = i + 2u64
+            continue
+        }
+        if a == "--axis" && i + 1u64 < args.len() {
+            let mode = to_ascii_lower(args[i + 1u64].trim())
+            if mode != "zup-to-yup" && mode != "yup-to-zup" {
+                return invalid("expected zup-to-yup or yup-to-zup for --axis")
+            }
+            axis_mode = mode
             i = i + 2u64
             continue
         }
@@ -394,40 +543,161 @@ pub fn run_convert(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
     }
 
     if in_path.is_empty() || out_path.is_empty() {
-        std.sys.Stdio.eprintln("blender-blood convert: usage: blender-blood convert <in> <out> [--scale S] [--center] [--ground] [--recompute-normals] [--flip-winding] [--triangulate]")
+        std.sys.Stdio.eprintln("blender-blood convert: usage: blender-blood convert <in> <out> [--scale S] [--translate X,Y,Z] [--rotate X,Y,Z] [--axis zup-to-yup|yup-to-zup] [--center] [--ground] [--recompute-normals] [--flip-winding] [--triangulate]")
         return 2i32
     }
 
-    let mesh_opt: Option<blender_blood.mesh.Mesh> = try {
-        Option.Some(load_mesh_file(in_path)?)
+    let out_fmt = detect_format_by_path(out_path)
+    let flip_blend_v = out_fmt == AssetFormat.Glb || out_fmt == AssetFormat.Gltf
+    let loaded_opt: Option<(blender_blood.mesh.Mesh, Vec<blender_blood.fmt_gltf.GlbMaterialExt>)> = try {
+        Option.Some(load_mesh_and_exts(in_path, flip_blend_v)?)
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => Option.None
     }
-    let .Some(mesh) = mesh_opt else {
+    let .Some((mesh, mat_exts)) = loaded_opt else {
+        if detect_format_by_path(in_path) == AssetFormat.Unknown {
+            let safe = blender_blood.fallback_ledger.sanitize_summary(["convert", in_path.clone(), out_path.clone()])
+            blender_blood.fallback_ledger.record("unsupported", "unsupported-format", safe, 0u64)
+        }
         std.sys.Stdio.eprintln("blender-blood convert: failed to load input: $in_path")
         return 1i32
     }
 
+    if axis_mode == "zup-to-yup" { blender_blood.mesh.zup_to_yup_mesh(mut mesh) }
+    else if axis_mode == "yup-to-zup" { blender_blood.mesh.yup_to_zup_mesh(mut mesh) }
+    if do_rotate { blender_blood.mesh.rotate_euler_deg(mut mesh, rotate_deg.x, rotate_deg.y, rotate_deg.z) }
     if do_scale { blender_blood.mesh.scale_mesh(mut mesh, scale) }
+    if do_translate { blender_blood.mesh.translate_mesh(mut mesh, translate_vec) }
     if do_center { blender_blood.mesh.center_mesh(mut mesh) }
     if do_ground { blender_blood.mesh.ground_mesh(mut mesh) }
     if do_flip { blender_blood.mesh.flip_winding(mut mesh) }
     if do_recompute_normals { blender_blood.mesh.recompute_normals(mut mesh) }
 
     let saved = try {
-        save_mesh_file(out_path, mesh)?
+        save_mesh_file_with_exts(out_path, mesh, mat_exts)?
         true
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => false
     }
     if !saved {
+        if out_fmt == AssetFormat.Unknown {
+            let safe = blender_blood.fallback_ledger.sanitize_summary(["convert", in_path.clone(), out_path.clone()])
+            blender_blood.fallback_ledger.record("unsupported", "unsupported-format", safe, 0u64)
+        }
         std.sys.Stdio.eprintln("blender-blood convert: failed to write output: $out_path")
         return 1i32
     }
     0i32
 }
 
-pub fn run_decimate(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_merge(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let out_path = ""
+    let inputs = Vec.new<str>()
+    let scale = 1.0
+    let do_scale = false
+    let axis_mode = ""
+    let do_center = false
+    let do_ground = false
+    let do_recompute_normals = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--scale" && i + 1u64 < args.len() {
+            if parse_f64_arg(args[i + 1u64]) is .Some(v) {
+                scale = v
+                do_scale = true
+            } else {
+                return invalid("invalid --scale value")
+            }
+            i = i + 2u64
+            continue
+        }
+        if a == "--axis" && i + 1u64 < args.len() {
+            let mode = to_ascii_lower(args[i + 1u64].trim())
+            if mode != "zup-to-yup" && mode != "yup-to-zup" {
+                return invalid("expected zup-to-yup or yup-to-zup for --axis")
+            }
+            axis_mode = mode
+            i = i + 2u64
+            continue
+        }
+        if a == "--center" { do_center = true; i = i + 1u64; continue }
+        if a == "--ground" { do_ground = true; i = i + 1u64; continue }
+        if a == "--recompute-normals" { do_recompute_normals = true; i = i + 1u64; continue }
+        if a.starts_with("-") { return unknown_flag(a) }
+        if out_path.is_empty() { out_path = a.clone() }
+        else { inputs.push(a.clone()) }
+        i = i + 1u64
+    }
+
+    if out_path.is_empty() || inputs.is_empty() {
+        std.sys.Stdio.eprintln("blender-blood merge: usage: blender-blood merge <out> <in1> [in2 ...] [--scale S] [--axis zup-to-yup|yup-to-zup] [--center] [--ground] [--recompute-normals]")
+        return 2i32
+    }
+
+    let out_fmt = detect_format_by_path(out_path)
+    let flip_blend_v = out_fmt == AssetFormat.Glb || out_fmt == AssetFormat.Gltf
+    let merged = blender_blood.mesh.Mesh.new("merged")
+    let merged_exts = Vec.new<blender_blood.fmt_gltf.GlbMaterialExt>()
+
+    let k: u64 = 0u64
+    while k < inputs.len() {
+        let ip = inputs[k]
+        let loaded_opt: Option<(blender_blood.mesh.Mesh, Vec<blender_blood.fmt_gltf.GlbMaterialExt>)> = try {
+            Option.Some(load_mesh_and_exts(ip, flip_blend_v)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+        }
+        let .Some((part, exts)) = loaded_opt else {
+            std.sys.Stdio.eprintln("blender-blood merge: failed to load input: $ip")
+            return 1i32
+        }
+        let pmat_count = part.materials.len()
+        blender_blood.mesh.merge_mesh(mut merged, part, "part_$k")
+        let ei: u64 = 0u64
+        while ei < pmat_count {
+            if ei < exts.len() {
+                let src_e = exts[ei]
+                let png_copy = Vec.with_capacity<u8>(src_e.png_bytes.len())
+                for pb in src_e.png_bytes { png_copy.push(pb) }
+                merged_exts.push(blender_blood.fmt_gltf.GlbMaterialExt {
+                    coat_weight: src_e.coat_weight,
+                    coat_roughness: src_e.coat_roughness,
+                    emissive_strength: src_e.emissive_strength,
+                    alpha_mode: src_e.alpha_mode.clone(),
+                    double_sided: src_e.double_sided,
+                    png_bytes: png_copy,
+                })
+            } else {
+                merged_exts.push(blender_blood.fmt_gltf.GlbMaterialExt.empty())
+            }
+            ei = ei + 1u64
+        }
+        k = k + 1u64
+    }
+
+    if axis_mode == "zup-to-yup" { blender_blood.mesh.zup_to_yup_mesh(mut merged) }
+    else if axis_mode == "yup-to-zup" { blender_blood.mesh.yup_to_zup_mesh(mut merged) }
+    if do_scale { blender_blood.mesh.scale_mesh(mut merged, scale) }
+    if do_center { blender_blood.mesh.center_mesh(mut merged) }
+    if do_ground { blender_blood.mesh.ground_mesh(mut merged) }
+    if do_recompute_normals { blender_blood.mesh.recompute_normals(mut merged) }
+
+    let saved = try {
+        save_mesh_file_with_exts(out_path, merged, merged_exts)?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => false
+    }
+    if !saved {
+        std.sys.Stdio.eprintln("blender-blood merge: failed to write output: $out_path")
+        return 1i32
+    }
+    0i32
+}
+
+pub fn run_decimate(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let in_path = ""
     let out_path = ""
     let weights_path = ""
@@ -553,7 +823,7 @@ pub fn run_decimate(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
     0i32
 }
 
-pub fn run_lod(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_lod(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let in_path = ""
     let out_prefix = ""
     let lods_str = "0.5,0.25,0.1"
@@ -626,7 +896,7 @@ pub fn run_lod(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
     if write_out_checked(out_json.view_of()) { 0i32 } else { 1i32 }
 }
 
-pub fn run_render_or_turntable(args: Vec<str>, is_turntable: bool) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_render_or_turntable(args: Vec<str>, is_turntable: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let in_path = ""
     let out_path = ""
     let opts = blender_blood.render.RenderOptions.default()
@@ -754,7 +1024,7 @@ pub fn run_render_or_turntable(args: Vec<str>, is_turntable: bool) -> i32 needs 
     0i32
 }
 
-pub fn run_demo(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_demo(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let out_path = ""
     let shape = "sphere"
     let rings: u32 = 32u32
@@ -845,7 +1115,7 @@ priv fn load_frame(path: str) -> Option<blender_blood.mesh.Mesh> needs { std.sys
     }
 }
 
-pub fn run_sweep(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_sweep(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let frames = Vec.new<str>()
     let obstacles = Vec.new<str>()
     let gap = 0.0
@@ -948,7 +1218,7 @@ pub fn run_sweep(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
     if !write_out_checked(json) || (strict && !passed) { 1i32 } else { 0i32 }
 }
 
-pub fn run_blend_audit(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_blend_audit(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let path = ""
     let out_path = ""
     let prop_filter = ""

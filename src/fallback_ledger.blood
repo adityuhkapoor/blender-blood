@@ -1,0 +1,544 @@
+namespace blender_blood.fallback_ledger
+
+// Deterministic JSONL ledger recording every unsupported CLI feature, blocked
+// bpy script, and explicit upstream Blender bypass. Never logs full paths,
+// usernames, Python source, script arguments after "--", or secrets.
+
+pub const DEFAULT_MAX_BYTES: u64 = 1048576u64 // ~1 MiB rotation cap
+priv const MAX_EXAMPLES_PER_GROUP: u64 = 3u64
+priv const MAX_TEXT_LEN: u64 = 120u64
+
+@derive(std.Json)
+pub struct LedgerEntry {
+    pub ts: i64,
+    pub tool: str,
+    pub mode: str,
+    pub reason: str,
+    pub summary: str,
+    pub elapsed_us: u64,
+}
+
+@derive(std.Json)
+pub struct GapGroup {
+    pub reason: str,
+    pub mode: str,
+    pub count: u64,
+    pub examples: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct GapStats {
+    pub log_path: str,
+    pub total: u64,
+    pub groups: Vec<GapGroup>,
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn is_disabled_value(raw: str) -> bool {
+    let low = to_lower_ascii(raw.trim())
+    low == "0" || low == "off" || low == "false"
+}
+
+pub fn resolve_log_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("BLENDER_BLOOD_FALLBACK_LOG") is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            if is_disabled_value(trimmed) {
+                return .None
+            }
+            return .Some(trimmed.clone())
+        }
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        let t = xdg.trim()
+        if !t.is_empty() {
+            return .Some("$t/blender-blood/fallbacks.jsonl")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let t = home.trim()
+        if !t.is_empty() {
+            return .Some("$t/.cache/blender-blood/fallbacks.jsonl")
+        }
+    }
+    .Some("/tmp/blender-blood-cache/fallbacks.jsonl")
+}
+
+priv fn parent_dir(path: str) -> str {
+    let last_slash: i64 = -1i64
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == 47u8 { // '/'
+            last_slash = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    if last_slash <= 0i64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(last_slash.to_u64())
+    let j: u64 = 0u64
+    let end = last_slash.to_u64()
+    while j < end {
+        out.push_byte(path.byte(j))
+        j = j + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn extract_safe_ext(tok: str) -> str {
+    let last_dot: i64 = -1i64
+    let last_sep: i64 = -1i64
+    let i: u64 = 0u64
+    let n = tok.len()
+    while i < n {
+        let b = tok.byte(i)
+        if b == 47u8 || b == 92u8 { // '/' or '\'
+            last_sep = i.to_i64()
+        } else if b == 46u8 { // '.'
+            last_dot = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    if last_dot <= last_sep + 1i64 || last_dot < 0i64 {
+        return ""
+    }
+    let start = last_dot.to_u64()
+    if n - start > 12u64 || n - start < 2u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(n - start)
+    out.push_byte(46u8)
+    let j = start + 1u64
+    while j < n {
+        let b = tok.byte(j)
+        let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let is_digit = b >= 48u8 && b <= 57u8
+        if !is_alpha && !is_digit {
+            return ""
+        }
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        j = j + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn is_safe_flag_token(tok: str) -> str {
+    // Strip "=VALUE" suffixes so secrets/paths after '=' are never recorded.
+    let end = tok.len()
+    let i: u64 = 0u64
+    while i < end {
+        if tok.byte(i) == 61u8 { // '='
+            end = i
+            break
+        }
+        i = i + 1u64
+    }
+    let limit = if end > 40u64 { 40u64 } else { end }
+    let out = std.bytes.Bytes.with_capacity(limit)
+    let j: u64 = 0u64
+    while j < limit {
+        let b = tok.byte(j)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 95u8 // '-' or '_'
+        if !ok {
+            break
+        }
+        out.push_byte(b)
+        j = j + 1u64
+    }
+    if out.len() <= 1u64 {
+        return ""
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn flag_takes_secret_value(flag: str) -> bool {
+    flag == "--python-expr"
+        || flag == "--python-text"
+        || flag == "--python-exit-code"
+        || flag == "--render-output"
+        || flag == "-o"
+        || flag == "--title"
+        || flag == "--left"
+        || flag == "--right"
+        || flag == "--labels"
+        || flag == "--prop-filter"
+        || flag == "--prefix"
+        || flag == "--exclude"
+        || flag == "--env"
+}
+
+// Sanitize CLI arguments to subcommand, flag names, and file extensions only.
+// Never records paths, filenames, script code, flag values after '=', or args after "--".
+pub fn sanitize_summary(args: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    let skip_next = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let tok = args[i]
+        if tok == "--" {
+            if !out.is_empty() { out.push_byte(32u8) }
+            out.push_str("--")
+            break
+        }
+        if skip_next {
+            skip_next = false
+            i = i + 1u64
+            continue
+        }
+        let piece = ""
+        if tok.starts_with("-") {
+            let safe_f = is_safe_flag_token(tok)
+            if !safe_f.is_empty() {
+                piece = safe_f
+                if !tok.contains("=") && flag_takes_secret_value(piece) {
+                    skip_next = true
+                }
+            }
+        } else if i == 0u64 && blender_blood.cli.is_native_subcmd(tok) {
+            piece = tok.clone()
+        } else {
+            let ext = extract_safe_ext(tok)
+            if !ext.is_empty() {
+                piece = "ext:$ext"
+            }
+        }
+        if !piece.is_empty() {
+            let add_len = piece.len() + (if out.is_empty() { 0u64 } else { 1u64 })
+            if out.len() + add_len > MAX_TEXT_LEN {
+                break
+            }
+            if !out.is_empty() { out.push_byte(32u8) }
+            out.push_str(piece)
+        }
+        i = i + 1u64
+    }
+    if out.is_empty() {
+        return "cli"
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "cli" }
+}
+
+pub fn sanitize_reason(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_space = true
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n && out.len() < MAX_TEXT_LEN {
+        let b = raw.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            if !prev_space && out.len() < MAX_TEXT_LEN {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+        i = i + 1u64
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    let trimmed = s.trim()
+    if trimmed.is_empty() { "unspecified" } else { trimmed.clone() }
+}
+
+pub fn classify_blocked_args(args: Vec<str>) -> (str, str) {
+    for arg in args {
+        if arg == "--" { break }
+        if arg == "-P" || arg.starts_with("--python") {
+            return ("bpy-script", "python-script-disabled")
+        }
+    }
+    ("unsupported", "unsupported-blender-cli")
+}
+
+pub fn encode_entry_line(entry: LedgerEntry) -> str {
+    let line = std.json.encode(entry)
+    line.push("\n")
+    line
+}
+
+pub fn record_at(
+    path: str,
+    mode: str,
+    reason: str,
+    summary: str,
+    elapsed_us: u64,
+    max_bytes: u64,
+) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = parent_dir(path)
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    // Rotate existing file when it reaches or exceeds max_bytes.
+    if max_bytes > 0u64 {
+        let cur_len = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+        if cur_len >= max_bytes {
+            let rotated = "$path.1"
+            let _ = try { std.sys.Fs.rename(path, rotated)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    let ts_sec = std.sys.Clock.wall().ns / 1000000000i64
+    let entry = LedgerEntry {
+        ts: ts_sec,
+        tool: "blender-blood",
+        mode: sanitize_reason(mode),
+        reason: sanitize_reason(reason),
+        summary: sanitize_reason(summary),
+        elapsed_us,
+    }
+    let line = encode_entry_line(entry)
+    let ospath = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(ospath, .Append, 0o600u32)?
+    try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.close_quiet(move fd)
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+pub fn record(
+    mode: str,
+    reason: str,
+    summary: str,
+    elapsed_us: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(path) = resolve_log_path() else { return }
+    let _ = try {
+        record_at(path, mode, reason, summary, elapsed_us, DEFAULT_MAX_BYTES)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn clear_log_at(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    let rotated = "$path.1"
+    let _ = try { std.sys.Fs.remove(rotated)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn group_should_come_before(a: GapGroup, b: GapGroup) -> bool {
+    if a.count != b.count {
+        return a.count > b.count
+    }
+    if a.reason != b.reason {
+        return a.reason < b.reason
+    }
+    a.mode < b.mode
+}
+
+pub fn compute_stats_from_text(log_path: str, content: str) -> GapStats {
+    let groups = Vec.new<GapGroup>()
+    let idx_map = Map.new<str, u64>()
+    let total: u64 = 0u64
+
+    for raw_line in content.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let entry_opt: Option<LedgerEntry> = try {
+            Option.Some(std.json.decode<LedgerEntry>(line)?)
+        } catch {
+            std.json.Bad { .. } => Option.None
+        }
+        let .Some(entry) = entry_opt else { continue }
+        total = total + 1u64
+        let key = "${entry.reason}\t${entry.mode}"
+        if idx_map.lookup(key) is .Some(gi) {
+            groups[gi].count = groups[gi].count + 1u64
+            let seen = false
+            for ex in groups[gi].examples {
+                if ex == entry.summary {
+                    seen = true
+                    break
+                }
+            }
+            if !seen && !entry.summary.is_empty() && groups[gi].examples.len() < MAX_EXAMPLES_PER_GROUP {
+                groups[gi].examples.push(entry.summary.clone())
+            }
+        } else {
+            let exs = Vec.new<str>()
+            if !entry.summary.is_empty() {
+                exs.push(entry.summary.clone())
+            }
+            let gi = groups.len()
+            idx_map.insert(key, gi)
+            groups.push(GapGroup {
+                reason: entry.reason.clone(),
+                mode: entry.mode.clone(),
+                count: 1u64,
+                examples: exs,
+            })
+        }
+    }
+
+    // Insertion sort descending by count, tie-breaking deterministically on reason then mode.
+    let n = groups.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && group_should_come_before(groups[j], groups[j - 1u64]) {
+            let prev_ex = Vec.new<str>()
+            for e in groups[j - 1u64].examples { prev_ex.push(e.clone()) }
+            let cur_ex = Vec.new<str>()
+            for e in groups[j].examples { cur_ex.push(e.clone()) }
+            let tmp = GapGroup {
+                reason: groups[j - 1u64].reason.clone(),
+                mode: groups[j - 1u64].mode.clone(),
+                count: groups[j - 1u64].count,
+                examples: prev_ex,
+            }
+            groups[j - 1u64] = GapGroup {
+                reason: groups[j].reason.clone(),
+                mode: groups[j].mode.clone(),
+                count: groups[j].count,
+                examples: cur_ex,
+            }
+            groups[j] = move tmp
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+
+    GapStats { log_path: log_path.clone(), total, groups }
+}
+
+pub fn format_stats_json(stats: GapStats) -> str {
+    let s = std.json.encode(stats)
+    s.push("\n")
+    s
+}
+
+pub fn format_stats_table(stats: GapStats) -> str {
+    let out = std.bytes.Bytes.new()
+    if stats.log_path.is_empty() {
+        out.push_str("fallback ledger: disabled (BLENDER_BLOOD_FALLBACK_LOG=0/off/false)\n")
+        return try { out.to_str()? } catch { std.Malformed { .. } => "fallback ledger: disabled\n" }
+    }
+    let path = stats.log_path
+    let total = stats.total
+    out.push_str("log: $path\n")
+    out.push_str("total: $total\n")
+    if stats.groups.is_empty() {
+        out.push_str("no fallback or gap entries recorded\n")
+        return try { out.to_str()? } catch { std.Malformed { .. } => "no entries\n" }
+    }
+    out.push_str("COUNT  MODE              REASON                        EXAMPLES\n")
+    for g in stats.groups {
+        let cnt_s = "${g.count}"
+        out.push_str(cnt_s)
+        let pad_c: u64 = if cnt_s.len() < 7u64 { 7u64 - cnt_s.len() } else { 1u64 }
+        let p: u64 = 0u64
+        while p < pad_c { out.push_byte(32u8); p = p + 1u64 }
+
+        out.push_str(g.mode)
+        let pad_m: u64 = if g.mode.len() < 18u64 { 18u64 - g.mode.len() } else { 1u64 }
+        p = 0u64
+        while p < pad_m { out.push_byte(32u8); p = p + 1u64 }
+
+        out.push_str(g.reason)
+        let pad_r: u64 = if g.reason.len() < 30u64 { 30u64 - g.reason.len() } else { 1u64 }
+        p = 0u64
+        while p < pad_r { out.push_byte(32u8); p = p + 1u64 }
+
+        let ei: u64 = 0u64
+        while ei < g.examples.len() {
+            if ei > 0u64 { out.push_str(", ") }
+            out.push_str(g.examples[ei])
+            ei = ei + 1u64
+        }
+        out.push_byte(10u8)
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn write_stdout(s: str) -> i32 needs { std.sys.Stdio } {
+    let ok = try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok { 0i32 } else { 1i32 }
+}
+
+pub fn run_fallback_stats(args: Vec<str>) -> i32
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let as_json = false
+    let do_clear = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if a == "--clear" {
+            do_clear = true
+        } else if a.starts_with("-") {
+            return blender_blood.cli.unknown_flag(a)
+        } else {
+            return blender_blood.cli.unknown_flag(a)
+        }
+        i = i + 1u64
+    }
+
+    let path_opt = resolve_log_path()
+    let log_path = path_opt ?? ""
+
+    if do_clear {
+        if !log_path.is_empty() {
+            clear_log_at(log_path)
+        }
+        let empty = GapStats { log_path, total: 0u64, groups: Vec.new<GapGroup>() }
+        if as_json {
+            return write_stdout(format_stats_json(empty))
+        }
+        if empty.log_path.is_empty() {
+            return write_stdout("fallback ledger: disabled\n")
+        }
+        let cleared_p = empty.log_path
+        return write_stdout("cleared fallback ledger: $cleared_p\n")
+    }
+
+    let content = if log_path.is_empty() {
+        ""
+    } else {
+        try {
+            std.sys.Fs.read_text(log_path)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => ""
+        }
+    }
+    let stats = compute_stats_from_text(log_path, content)
+    if as_json {
+        write_stdout(format_stats_json(stats))
+    } else {
+        write_stdout(format_stats_table(stats))
+    }
+}
