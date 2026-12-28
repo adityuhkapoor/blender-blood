@@ -1158,6 +1158,28 @@ priv fn undirected_edge_u64(a: u32, b: u32) -> u64 {
     (lo << 32u64) | hi
 }
 
+// Decode Blender short2 custom split normal offset relative to a loop-normal space frame.
+// c0 in [0, 32767] encodes polar tilt in [0, pi/2]; c1 in [-32768, 32767] encodes signed azimuth in [-pi, pi].
+pub fn decode_custom_normal_short2(
+    base_n: blender_blood.math3d.Vec3,
+    ref_dir: blender_blood.math3d.Vec3,
+    c0: i16,
+    c1: i16,
+) -> blender_blood.math3d.Vec3 {
+    let ortho_dir = base_n.cross(ref_dir).normalize()
+    let alpha = (c0.to_f64() / 32767.0) * (blender_blood.math3d.PI * 0.5)
+    let beta = (c1.to_f64() / 32767.0) * blender_blood.math3d.PI
+    let ca = std.f64.cos(alpha)
+    let sa = std.f64.sin(alpha)
+    let cb = std.f64.cos(beta)
+    let sb = std.f64.sin(beta)
+    let n_dec = base_n.scale(ca)
+        .add(ortho_dir.scale(sa * cb))
+        .sub(ref_dir.scale(sa * sb))
+        .normalize()
+    if n_dec.length_sq() > 1.0e-12 { n_dec } else { base_n }
+}
+
 priv fn extract_mesh(
     data: [u8],
     bt: BlockTable,
@@ -1538,13 +1560,56 @@ priv fn extract_mesh(
                 if base_n.length_sq() < 1.0e-18 {
                     base_n = poly_normals[seed_f]
                 }
-                // Reference tangent frame for Blender short2 custom_normal decoding
+                // Reference tangent frame for Blender short2 custom_normal decoding:
+                // open fans use the projected bisector of their two boundary edges oriented
+                // outward from the fan interior (with antiparallel fallback via cross(bn, ee - es)).
                 let ref_dir = blender_blood.math3d.VEC3_ZERO
-                if !fan.is_empty() {
-                    let lc0 = fan[0u64]
+                if has_custom_normals && !fan.is_empty() {
                     let v0 = positions[vi]
-                    let e_raw = positions[loop_next_v[lc0].to_u64()].sub(v0).normalize()
-                    ref_dir = e_raw.sub(base_n.scale(e_raw.dot(base_n))).normalize()
+                    let ecnt = Map.new<u64, u32>()
+                    let fan_in = blender_blood.math3d.VEC3_ZERO
+                    for lc in fan {
+                        let kp = undirected_edge_u64(vi.to_u32(), loop_prev_v[lc])
+                        let kn = undirected_edge_u64(vi.to_u32(), loop_next_v[lc])
+                        ecnt.insert(kp, (ecnt.lookup(kp) ?? 0u32) + 1u32)
+                        ecnt.insert(kn, (ecnt.lookup(kn) ?? 0u32) + 1u32)
+                        let ep_d = positions[loop_prev_v[lc].to_u64()].sub(v0).normalize()
+                        let en_d = positions[loop_next_v[lc].to_u64()].sub(v0).normalize()
+                        fan_in = fan_in.add(ep_d).add(en_d)
+                    }
+                    let has_es = false
+                    let has_ee = false
+                    let es = blender_blood.math3d.VEC3_ZERO
+                    let ee = blender_blood.math3d.VEC3_ZERO
+                    for lc in fan {
+                        let kp = undirected_edge_u64(vi.to_u32(), loop_prev_v[lc])
+                        let kn = undirected_edge_u64(vi.to_u32(), loop_next_v[lc])
+                        if (ecnt.lookup(kp) ?? 0u32) == 1u32 {
+                            es = positions[loop_prev_v[lc].to_u64()].sub(v0).normalize()
+                            has_es = true
+                        }
+                        if (ecnt.lookup(kn) ?? 0u32) == 1u32 {
+                            ee = positions[loop_next_v[lc].to_u64()].sub(v0).normalize()
+                            has_ee = true
+                        }
+                    }
+                    if has_es && has_ee {
+                        let esp = es.sub(base_n.scale(es.dot(base_n))).normalize()
+                        let eep = ee.sub(base_n.scale(ee.dot(base_n))).normalize()
+                        let bis = esp.add(eep)
+                        ref_dir = if bis.length_sq() > 1.0e-10 {
+                            bis.normalize()
+                        } else {
+                            base_n.cross(eep.sub(esp)).normalize()
+                        }
+                        if ref_dir.dot(fan_in) > 0.0 {
+                            ref_dir = ref_dir.neg()
+                        }
+                    } else {
+                        let lc0 = fan[0u64]
+                        let e_raw = positions[loop_next_v[lc0].to_u64()].sub(v0).normalize()
+                        ref_dir = e_raw.sub(base_n.scale(e_raw.dot(base_n))).normalize()
+                    }
                 }
                 if ref_dir.length_sq() < 1.0e-12 {
                     let fallback_up = if std.f64.abs(base_n.z) < 0.9 {
@@ -1554,26 +1619,14 @@ priv fn extract_mesh(
                     }
                     ref_dir = fallback_up.sub(base_n.scale(fallback_up.dot(base_n))).normalize()
                 }
-                let ortho_dir = base_n.cross(ref_dir).normalize()
-
                 for lc in fan {
                     if has_custom_normals {
                         let at = custom_norm_slice.start + lc * 4u64
-                        let c0 = read_i16_e(data, at, be).to_f64()
-                        let c1 = read_i16_e(data, at + 2u64, be).to_f64()
-                        if c0 != 0.0 || c1 != 0.0 {
+                        let c0 = read_i16_e(data, at, be)
+                        let c1 = read_i16_e(data, at + 2u64, be)
+                        if c0 != 0i16 || c1 != 0i16 {
                             custom_normal_count = custom_normal_count + 1u64
-                            let alpha = (c0 / 32767.0) * blender_blood.math3d.PI
-                            let beta = (c1 / 32767.0) * blender_blood.math3d.TAU
-                            let ca = std.f64.cos(alpha)
-                            let sa = std.f64.sin(alpha)
-                            let cb = std.f64.cos(beta)
-                            let sb = std.f64.sin(beta)
-                            let n_dec = base_n.scale(ca)
-                                .add(ref_dir.scale(sa * cb))
-                                .add(ortho_dir.scale(sa * sb))
-                                .normalize()
-                            loop_normals[lc] = if n_dec.length_sq() > 1.0e-12 { n_dec } else { base_n }
+                            loop_normals[lc] = decode_custom_normal_short2(base_n, ref_dir, c0, c1)
                         } else {
                             loop_normals[lc] = base_n
                         }
