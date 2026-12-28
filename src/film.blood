@@ -708,6 +708,20 @@ priv fn pad4(n: u64) -> str {
     "$n"
 }
 
+priv fn pad6(n: u64) -> str {
+    if n < 10u64 { return "00000$n" }
+    if n < 100u64 { return "0000$n" }
+    if n < 1000u64 { return "000$n" }
+    if n < 10000u64 { return "00$n" }
+    if n < 100000u64 { return "0$n" }
+    "$n"
+}
+
+priv fn file_non_empty(path: str) -> bool needs { std.sys.Fs } {
+    let sz: u64 = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    sz > 0u64
+}
+
 priv fn rotate_vec_around_axis(v: blender_blood.math3d.Vec3, axis_in: blender_blood.math3d.Vec3, angle_rad: f64) -> blender_blood.math3d.Vec3 {
     let k = axis_in.normalize()
     let c = std.f64.cos(angle_rad)
@@ -3633,7 +3647,8 @@ priv fn is_video_output(path: str) -> bool {
 // CLI: blender-blood film <film.json> <out.mp4|out.png|frames_dir>
 //      [--engine raster|mt|pathtrace] [--gpu auto|cpu|metal] [--threads N]
 //      [--samples N] [--bounces N] [--width W] [--height H] [--fps F]
-//      [--audio audio.wav] [--shot ID] [--frame N] [--mobile] [--fast-mobile] [--no-mobile]
+//      [--audio audio.wav] [--shot ID] [--frame N] [--start-frame N] [--end-frame N]
+//      [--resume] [--fast-png] [--mobile] [--fast-mobile] [--no-mobile]
 pub fn run_film(args: Vec<str>) -> i32
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, blender_blood.sys_native.NativeSys, blender_blood.render_backend.NativeBackend }
 {
@@ -3650,6 +3665,10 @@ pub fn run_film(args: Vec<str>) -> i32
     let ov_audio = ""
     let shot_id = ""
     let ov_frame: Option<u64> = .None
+    let ov_start_frame: Option<u64> = .None
+    let ov_end_frame: Option<u64> = .None
+    let resume = false
+    let fast_png = false
     let run_mobile = false
     let fast_mobile = false
     let quiet = false
@@ -3713,6 +3732,16 @@ pub fn run_film(args: Vec<str>) -> i32
             if parse_u64_opt(args[i + 1u64]) is .Some(v) { ov_frame = .Some(v) }
             i = i + 2u64; continue
         }
+        if a == "--start-frame" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { ov_start_frame = .Some(v) }
+            i = i + 2u64; continue
+        }
+        if a == "--end-frame" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { ov_end_frame = .Some(v) }
+            i = i + 2u64; continue
+        }
+        if a == "--resume" { resume = true; i = i + 1u64; continue }
+        if a == "--fast-png" { fast_png = true; i = i + 1u64; continue }
         if a == "--crf" && i + 1u64 < args.len() {
             if parse_u64_opt(args[i + 1u64]) is .Some(v) && v <= 51u64 { crf_val = v.to_u32() }
             i = i + 2u64; continue
@@ -3732,7 +3761,7 @@ pub fn run_film(args: Vec<str>) -> i32
     }
 
     if film_path.is_empty() || out_path.is_empty() {
-        std.sys.Stdio.eprintln("blender-blood film: usage: blender-blood film <film.json> <out.mp4|out.png|frames_dir> [--engine raster|mt|pathtrace] [--gpu auto|cpu|metal] [--threads N] [--samples N] [--bounces N] [--width W] [--height H] [--fps F] [--audio audio.wav] [--shot ID] [--frame N] [--mobile] [--fast-mobile]")
+        std.sys.Stdio.eprintln("blender-blood film: usage: blender-blood film <film.json> <out.mp4|out.png|frames_dir> [--engine raster|mt|pathtrace] [--gpu auto|cpu|metal] [--threads N] [--samples N] [--bounces N] [--width W] [--height H] [--fps F] [--audio audio.wav] [--shot ID] [--frame N] [--start-frame N] [--end-frame N] [--resume] [--fast-png] [--mobile] [--fast-mobile]")
         return 2i32
     }
 
@@ -3784,7 +3813,7 @@ pub fn run_film(args: Vec<str>) -> i32
         return 1i32
     }
 
-    // Determine frame range
+    // Determine frame range (half-open [start_f, end_f))
     let total_frames = total_film_frames(spec)
     let start_f: u64 = 0u64
     let end_f: u64 = total_frames
@@ -3800,6 +3829,8 @@ pub fn run_film(args: Vec<str>) -> i32
         } else {
             start_f = sh.start_frame
             end_f = sh.end_frame
+            if ov_start_frame is .Some(sf) && sf > start_f { start_f = sf }
+            if ov_end_frame is .Some(ef) && ef < end_f { end_f = ef }
         }
     } else if ov_frame is .Some(gf) {
         start_f = gf
@@ -3807,11 +3838,17 @@ pub fn run_film(args: Vec<str>) -> i32
     } else if is_single_png {
         start_f = 0u64
         end_f = 1u64
+    } else {
+        if ov_start_frame is .Some(sf) { start_f = sf }
+        if ov_end_frame is .Some(ef) {
+            end_f = if ef < total_frames { ef } else { total_frames }
+        }
     }
     if end_f <= start_f {
         std.sys.Stdio.eprintln("blender-blood film: empty frame range")
         return 2i32
     }
+    let use_global_pad6 = resume || (ov_start_frame is .Some(_)) || (ov_end_frame is .Some(_))
 
     // Prepare environment map (loaded once for mt / pathtrace engines)
     let env = if engine == "raster" {
@@ -3925,8 +3962,22 @@ pub fn run_film(args: Vec<str>) -> i32
 
     let t0 = std.sys.Clock.now()
     let rendered_frames: u64 = 0u64
+    let skipped_frames: u64 = 0u64
     let gf = start_f
     while gf < end_f {
+        let frame_out_path = ""
+        if !is_video && !is_single_png {
+            frame_out_path = if use_global_pad6 {
+                std.path.join(out_path, "frame_${pad6(gf)}.png")
+            } else {
+                std.path.join(out_path, "frame_${pad4(rendered_frames)}.png")
+            }
+            if resume && file_non_empty(frame_out_path) {
+                skipped_frames = skipped_frames + 1u64
+                gf = gf + 1u64
+                continue
+            }
+        }
         let sidx = find_shot_for_frame(spec, gf) ?? (spec.shots.len() - 1u64)
         let shot = spec.shots[sidx]
         let local_u64 = if gf >= shot.start_frame { gf - shot.start_frame } else { 0u64 }
@@ -4073,18 +4124,21 @@ pub fn run_film(args: Vec<str>) -> i32
                 return 1i32
             }
         } else if is_single_png {
-            let png = blender_blood.render.encode_png(fb)
+            let png = if fast_png {
+                blender_blood.render.encode_png_stored(fb)
+            } else {
+                blender_blood.render.encode_png(fb)
+            }
             let ok = try { std.sys.Fs.write(out_path, png)?; true } catch { std.sys.IoError { .. } => false }
             if !ok {
                 std.sys.Stdio.eprintln("blender-blood film: failed to write $out_path")
                 return 1i32
             }
         } else {
-            let fname = std.path.join(out_path, "frame_${pad4(rendered_frames)}.png")
-            let png = blender_blood.render.encode_png(fb)
-            let ok = try { std.sys.Fs.write(fname, png)?; true } catch { std.sys.IoError { .. } => false }
+            let png = blender_blood.render.encode_png_stored(fb)
+            let ok = try { std.sys.Fs.write(frame_out_path, png)?; true } catch { std.sys.IoError { .. } => false }
             if !ok {
-                std.sys.Stdio.eprintln("blender-blood film: failed to write $fname")
+                std.sys.Stdio.eprintln("blender-blood film: failed to write $frame_out_path")
                 return 1i32
             }
         }
@@ -4113,7 +4167,7 @@ pub fn run_film(args: Vec<str>) -> i32
     let elapsed_ms = if t1 >= t0 { (t1 - t0) / 1000000u64 } else { 0u64 }
     let ms_per_frame = if rendered_frames > 0u64 { elapsed_ms / rendered_frames } else { 0u64 }
     if !quiet {
-        let _ = write_stdout("{\"film\":\"${spec.name}\",\"engine\":\"$engine\",\"backend\":\"$used_backend_name\",\"frames\":$rendered_frames,\"width\":$w,\"height\":$h,\"fps\":$fps,\"bvh_builds\":$bvh_builds,\"bvh_reuses\":$bvh_reuses,\"elapsed_ms\":$elapsed_ms,\"ms_per_frame\":$ms_per_frame}\n")
+        let _ = write_stdout("{\"film\":\"${spec.name}\",\"engine\":\"$engine\",\"backend\":\"$used_backend_name\",\"frames\":$rendered_frames,\"skipped_frames\":$skipped_frames,\"width\":$w,\"height\":$h,\"fps\":$fps,\"bvh_builds\":$bvh_builds,\"bvh_reuses\":$bvh_reuses,\"elapsed_ms\":$elapsed_ms,\"ms_per_frame\":$ms_per_frame}\n")
     }
     0i32
 }

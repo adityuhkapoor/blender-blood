@@ -844,23 +844,87 @@ pub fn render_turntable(
     sheet
 }
 
-// Fast IEEE 802.3 CRC32 for RFC 2083 PNG chunk checksums.
+// Fast IEEE 802.3 CRC32 for RFC 2083 PNG chunk checksums (256-entry LUT).
 @overflow(wrap)
 pub fn crc32(data: [u8]) -> u32 {
-    let crc: u32 = 0xFFFFFFFFu32
     let n = data.len()
-    let i: u64 = 0u64
-    while i < n {
-        crc = crc ^ data[i].to_u32()
+    let table = Vec.filled<u32>(256u64, 0u32)
+    let ti: u32 = 0u32
+    while ti < 256u32 {
+        let c = ti
         let b: u32 = 0u32
         while b < 8u32 {
-            let mask = 0u32 - (crc & 1u32)
-            crc = (crc >> 1u32) ^ (0xEDB88320u32 & mask)
+            let mask = 0u32 - (c & 1u32)
+            c = (c >> 1u32) ^ (0xEDB88320u32 & mask)
             b = b + 1u32
         }
+        table[ti.to_u64()] = c
+        ti = ti + 1u32
+    }
+    let crc: u32 = 0xFFFFFFFFu32
+    let i: u64 = 0u64
+    while i < n {
+        let idx = ((crc ^ data[i].to_u32()) & 0xFFu32).to_u64()
+        crc = (crc >> 8u32) ^ table[idx]
         i = i + 1u64
     }
     crc ^ 0xFFFFFFFFu32
+}
+
+// Fast Adler-32 checksum (batched in 5552-byte windows to avoid per-byte modulo).
+@overflow(wrap)
+priv fn adler32(data: [u8]) -> u32 {
+    let s1: u32 = 1u32
+    let s2: u32 = 0u32
+    let n = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        let chunk_end = i + 5552u64
+        if chunk_end > n { chunk_end = n }
+        while i < chunk_end {
+            s1 = s1 + data[i].to_u32()
+            s2 = s2 + s1
+            i = i + 1u64
+        }
+        s1 = s1 % 65521u32
+        s2 = s2 % 65521u32
+    }
+    (s2 << 16u32) | s1
+}
+
+// Wrap raw bytes in a valid RFC 1950 zlib stream using RFC 1951 stored blocks (level 0).
+priv fn zlib_stored(data: [u8]) -> Vec<u8> {
+    let n = data.len()
+    let max_blk: u64 = 65535u64
+    let n_blocks: u64 = if n == 0u64 { 1u64 } else { (n + max_blk - 1u64) / max_blk }
+    let out = std.bytes.Bytes.with_capacity(6u64 + n + n_blocks * 5u64)
+    // zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (level 0, FCHECK valid: 0x7801 % 31 == 0)
+    out.push_byte(0x78u8)
+    out.push_byte(0x01u8)
+    if n == 0u64 {
+        out.push_byte(0x01u8)
+        out.push_byte(0x00u8); out.push_byte(0x00u8)
+        out.push_byte(0xFFu8); out.push_byte(0xFFu8)
+    } else {
+        let pos: u64 = 0u64
+        while pos < n {
+            let rem = n - pos
+            let blen = if rem > max_blk { max_blk } else { rem }
+            let end = pos + blen
+            let bfinal: u8 = if end >= n { 1u8 } else { 0u8 }
+            let len_u16 = blen.to_u32()
+            let nlen_u16 = len_u16 ^ 0xFFFFu32
+            out.push_byte(bfinal)
+            out.push_byte((len_u16 & 0xFFu32).to_u8())
+            out.push_byte(((len_u16 >> 8u32) & 0xFFu32).to_u8())
+            out.push_byte((nlen_u16 & 0xFFu32).to_u8())
+            out.push_byte(((nlen_u16 >> 8u32) & 0xFFu32).to_u8())
+            out.push_bytes(data[pos..end])
+            pos = end
+        }
+    }
+    out.push_u32_be(adler32(data))
+    out.into_vec()
 }
 
 priv fn push_png_chunk(mut out: std.bytes.Bytes, chunk_type: [u8], payload: [u8]) {
@@ -874,21 +938,9 @@ priv fn push_png_chunk(mut out: std.bytes.Bytes, chunk_type: [u8], payload: [u8]
     out.push_u32_be(checksum)
 }
 
-// Encode Framebuffer as valid RFC 2083 RGBA8 PNG using fast deflate level 1.
-pub fn encode_png(fb: Framebuffer) -> Vec<u8> {
+priv fn encode_png_with_zlib(fb: Framebuffer, zlib_data: [u8]) -> Vec<u8> {
     let w = fb.width
     let h = fb.height
-    let row_bytes = w.to_u64() * 4u64
-    let scanlines = std.bytes.Bytes.with_capacity(h.to_u64() * (1u64 + row_bytes))
-    let y: u64 = 0u64
-    while y < h.to_u64() {
-        scanlines.push_byte(0u8)
-        let row_start = y * row_bytes
-        scanlines.push_bytes(fb.pixels.view_of()[row_start..(row_start + row_bytes)])
-        y = y + 1u64
-    }
-
-    let zlib_data = std.compress.deflate.deflate_zlib_level(scanlines.view_of(), 1u8)
     let out = std.bytes.Bytes.with_capacity(64u64 + zlib_data.len())
     out.push_byte(137u8); out.push_byte(80u8); out.push_byte(78u8); out.push_byte(71u8)
     out.push_byte(13u8); out.push_byte(10u8); out.push_byte(26u8); out.push_byte(10u8)
@@ -902,10 +954,40 @@ pub fn encode_png(fb: Framebuffer) -> Vec<u8> {
     ihdr.push_byte(0u8)
     ihdr.push_byte(0u8)
     push_png_chunk(mut out, b"IHDR", ihdr.view_of())
-    push_png_chunk(mut out, b"IDAT", zlib_data.view_of())
+    push_png_chunk(mut out, b"IDAT", zlib_data)
     let empty = std.bytes.Bytes.new()
     push_png_chunk(mut out, b"IEND", empty.view_of())
     out.into_vec()
+}
+
+priv fn build_png_scanlines(fb: Framebuffer) -> std.bytes.Bytes {
+    let w = fb.width
+    let h = fb.height
+    let row_bytes = w.to_u64() * 4u64
+    let scanlines = std.bytes.Bytes.with_capacity(h.to_u64() * (1u64 + row_bytes))
+    let y: u64 = 0u64
+    while y < h.to_u64() {
+        scanlines.push_byte(0u8)
+        let row_start = y * row_bytes
+        scanlines.push_bytes(fb.pixels.view_of()[row_start..(row_start + row_bytes)])
+        y = y + 1u64
+    }
+    scanlines
+}
+
+// Encode Framebuffer as valid RFC 2083 RGBA8 PNG using fast deflate level 1.
+pub fn encode_png(fb: Framebuffer) -> Vec<u8> {
+    let scanlines = build_png_scanlines(fb)
+    let zlib_data = std.compress.deflate.deflate_zlib_level(scanlines.view_of(), 1u8)
+    encode_png_with_zlib(fb, zlib_data.view_of())
+}
+
+// Encode Framebuffer as valid RFC 2083 RGBA8 PNG using stored-block deflate (level 0).
+// Much faster on CPU for intermediate frame-sequence output fed into video encoders.
+pub fn encode_png_stored(fb: Framebuffer) -> Vec<u8> {
+    let scanlines = build_png_scanlines(fb)
+    let zlib_data = zlib_stored(scanlines.view_of())
+    encode_png_with_zlib(fb, zlib_data.view_of())
 }
 
 @derive(Copy, Show)

@@ -856,82 +856,100 @@ static bb_v3 bb_trace_ray(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, uint32_t *rn
         bb_v3 f0 = v3(lerpf(0.04f, base.x, metallic), lerpf(0.04f, base.y, metallic), lerpf(0.04f, base.z, metallic));
 
         // Direct lighting (NEE) from rectangular area lights, point lights, and spot lights.
-        for (size_t li = 0; li < job->light_count && job->lights; ++li) {
-            const float *l = job->lights + li * BB_PT_LIGHT_FLOATS;
-            bb_v3 lpos = v3(l[0], l[1], l[2]);
-            float hw = l[3];
-            bb_v3 ldir = v3(l[4], l[5], l[6]);
-            float hh = l[7];
-            bb_v3 lu = v3(l[8], l[9], l[10]);
-            float intensity = l[11];
-            bb_v3 lv = v3(l[12], l[13], l[14]);
-            bb_v3 lcol = v3(l[15], l[16], l[17]);
-
-            int is_area = (hw > 1.0e-5f && hh > 1.0e-5f);
-            bb_v3 sp = lpos;
-            if (is_area) {
-                float su = (bb_rng_f32(rng) * 2.0f - 1.0f) * hw;
-                float sv = (bb_rng_f32(rng) * 2.0f - 1.0f) * hh;
-                sp = v3_add(lpos, v3_add(v3_scale(lu, su), v3_scale(lv, sv)));
+        // Mirrors the Metal kernel exactly: evaluate all lights for <= 2 lights, otherwise
+        // unbiased stratified stochastic selection (2 distinct lights on bounce 0, 1 on bounce > 0).
+        if (job->light_count > 0u && job->lights) {
+            uint32_t lc = (uint32_t)job->light_count;
+            uint32_t n_pick = lc;
+            uint32_t lbase = 0u;
+            uint32_t lstride = 1u;
+            float light_weight = 1.0f;
+            if (lc > 2u) {
+                n_pick = (bounce == 0u) ? 2u : 1u;
+                uint32_t ridx = (uint32_t)(bb_rng_f32(rng) * (float)lc);
+                lbase = (ridx < lc) ? ridx : (lc - 1u);
+                lstride = lc / n_pick;
+                light_weight = (float)lc / (float)n_pick;
             }
-            bb_v3 to_l = v3_sub(sp, hit.pos);
-            float dist2 = v3_dot(to_l, to_l);
-            if (dist2 < 1.0e-5f) continue;
-            float dist = sqrtf(dist2);
-            bb_v3 wi = v3_scale(to_l, 1.0f / dist);
-            float ndotl = v3_dot(n, wi);
-            if (ndotl <= 0.0f) continue;
+            for (uint32_t ki = 0u; ki < n_pick; ++ki) {
+                uint32_t li = lbase + ki * lstride;
+                if (li >= lc) li -= lc;
+                const float *l = job->lights + (size_t)li * BB_PT_LIGHT_FLOATS;
+                bb_v3 lpos = v3(l[0], l[1], l[2]);
+                float hw = l[3];
+                bb_v3 ldir = v3(l[4], l[5], l[6]);
+                float hh = l[7];
+                bb_v3 lu = v3(l[8], l[9], l[10]);
+                float intensity = l[11];
+                bb_v3 lv = v3(l[12], l[13], l[14]);
+                bb_v3 lcol = v3(l[15], l[16], l[17]);
 
-            float spot_outer = l[18];
-            float spot_inner = l[19];
-            float spot_atten = 1.0f;
-            if (spot_outer > 0.0f || spot_inner > 0.0f) {
-                float cos_theta = -v3_dot(ldir, wi);
-                if (cos_theta <= spot_outer) continue;
-                float span = fmaxf(spot_inner - spot_outer, 1.0e-4f);
-                float st = clampf((cos_theta - spot_outer) / span, 0.0f, 1.0f);
-                spot_atten = st * st * (3.0f - 2.0f * st);
-            }
-
-            float geom = 0.0f;
-            if (is_area) {
-                float lcos = fmaxf(0.0f, -v3_dot(ldir, wi));
-                if (lcos <= 0.0f) continue;
-                float area = fmaxf(4.0f * hw * hh, 0.01f);
-                geom = (ndotl * lcos * area * spot_atten) / dist2;
-            } else {
-                geom = (ndotl * spot_atten) / dist2;
-            }
-
-            bb_v3 shadow_o = v3_add(hit.pos, v3_scale(n, 0.002f));
-            if (!bb_trace_occluded(job, shadow_o, wi, dist - 0.004f)) {
-                float a = roughness * roughness;
-                float a2 = a * a;
-                bb_v3 h = v3_norm(v3_add(v, wi));
-                float ndoth = clampf(v3_dot(n, h), 0.0f, 1.0f);
-                float vdoth = clampf(v3_dot(v, h), 0.0f, 1.0f);
-                float dd = ndoth * ndoth * (a2 - 1.0f) + 1.0f;
-                float D = a2 / (BB_PI * dd * dd + 1.0e-7f);
-                float k = (roughness + 1.0f) * (roughness + 1.0f) * 0.125f;
-                float G = (ndotv / (ndotv * (1.0f - k) + k)) * (ndotl / (ndotl * (1.0f - k) + k + 1.0e-7f));
-                float fr = powf(fmaxf(1.0f - vdoth, 0.0f), 5.0f);
-                bb_v3 F = v3(f0.x + (1.0f - f0.x) * fr, f0.y + (1.0f - f0.y) * fr, f0.z + (1.0f - f0.z) * fr);
-                bb_v3 spec = v3_scale(F, (D * G) / (4.0f * ndotv * ndotl + 1.0e-5f));
-                if (coat_weight > 0.001f) {
-                    float cr = clampf(coat_roughness, 0.04f, 1.0f);
-                    float ca = cr * cr;
-                    float ca2 = ca * ca;
-                    float cdd = ndoth * ndoth * (ca2 - 1.0f) + 1.0f;
-                    float cD = ca2 / (BB_PI * cdd * cdd + 1.0e-7f);
-                    float ck = (cr + 1.0f) * (cr + 1.0f) * 0.125f;
-                    float cG = (ndotv / (ndotv * (1.0f - ck) + ck)) * (ndotl / (ndotl * (1.0f - ck) + ck + 1.0e-7f));
-                    float cF = 0.04f + 0.96f * fr;
-                    float cs = coat_weight * cF * (cD * cG) / (4.0f * ndotv * ndotl + 1.0e-5f);
-                    spec = v3_add(spec, v3(cs, cs, cs));
+                int is_area = (hw > 1.0e-5f && hh > 1.0e-5f);
+                bb_v3 sp = lpos;
+                if (is_area) {
+                    float su = (bb_rng_f32(rng) * 2.0f - 1.0f) * hw;
+                    float sv = (bb_rng_f32(rng) * 2.0f - 1.0f) * hh;
+                    sp = v3_add(lpos, v3_add(v3_scale(lu, su), v3_scale(lv, sv)));
                 }
-                bb_v3 diff = v3_scale(base, (1.0f - metallic) / BB_PI);
-                bb_v3 contrib = v3_mul(v3_scale(lcol, intensity * geom), v3_add(diff, spec));
-                radiance = v3_add(radiance, v3_mul(throughput, contrib));
+                bb_v3 to_l = v3_sub(sp, hit.pos);
+                float dist2 = v3_dot(to_l, to_l);
+                if (dist2 < 1.0e-5f) continue;
+                float dist = sqrtf(dist2);
+                bb_v3 wi = v3_scale(to_l, 1.0f / dist);
+                float ndotl = v3_dot(n, wi);
+                if (ndotl <= 0.0f) continue;
+
+                float spot_outer = l[18];
+                float spot_inner = l[19];
+                float spot_atten = 1.0f;
+                if (spot_outer > 0.0f || spot_inner > 0.0f) {
+                    float cos_theta = -v3_dot(ldir, wi);
+                    if (cos_theta <= spot_outer) continue;
+                    float span = fmaxf(spot_inner - spot_outer, 1.0e-4f);
+                    float st = clampf((cos_theta - spot_outer) / span, 0.0f, 1.0f);
+                    spot_atten = st * st * (3.0f - 2.0f * st);
+                }
+
+                float geom = 0.0f;
+                if (is_area) {
+                    float lcos = fmaxf(0.0f, -v3_dot(ldir, wi));
+                    if (lcos <= 0.0f) continue;
+                    float area = fmaxf(4.0f * hw * hh, 0.01f);
+                    geom = (ndotl * lcos * area * spot_atten) / dist2;
+                } else {
+                    geom = (ndotl * spot_atten) / dist2;
+                }
+
+                bb_v3 shadow_o = v3_add(hit.pos, v3_scale(n, 0.002f));
+                if (!bb_trace_occluded(job, shadow_o, wi, dist - 0.004f)) {
+                    float a = roughness * roughness;
+                    float a2 = a * a;
+                    bb_v3 h = v3_norm(v3_add(v, wi));
+                    float ndoth = clampf(v3_dot(n, h), 0.0f, 1.0f);
+                    float vdoth = clampf(v3_dot(v, h), 0.0f, 1.0f);
+                    float dd = ndoth * ndoth * (a2 - 1.0f) + 1.0f;
+                    float D = a2 / (BB_PI * dd * dd + 1.0e-7f);
+                    float k = (roughness + 1.0f) * (roughness + 1.0f) * 0.125f;
+                    float G = (ndotv / (ndotv * (1.0f - k) + k)) * (ndotl / (ndotl * (1.0f - k) + k + 1.0e-7f));
+                    float fr = powf(fmaxf(1.0f - vdoth, 0.0f), 5.0f);
+                    bb_v3 F = v3(f0.x + (1.0f - f0.x) * fr, f0.y + (1.0f - f0.y) * fr, f0.z + (1.0f - f0.z) * fr);
+                    bb_v3 spec = v3_scale(F, (D * G) / (4.0f * ndotv * ndotl + 1.0e-5f));
+                    if (coat_weight > 0.001f) {
+                        float cr = clampf(coat_roughness, 0.04f, 1.0f);
+                        float ca = cr * cr;
+                        float ca2 = ca * ca;
+                        float cdd = ndoth * ndoth * (ca2 - 1.0f) + 1.0f;
+                        float cD = ca2 / (BB_PI * cdd * cdd + 1.0e-7f);
+                        float ck = (cr + 1.0f) * (cr + 1.0f) * 0.125f;
+                        float cG = (ndotv / (ndotv * (1.0f - ck) + ck)) * (ndotl / (ndotl * (1.0f - ck) + ck + 1.0e-7f));
+                        float cF = 0.04f + 0.96f * fr;
+                        float cs = coat_weight * cF * (cD * cG) / (4.0f * ndotv * ndotl + 1.0e-5f);
+                        spec = v3_add(spec, v3(cs, cs, cs));
+                    }
+                    bb_v3 diff = v3_scale(base, (1.0f - metallic) / BB_PI);
+                    bb_v3 contrib = v3_mul(v3_scale(lcol, intensity * geom * light_weight), v3_add(diff, spec));
+                    radiance = v3_add(radiance, v3_mul(throughput, contrib));
+                }
             }
         }
 
