@@ -461,6 +461,14 @@ int32_t bb_gpu_metal_available(void) {
 #endif
 }
 
+uint64_t bb_gpu_metal_tex_cache_hits(void) {
+#if defined(__APPLE__)
+    return bb_metal_tex_cache_hits();
+#else
+    return 0u;
+#endif
+}
+
 int32_t bb_gpu_active_backend_id(int32_t backend_req) {
     int metal_ok = bb_gpu_metal_available();
     bb_cuda_probe();
@@ -487,11 +495,18 @@ int32_t bb_gpu_active_backend_id(int32_t backend_req) {
     return BB_BACKEND_CPU;
 }
 
-int32_t bb_gpu_dispatch_pt(const bb_pt_job *job, int32_t backend_req) {
+int32_t bb_gpu_dispatch_pt_tex(
+    const bb_pt_job *job,
+    const uint8_t *tex_data,
+    size_t tex_data_bytes,
+    const uint32_t *tex_meta,
+    uint32_t tex_count,
+    int32_t backend_req
+) {
     if (!job || backend_req == BB_BACKEND_CPU) return -1;
 #if defined(__APPLE__)
     if (backend_req == BB_BACKEND_AUTO || backend_req == BB_BACKEND_METAL) {
-        if (bb_metal_render_pt(job) == 0) {
+        if (bb_metal_render_pt_tex(job, tex_data, tex_data_bytes, tex_meta, tex_count) == 0) {
             return 0;
         }
         if (backend_req == BB_BACKEND_METAL) {
@@ -499,15 +514,31 @@ int32_t bb_gpu_dispatch_pt(const bb_pt_job *job, int32_t backend_req) {
         }
     }
 #else
+    (void)tex_data;
+    (void)tex_data_bytes;
+    (void)tex_meta;
+    (void)tex_count;
     if (backend_req == BB_BACKEND_METAL) return -1;
 #endif
     if (backend_req == BB_BACKEND_AUTO || backend_req == BB_BACKEND_CUDA) {
-        if (bb_cuda_dispatch_pt(job) == 0) {
+        if (tex_count == 0u && bb_cuda_dispatch_pt(job) == 0) {
             return 0;
         }
     }
     // Vulkan SPIR-V descriptor/command-buffer execution falls back to multi-threaded CPU.
     return -1;
+}
+
+int32_t bb_gpu_dispatch_pt(const bb_pt_job *job, int32_t backend_req) {
+    if (!job) return -1;
+    return bb_gpu_dispatch_pt_tex(
+        job,
+        job->tex_data,
+        job->tex_data_bytes,
+        job->tex_meta,
+        job->tex_count,
+        backend_req
+    );
 }
 
 static void bb_json_escape(const char *src, char *dst, size_t cap) {

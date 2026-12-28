@@ -27,7 +27,7 @@ typedef struct {
     uint32_t env_w;
     uint32_t env_h;
     uint32_t tex_count;
-    uint32_t pad0;
+    uint32_t tex_data_bytes;
     uint32_t pad1;
     uint32_t pad2;
 } bb_metal_uniforms;
@@ -71,6 +71,14 @@ typedef struct {
     size_t cap_hdr;
     id<MTLBuffer> buf_out;
     size_t cap_out;
+
+    // Persistent texture atlas cache (avoids re-copying multi-MB textures each frame).
+    int cached_tex_valid;
+    uint64_t cached_tex_hash;
+    uint64_t cached_tex_meta_hash;
+    size_t cached_tex_data_bytes;
+    uint32_t cached_tex_count;
+    uint64_t tex_cache_hits;
 } bb_metal_state;
 
 static bb_metal_state g_metal = {
@@ -205,6 +213,71 @@ int32_t bb_metal_probe(bb_metal_info *out_info) {
     return avail;
 }
 
+static uint64_t bb_fnv1a_bytes(const void *ptr, size_t n, uint64_t h) {
+    const uint8_t *p = (const uint8_t *)ptr;
+    for (size_t i = 0u; i < n; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t bb_fnv1a_u64_mix(uint64_t h, uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+static uint64_t bb_hash_tex_data(const uint8_t *data, size_t bytes) {
+    uint64_t h = 14695981039346656037ULL;
+    h = bb_fnv1a_u64_mix(h, (uint64_t)bytes);
+    if (!data || bytes == 0u) {
+        return h;
+    }
+    if (bytes <= 262144u) {
+        // <= 256 KB: hash full buffer by 8-byte words plus tail.
+        size_t words = bytes / 8u;
+        for (size_t i = 0u; i < words; ++i) {
+            uint64_t w = 0u;
+            memcpy(&w, data + i * 8u, 8u);
+            h = bb_fnv1a_u64_mix(h, w);
+        }
+        size_t rem = bytes & 7u;
+        if (rem > 0u) {
+            h = bb_fnv1a_bytes(data + words * 8u, rem, h);
+        }
+        return h;
+    }
+    // > 256 KB: hash first 64 KB + middle 64 KB + last 64 KB + 1024 stride samples.
+    const size_t chunk = 65536u;
+    const size_t mid = (bytes - chunk) / 2u;
+    const size_t tail = bytes - chunk;
+    const size_t offsets[3] = { 0u, mid, tail };
+    for (int k = 0; k < 3; ++k) {
+        const uint8_t *base = data + offsets[k];
+        for (size_t i = 0u; i < chunk; i += 8u) {
+            uint64_t w = 0u;
+            memcpy(&w, base + i, 8u);
+            h = bb_fnv1a_u64_mix(h, w);
+        }
+    }
+    size_t step = (bytes - 8u) / 1024u;
+    if (step < 8u) step = 8u;
+    for (size_t pos = 0u; pos + 8u <= bytes; pos += step) {
+        uint64_t w = 0u;
+        memcpy(&w, data + pos, 8u);
+        h = bb_fnv1a_u64_mix(h, w);
+    }
+    return h;
+}
+
+uint64_t bb_metal_tex_cache_hits(void) {
+    pthread_mutex_lock(&g_metal.mu);
+    uint64_t hits = g_metal.tex_cache_hits;
+    pthread_mutex_unlock(&g_metal.mu);
+    return hits;
+}
+
 static int32_t bb_metal_upload(
     id<MTLDevice> dev,
     id<MTLBuffer> __strong *slot,
@@ -275,10 +348,41 @@ int32_t bb_metal_render_pt_tex(
                             ((job->env_rgb && job->env_w > 0u && job->env_h > 0u) ? job->env_rgb : NULL), env_bytes) != 0) goto done;
         if (bb_metal_upload(dev, &g_metal.buf_params, &g_metal.cap_params,
                             job->params, params_bytes) != 0) goto done;
-        if (bb_metal_upload(dev, &g_metal.buf_tex_data, &g_metal.cap_tex_data,
-                            (tex_count > 0u ? tex_data : NULL), tdata_bytes) != 0) goto done;
-        if (bb_metal_upload(dev, &g_metal.buf_tex_meta, &g_metal.cap_tex_meta,
-                            (tex_count > 0u ? tex_meta : NULL), tmeta_bytes) != 0) goto done;
+
+        // Persistent texture atlas cache: skip copying multi-MB RGBA buffers when unchanged.
+        int has_tex = (tex_data != NULL && tex_meta != NULL && tex_count > 0u && tex_data_bytes > 0u);
+        if (has_tex) {
+            uint64_t t_hash = bb_hash_tex_data(tex_data, tex_data_bytes);
+            uint64_t m_hash = bb_fnv1a_bytes(tex_meta, (size_t)tex_count * BB_PT_TEX_META_INTS * sizeof(uint32_t), 14695981039346656037ULL);
+            int cache_hit = g_metal.cached_tex_valid
+                && g_metal.buf_tex_data != nil
+                && g_metal.buf_tex_meta != nil
+                && g_metal.cached_tex_data_bytes == tex_data_bytes
+                && g_metal.cached_tex_count == tex_count
+                && g_metal.cached_tex_hash == t_hash
+                && g_metal.cached_tex_meta_hash == m_hash;
+            if (cache_hit) {
+                g_metal.tex_cache_hits++;
+            } else {
+                if (bb_metal_upload(dev, &g_metal.buf_tex_data, &g_metal.cap_tex_data,
+                                    tex_data, tdata_bytes) != 0) goto done;
+                if (bb_metal_upload(dev, &g_metal.buf_tex_meta, &g_metal.cap_tex_meta,
+                                    tex_meta, tmeta_bytes) != 0) goto done;
+                g_metal.cached_tex_valid = 1;
+                g_metal.cached_tex_hash = t_hash;
+                g_metal.cached_tex_meta_hash = m_hash;
+                g_metal.cached_tex_data_bytes = tex_data_bytes;
+                g_metal.cached_tex_count = tex_count;
+            }
+        } else {
+            // Ensure valid dummy buffers exist without evicting a cached texture atlas.
+            if (g_metal.buf_tex_data == nil) {
+                if (bb_metal_upload(dev, &g_metal.buf_tex_data, &g_metal.cap_tex_data, NULL, 64u) != 0) goto done;
+            }
+            if (g_metal.buf_tex_meta == nil) {
+                if (bb_metal_upload(dev, &g_metal.buf_tex_meta, &g_metal.cap_tex_meta, NULL, 64u) != 0) goto done;
+            }
+        }
 
         id<MTLBuffer> buf_hdr = bb_metal_ensure_buf(dev, &g_metal.buf_hdr, &g_metal.cap_hdr, hdr_bytes);
         id<MTLBuffer> buf_out = bb_metal_ensure_buf(dev, &g_metal.buf_out, &g_metal.cap_out, out_bytes);
@@ -300,7 +404,10 @@ int32_t bb_metal_render_pt_tex(
         uni.flags = job->flags;
         uni.env_w = (job->env_rgb && job->env_w > 0u && job->env_h > 0u) ? job->env_w : 0u;
         uni.env_h = (job->env_rgb && job->env_w > 0u && job->env_h > 0u) ? job->env_h : 0u;
-        uni.tex_count = (tex_data && tex_meta) ? tex_count : 0u;
+        uni.tex_count = has_tex ? tex_count : 0u;
+        uni.tex_data_bytes = has_tex
+            ? (tex_data_bytes > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (uint32_t)tex_data_bytes)
+            : 0u;
 
         id<MTLCommandBuffer> cmd = [g_metal.queue commandBuffer];
         if (!cmd) {

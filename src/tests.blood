@@ -2039,6 +2039,283 @@ test "render_backend Metal GPU vs CPU parity (when Metal available)" {
     }
 }
 
+test "render_backend pack_bvh_nodes_f32 and pack_lights_f32 ABI round-trip (CPU and Metal)" {
+    let sample_light = blender_blood.pathtrace.AreaLight {
+        pos: blender_blood.math3d.Vec3.new(1.0, 2.0, 3.0),
+        dir: blender_blood.math3d.Vec3.new(0.0, -1.0, 0.0),
+        u: blender_blood.math3d.Vec3.new(1.0, 0.0, 0.0),
+        v: blender_blood.math3d.Vec3.new(0.0, 0.0, 1.0),
+        half_w: 0.5,
+        half_h: 0.75,
+        color: [0.9, 0.4, 0.2],
+        intensity: 12.0,
+    }
+    let lf = blender_blood.pathtrace.pack_lights_f32([sample_light])
+    assert lf.len() == blender_blood.render_backend.LIGHT_FLOATS
+    assert std.f32.abs(lf[15u64] - 0.9f32) < 1.0e-5f32
+    assert std.f32.abs(lf[16u64] - 0.4f32) < 1.0e-5f32
+    assert std.f32.abs(lf[17u64] - 0.2f32) < 1.0e-5f32
+    assert lf[18u64] == -1.0f32
+    assert lf[19u64] == -1.0f32
+
+    let sc = blender_blood.render.RenderScene.new()
+    let m1 = blender_blood.mesh.make_uv_sphere(0.6, 8u32, 12u32)
+    let m2 = blender_blood.mesh.make_uv_sphere(0.6, 8u32, 12u32)
+    let mat_id = 0i32
+    let mat = blender_blood.render.RenderMaterial.default_named("Red")
+    mat.base_color = [0.9, 0.3, 0.2, 1.0]
+    mat.metallic = 0.1
+    mat.roughness = 0.4
+    sc.materials.push(move mat)
+    for p in m1.positions {
+        sc.positions.push(blender_blood.math3d.Vec3.new(p.x - 1.8, p.y + 0.5, p.z - 2.0))
+    }
+    for idx in m1.indices { sc.indices.push(idx) }
+    let t1_cnt = m1.indices.len() / 3u64
+    let ti: u64 = 0u64
+    while ti < t1_cnt { sc.tri_materials.push(mat_id); ti = ti + 1u64 }
+    let base_v = sc.positions.len().to_u32()
+    for p in m2.positions {
+        sc.positions.push(blender_blood.math3d.Vec3.new(p.x + 1.8, p.y + 0.5, p.z - 2.0))
+    }
+    for idx in m2.indices { sc.indices.push(idx + base_v) }
+    let t2_cnt = m2.indices.len() / 3u64
+    let tj: u64 = 0u64
+    while tj < t2_cnt { sc.tri_materials.push(mat_id); tj = tj + 1u64 }
+
+    let bvh = blender_blood.pathtrace.build_pt_bvh(sc)
+    let nodes = blender_blood.pathtrace.pack_bvh_nodes_f32(bvh)
+    let (tris, tri_mats) = blender_blood.pathtrace.pack_bvh_tris_f32(bvh)
+    let extras = blender_blood.pathtrace.PtSceneExtras.empty()
+    let mats = blender_blood.pathtrace.pack_materials_f32(sc, extras)
+    // Verify every internal node stores negative two's-complement right child index.
+    let ni: u64 = 0u64
+    let internal_count: u64 = 0u64
+    while ni < bvh.nodes.len() {
+        let nd = bvh.nodes[ni]
+        if nd.count == 0u32 {
+            let bits = std.f32.to_bits(nodes[ni * 8u64 + 7u64])
+            let rc = bits.to_i32()
+            assert rc < 0i32
+            assert (0i32 - rc) == nd.right.to_i32()
+            internal_count = internal_count + 1u64
+        }
+        ni = ni + 1u64
+    }
+    assert internal_count > 10u64
+
+    let lights = Vec.new<f32>()
+    let env_rgb = Vec.new<f32>()
+    let params = blender_blood.render_backend.pack_pt_params(
+        blender_blood.math3d.Vec3.new(0.0, 0.8, 4.0),
+        blender_blood.math3d.Vec3.new(0.0, 0.5, -2.0),
+        blender_blood.math3d.VEC3_Y,
+        45.0, 64u32, 64u32, 4u32, 2u32, 7u32,
+        1.0, 1.0, 0.0, -10.0, 0.3, 0.0,
+        blender_blood.render_backend.FLAG_TRANSPARENT,
+        0u32, 0u32,
+    )
+    let out_cpu = Vec.filled<u8>(64u64 * 64u64 * 4u64, 0u8)
+    let out_mtl = Vec.filled<u8>(64u64 * 64u64 * 4u64, 0u8)
+    provide { blender_blood.render_backend.NativeBackend } {
+        let b_cpu = blender_blood.render_backend.trace_pt_flat(
+            nodes.view_of(), tris.view_of(), tri_mats.view_of(),
+            mats.view_of(), lights.view_of(), env_rgb.view_of(), params.view_of(),
+            blender_blood.render_backend.GpuBackend.Cpu, 2u32, mut out_cpu.view_of_mut(),
+        )
+        assert b_cpu == blender_blood.render_backend.backend_id(blender_blood.render_backend.GpuBackend.Cpu)
+        let left_hits: u64 = 0u64
+        let right_hits: u64 = 0u64
+        let y: u64 = 0u64
+        while y < 64u64 {
+            let x: u64 = 0u64
+            while x < 64u64 {
+                let a = out_cpu[(y * 64u64 + x) * 4u64 + 3u64]
+                if a > 200u8 {
+                    if x < 32u64 { left_hits = left_hits + 1u64 } else { right_hits = right_hits + 1u64 }
+                }
+                x = x + 1u64
+            }
+            y = y + 1u64
+        }
+        assert left_hits > 100u64
+        assert right_hits > 100u64
+
+        if blender_blood.render_backend.metal_available() {
+            let b_mtl = blender_blood.render_backend.trace_pt_flat(
+                nodes.view_of(), tris.view_of(), tri_mats.view_of(),
+                mats.view_of(), lights.view_of(), env_rgb.view_of(), params.view_of(),
+                blender_blood.render_backend.GpuBackend.Metal, 0u32, mut out_mtl.view_of_mut(),
+            )
+            assert b_mtl == blender_blood.render_backend.backend_id(blender_blood.render_backend.GpuBackend.Metal)
+            let mtl_left: u64 = 0u64
+            let mtl_right: u64 = 0u64
+            let y2: u64 = 0u64
+            while y2 < 64u64 {
+                let x2: u64 = 0u64
+                while x2 < 64u64 {
+                    let a = out_mtl[(y2 * 64u64 + x2) * 4u64 + 3u64]
+                    if a > 200u8 {
+                        if x2 < 32u64 { mtl_left = mtl_left + 1u64 } else { mtl_right = mtl_right + 1u64 }
+                    }
+                    x2 = x2 + 1u64
+                }
+                y2 = y2 + 1u64
+            }
+            assert mtl_left > 100u64
+            assert mtl_right > 100u64
+        }
+    }
+}
+
+test "render_backend SAH BVH builder, packed textures, spotlight, DoF, roll, and Metal cache" {
+    // 2 quads (4 triangles) with UVs facing +Z.
+    let raw_tris = Vec.filled<f32>(4u64 * blender_blood.render_backend.TRI_FLOATS, 0.0f32)
+    // tri 0
+    raw_tris[0u64] = -1.0f32; raw_tris[1u64] = -1.0f32; raw_tris[2u64] = 0.0f32
+    raw_tris[3u64] = 2.0f32;  raw_tris[4u64] = 0.0f32;  raw_tris[5u64] = 0.0f32
+    raw_tris[6u64] = 2.0f32;  raw_tris[7u64] = 2.0f32;  raw_tris[8u64] = 0.0f32
+    raw_tris[11u64] = 1.0f32; raw_tris[14u64] = 1.0f32; raw_tris[17u64] = 1.0f32
+    raw_tris[18u64] = 0.0f32; raw_tris[19u64] = 0.0f32
+    raw_tris[20u64] = 1.0f32; raw_tris[21u64] = 0.0f32
+    raw_tris[22u64] = 1.0f32; raw_tris[23u64] = 1.0f32
+    // tri 1
+    let o1 = blender_blood.render_backend.TRI_FLOATS
+    raw_tris[o1 + 0u64] = -1.0f32; raw_tris[o1 + 1u64] = -1.0f32; raw_tris[o1 + 2u64] = 0.0f32
+    raw_tris[o1 + 3u64] = 2.0f32;  raw_tris[o1 + 4u64] = 2.0f32;  raw_tris[o1 + 5u64] = 0.0f32
+    raw_tris[o1 + 6u64] = 0.0f32;  raw_tris[o1 + 7u64] = 2.0f32;  raw_tris[o1 + 8u64] = 0.0f32
+    raw_tris[o1 + 11u64] = 1.0f32; raw_tris[o1 + 14u64] = 1.0f32; raw_tris[o1 + 17u64] = 1.0f32
+    raw_tris[o1 + 18u64] = 0.0f32; raw_tris[o1 + 19u64] = 0.0f32
+    raw_tris[o1 + 20u64] = 1.0f32; raw_tris[o1 + 21u64] = 1.0f32
+    raw_tris[o1 + 22u64] = 0.0f32; raw_tris[o1 + 23u64] = 1.0f32
+    // tri 2 (behind at z=-2)
+    let o2 = blender_blood.render_backend.TRI_FLOATS * 2u64
+    raw_tris[o2 + 0u64] = -2.0f32; raw_tris[o2 + 1u64] = -2.0f32; raw_tris[o2 + 2u64] = -2.0f32
+    raw_tris[o2 + 3u64] = 4.0f32;  raw_tris[o2 + 4u64] = 0.0f32;  raw_tris[o2 + 5u64] = 0.0f32
+    raw_tris[o2 + 6u64] = 4.0f32;  raw_tris[o2 + 7u64] = 4.0f32;  raw_tris[o2 + 8u64] = 0.0f32
+    raw_tris[o2 + 11u64] = 1.0f32; raw_tris[o2 + 14u64] = 1.0f32; raw_tris[o2 + 17u64] = 1.0f32
+    raw_tris[o2 + 20u64] = 2.0f32; raw_tris[o2 + 22u64] = 2.0f32; raw_tris[o2 + 23u64] = 2.0f32
+    // tri 3
+    let o3 = blender_blood.render_backend.TRI_FLOATS * 3u64
+    raw_tris[o3 + 0u64] = -2.0f32; raw_tris[o3 + 1u64] = -2.0f32; raw_tris[o3 + 2u64] = -2.0f32
+    raw_tris[o3 + 3u64] = 4.0f32;  raw_tris[o3 + 4u64] = 4.0f32;  raw_tris[o3 + 5u64] = 0.0f32
+    raw_tris[o3 + 6u64] = 0.0f32;  raw_tris[o3 + 7u64] = 4.0f32;  raw_tris[o3 + 8u64] = 0.0f32
+    raw_tris[o3 + 11u64] = 1.0f32; raw_tris[o3 + 14u64] = 1.0f32; raw_tris[o3 + 17u64] = 1.0f32
+    raw_tris[o3 + 20u64] = 2.0f32; raw_tris[o3 + 21u64] = 2.0f32; raw_tris[o3 + 23u64] = 2.0f32
+
+    // 16x16 checkerboard RGBA8 albedo + 16x16 linear roughness
+    let tex_sz: u64 = 16u64 * 16u64 * 4u64
+    let tex_data = Vec.filled<u8>(tex_sz * 2u64, 255u8)
+    let ty: u64 = 0u64
+    while ty < 16u64 {
+        let tx: u64 = 0u64
+        while tx < 16u64 {
+            let idx = (ty * 16u64 + tx) * 4u64
+            let dark = ((tx / 4u64) + (ty / 4u64)) % 2u64 == 0u64
+            if dark {
+                tex_data[idx] = 40u8; tex_data[idx + 1u64] = 90u8; tex_data[idx + 2u64] = 230u8
+            } else {
+                tex_data[idx] = 240u8; tex_data[idx + 1u64] = 70u8; tex_data[idx + 2u64] = 35u8
+            }
+            let ridx = tex_sz + idx
+            let rv = (40u64 + tx * 12u64).to_u8()
+            tex_data[ridx] = rv; tex_data[ridx + 1u64] = rv; tex_data[ridx + 2u64] = rv
+            tx = tx + 1u64
+        }
+        ty = ty + 1u64
+    }
+    let tex_meta = Vec.new<u32>()
+    tex_meta.push(0u32); tex_meta.push(16u32); tex_meta.push(16u32); tex_meta.push(0u32)
+    tex_meta.push(tex_sz.to_u32()); tex_meta.push(16u32); tex_meta.push(16u32); tex_meta.push(blender_blood.render_backend.TEX_FLAG_LINEAR)
+
+    let mats = Vec.new<f32>()
+    mats.push(1.0f32); mats.push(1.0f32); mats.push(1.0f32); mats.push(1.0f32)
+    mats.push(0.1f32); mats.push(0.9f32); mats.push(0.2f32); mats.push(0.1f32)
+    mats.push(0.0f32); mats.push(0.0f32); mats.push(0.0f32)
+    mats.push(blender_blood.render_backend.pack_mat_tex_idx(0i32, 1i32))
+
+    let lights = Vec.filled<f32>(blender_blood.render_backend.LIGHT_FLOATS, 0.0f32)
+    lights[0u64] = 0.8f32; lights[1u64] = 1.2f32; lights[2u64] = 2.5f32
+    lights[4u64] = -0.28f32; lights[5u64] = -0.42f32; lights[6u64] = -0.86f32
+    lights[8u64] = 1.0f32; lights[11u64] = 18.0f32; lights[13u64] = 1.0f32
+    lights[15u64] = 1.0f32; lights[16u64] = 0.94f32; lights[17u64] = 0.84f32
+    lights[18u64] = 0.82f32; lights[19u64] = 0.92f32
+
+    let env_rgb = Vec.new<f32>()
+    let tri_mats = Vec.filled<i32>(4u64, 0i32)
+
+    provide { blender_blood.render_backend.NativeBackend } {
+        let (nodes, order, ok) = blender_blood.render_backend.build_bvh_fast(raw_tris.view_of(), 4u32)
+        assert ok
+        assert nodes.len() >= blender_blood.render_backend.NODE_FLOATS
+        assert order.len() == 4u64
+        let ord_tris = Vec.filled<f32>(4u64 * blender_blood.render_backend.TRI_FLOATS, 0.0f32)
+        let ti: u64 = 0u64
+        while ti < 4u64 {
+            let src = order[ti].to_u64()
+            let k: u64 = 0u64
+            while k < blender_blood.render_backend.TRI_FLOATS {
+                ord_tris[ti * blender_blood.render_backend.TRI_FLOATS + k] = raw_tris[src * blender_blood.render_backend.TRI_FLOATS + k]
+                k = k + 1u64
+            }
+            ti = ti + 1u64
+        }
+
+        let params = blender_blood.render_backend.pack_pt_params(
+            blender_blood.math3d.Vec3.new(0.0, 0.0, 3.2),
+            blender_blood.math3d.VEC3_ZERO,
+            blender_blood.math3d.VEC3_Y,
+            45.0, 64u32, 64u32, 6u32, 3u32, 99u32,
+            1.0, 1.0, 0.0, -2.5, 0.3, 0.2,
+            blender_blood.render_backend.FLAG_FLOOR | blender_blood.render_backend.FLAG_DENOISE,
+            0u32, 0u32,
+        )
+        assert params.len() == blender_blood.render_backend.PARAM_FLOATS
+        blender_blood.render_backend.set_pt_camera_fx(mut params.view_of_mut(), 0.18, 3.2, 0.2, 0.06)
+
+        let out_cpu = Vec.filled<u8>(64u64 * 64u64 * 4u64, 0u8)
+        let b_cpu = blender_blood.render_backend.trace_pt_flat_tex(
+            nodes.view_of(), ord_tris.view_of(), tri_mats.view_of(),
+            mats.view_of(), lights.view_of(), env_rgb.view_of(),
+            tex_data.view_of(), tex_meta.view_of(), params.view_of(),
+            blender_blood.render_backend.GpuBackend.Cpu, 4u32, mut out_cpu.view_of_mut(),
+        )
+        assert b_cpu == blender_blood.render_backend.backend_id(blender_blood.render_backend.GpuBackend.Cpu)
+
+        if blender_blood.render_backend.metal_available() {
+            let out_mtl = Vec.filled<u8>(64u64 * 64u64 * 4u64, 0u8)
+            let _ = blender_blood.render_backend.trace_pt_flat_tex(
+                nodes.view_of(), ord_tris.view_of(), tri_mats.view_of(),
+                mats.view_of(), lights.view_of(), env_rgb.view_of(),
+                tex_data.view_of(), tex_meta.view_of(), params.view_of(),
+                blender_blood.render_backend.GpuBackend.Metal, 0u32, mut out_mtl.view_of_mut(),
+            )
+            let h0 = blender_blood.render_backend.metal_tex_cache_hits()
+            let b_mtl = blender_blood.render_backend.trace_pt_flat_tex(
+                nodes.view_of(), ord_tris.view_of(), tri_mats.view_of(),
+                mats.view_of(), lights.view_of(), env_rgb.view_of(),
+                tex_data.view_of(), tex_meta.view_of(), params.view_of(),
+                blender_blood.render_backend.GpuBackend.Metal, 0u32, mut out_mtl.view_of_mut(),
+            )
+            let h1 = blender_blood.render_backend.metal_tex_cache_hits()
+            assert b_mtl == blender_blood.render_backend.backend_id(blender_blood.render_backend.GpuBackend.Metal)
+            assert h1 > h0
+
+            let i: u64 = 0u64
+            let sum_abs: u64 = 0u64
+            while i < out_cpu.len() {
+                let a = out_cpu[i].to_i64()
+                let b = out_mtl[i].to_i64()
+                let d = if a >= b { a - b } else { b - a }
+                sum_abs = sum_abs + d.to_u64()
+                i = i + 1u64
+            }
+            let mae = sum_abs.to_f64() / out_cpu.len().to_f64()
+            assert mae < 0.1
+        }
+    }
+}
+
 test "ibl rgbe hdr roundtrip orientations and exposure" {
     // Direct RGBE conversion checks (including HDR > 1.0 and zero)
     let (r0, g0, b0, e0) = blender_blood.ibl.rgb_to_rgbe(0.0, 0.0, 0.0)
