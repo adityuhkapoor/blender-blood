@@ -182,9 +182,37 @@ priv struct Tri {
 
 // Decimate a Mesh using Garland-Heckbert QEM down to `target_tris`.
 pub fn decimate_to_tris(m: blender_blood.mesh.Mesh, target_tris: u64) -> blender_blood.mesh.Mesh {
+    weighted(m, target_tris, [], 0.0, blender_blood.math3d.Vec3.new(0.0, 0.0, 1.0))
+}
+
+// Attach point constraints to the original quadrics. Unlike multiplying the
+// error, these also protect a vertex on a perfectly planar patch.
+priv fn pin(p: blender_blood.math3d.Vec3, weight: f64) -> Quadric {
+    Quadric {
+        a00: weight, a01: 0.0, a02: 0.0, a03: -weight * p.x,
+        a11: weight, a12: 0.0, a13: -weight * p.y,
+        a22: weight, a23: -weight * p.z, a33: weight * p.length_sq(),
+    }
+}
+
+priv fn island(mut labels: Vec<u32>, id: u32) -> u32 {
+    let i = id.to_u64()
+    while labels[i].to_u64() != i {
+        labels[i] = labels[labels[i].to_u64()]
+        i = labels[i].to_u64()
+    }
+    i.to_u32()
+}
+
+priv fn corner_key(chart: u32, vertex: u32) -> u64 {
+    (chart.to_u64() << 32u64) | vertex.to_u64()
+}
+
+pub fn weighted(m: blender_blood.mesh.Mesh, target_tris: u64, weights: Vec<f64>,
+    silhouette: f64, view: blender_blood.math3d.Vec3) -> blender_blood.mesh.Mesh {
     let init_tris = m.indices.len() / 3u64
     let vcount = m.positions.len()
-    if init_tris == 0u64 || vcount == 0u64 || target_tris >= init_tris {
+    if init_tris == 0u64 || vcount == 0u64 {
         // Clone mesh unchanged
         let copy = blender_blood.mesh.Mesh.new(m.source_format)
         for p in m.positions { copy.positions.push(p) }
@@ -196,7 +224,7 @@ pub fn decimate_to_tris(m: blender_blood.mesh.Mesh, target_tris: u64) -> blender
         return copy
     }
 
-    let min_tris = if target_tris < 4u64 { 4u64 } else { target_tris }
+    let min_tris = target_tris
     let has_uvs = m.uvs.len() == vcount && vcount > 0u64
 
     let pos = Vec.with_capacity<blender_blood.math3d.Vec3>(vcount)
@@ -225,11 +253,15 @@ pub fn decimate_to_tris(m: blender_blood.mesh.Mesh, target_tris: u64) -> blender
         vi = vi + 1u64
     }
 
+    let donor = Vec.new<u32>()
+    while donor.len() < vcount { donor.push(donor.len().to_u32()) }
+    let charts = Vec.new<u32>()
     let edge_counts = Map.new<u64, u32>()
     let edge_first_tri = Map.new<u64, u32>()
     let t: u64 = 0u64
     let alive_tris: u64 = 0u64
     while t < init_tris {
+        charts.push(t.to_u32())
         let base = t * 3u64
         let a = m.indices[base]
         let b = m.indices[base + 1u64]
@@ -245,7 +277,7 @@ pub fn decimate_to_tris(m: blender_blood.mesh.Mesh, target_tris: u64) -> blender
         let p2 = pos[c.to_u64()]
         let cross = p1.sub(p0).cross(p2.sub(p0))
         let area = 0.5 * cross.length()
-        let nrm = cross.normalize()
+        let nrm = if area > 0.0 { cross.scale(0.5 / area) } else { blender_blood.math3d.VEC3_ZERO }
         let d_plane = -nrm.dot(p0)
         // Weight plane quadric by triangle area for better scale invariance
         let w = if area > 1.0e-12 { area } else { 1.0e-6 }
@@ -253,6 +285,18 @@ pub fn decimate_to_tris(m: blender_blood.mesh.Mesh, target_tris: u64) -> blender
         quadrics[a.to_u64()] = quadric_add(quadrics[a.to_u64()], q)
         quadrics[b.to_u64()] = quadric_add(quadrics[b.to_u64()], q)
         quadrics[c.to_u64()] = quadric_add(quadrics[c.to_u64()], q)
+
+        let grazing = 1.0 - std.f64.min(1.0, std.f64.abs(nrm.dot(view)))
+        let protection = silhouette * grazing * grazing * grazing * grazing
+        let k = 0u64
+        while k < 3u64 {
+            let idx = m.indices[base + k].to_u64()
+            let extra = if idx < weights.len() { weights[idx] } else { 0.0 }
+            if protection + extra > 0.0 {
+                quadrics[idx] = quadric_add(quadrics[idx], pin(pos[idx], w * (protection + extra)))
+            }
+            k = k + 1u64
+        }
 
         let tid = t.to_u32()
         tris.push(Tri { v0: a, v1: b, v2: c, mat: mat_i, alive: true, normal: nrm })
@@ -270,6 +314,13 @@ pub fn decimate_to_tris(m: blender_blood.mesh.Mesh, target_tris: u64) -> blender
             edge_counts.insert(ek, cnt + 1u32)
             if cnt == 0u32 {
                 edge_first_tri.insert(ek, tid)
+            } else if edge_first_tri.lookup(ek) is .Some(first) {
+                // Importers split corner indices at UV and hard-normal seams.
+                if tris[first.to_u64()].mat == mat_i {
+                    let x = island(mut charts, first)
+                    let y = island(mut charts, tid)
+                    charts[y.to_u64()] = x
+                }
             }
             pi = pi + 1u64
         }
@@ -362,7 +413,7 @@ pub fn decimate_to_tris(m: blender_blood.mesh.Mesh, target_tris: u64) -> blender
                 let p1 = if tr.v1.to_u64() == u || tr.v1.to_u64() == v { item.target } else { pos[tr.v1.to_u64()] }
                 let p2 = if tr.v2.to_u64() == u || tr.v2.to_u64() == v { item.target } else { pos[tr.v2.to_u64()] }
                 let new_n = p1.sub(p0).cross(p2.sub(p0)).normalize()
-                if new_n.length_sq() > 0.25 && tr.normal.dot(new_n) < 0.15 {
+                if new_n.length_sq() < 0.25 || tr.normal.dot(new_n) < 0.15 {
                     flipped = true
                     break
                 }
@@ -375,6 +426,7 @@ pub fn decimate_to_tris(m: blender_blood.mesh.Mesh, target_tris: u64) -> blender
         }
 
         // Execute collapse: move u to item.target, merge v into u
+        if item.t_param > 0.5 { donor[u] = donor[v] }
         pos[u] = item.target
         if has_uvs {
             uvs[u] = uvs[u].lerp(uvs[v], item.t_param)
@@ -453,7 +505,20 @@ pub fn decimate_to_tris(m: blender_blood.mesh.Mesh, target_tris: u64) -> blender
     for mat in m.materials {
         out.materials.push(mat.clone_mat())
     }
-    let remap = Vec.filled<i64>(vcount, -1i64)
+    let members = Set.new<u64>()
+    let face = 0u64
+    while face < init_tris {
+        let chart = island(mut charts, face.to_u32())
+        charts[face] = chart
+        let j = 0u64
+        while j < 3u64 {
+            let _ = members.insert(corner_key(chart, m.indices[face * 3u64 + j]))
+            j = j + 1u64
+        }
+        face = face + 1u64
+    }
+    let remap = Map.new<u64, u32>()
+    let has_normals = m.normals.len() == vcount
     let ti2: u64 = 0u64
     while ti2 < tris.len() {
         let tr = tris[ti2]
@@ -462,16 +527,27 @@ pub fn decimate_to_tris(m: blender_blood.mesh.Mesh, target_tris: u64) -> blender
             let k: u64 = 0u64
             while k < 3u64 {
                 let old_v = verts[k].to_u64()
-                let new_v = if remap[old_v] >= 0i64 {
-                    remap[old_v].to_u32()
+                // Prefer the surviving endpoint only within this material/chart.
+                // Otherwise retain this exact source corner via face lineage.
+                let source = m.indices[ti2 * 3u64 + k]
+                let id = donor[old_v]
+                let chart = charts[ti2]
+                let in_chart = members.contains(corner_key(chart, id))
+                let normal_id = if has_normals && in_chart
+                    && m.normals[id.to_u64()].dot(tr.normal) > 0.0 { id } else { source }
+                let valid = has_normals && m.normals[normal_id.to_u64()].dot(tr.normal) > 0.0
+                let key = corner_key(verts[k], normal_id)
+                let existing = remap.lookup(key)
+                if valid && existing is .Some(nv) {
+                    out.indices.push(nv)
                 } else {
                     let nv = out.positions.len().to_u32()
                     out.positions.push(pos[old_v])
-                    if has_uvs { out.uvs.push(uvs[old_v]) }
-                    remap[old_v] = nv.to_i64()
-                    nv
+                    if has_uvs { out.uvs.push(if in_chart { uvs[old_v] } else { m.uvs[source.to_u64()] }) }
+                    if valid { remap.insert(key, nv) }
+                    out.normals.push(if valid { m.normals[normal_id.to_u64()] } else { tr.normal })
+                    out.indices.push(nv)
                 }
-                out.indices.push(new_v)
                 k = k + 1u64
             }
             out.tri_materials.push(tr.mat)
@@ -479,7 +555,6 @@ pub fn decimate_to_tris(m: blender_blood.mesh.Mesh, target_tris: u64) -> blender
         ti2 = ti2 + 1u64
     }
 
-    blender_blood.mesh.recompute_normals(mut out)
     out
 }
 

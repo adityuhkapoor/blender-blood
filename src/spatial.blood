@@ -1,0 +1,369 @@
+namespace blender_blood.spatial
+
+@derive(Copy, Eq, Hash, Show)
+priv struct PointKey { x: u64, y: u64, z: u64 }
+
+// Exact position identity joins split normals and UV seams for geometric queries.
+// Never merge merely nearby surfaces.
+pub fn weld(m: blender_blood.mesh.Mesh) -> Vec<u64> {
+    let ids = Vec.new<u64>()
+    let seen = Map.new<PointKey, u64>()
+    for p in m.positions {
+        let x = std.f64.to_bits(p.x + 0.0)
+        let y = std.f64.to_bits(p.y + 0.0)
+        let z = std.f64.to_bits(p.z + 0.0)
+        let key = PointKey { x,y,z }
+        if seen.lookup(key) is .Some(id) {
+            ids.push(id)
+        } else {
+            seen.insert(key, ids.len())
+            ids.push(ids.len())
+        }
+    }
+    ids
+}
+
+priv fn root(mut parents: Vec<u64>, id: u64) -> u64 {
+    let i = id
+    while parents[i] != i {
+        parents[i] = parents[parents[i]]
+        i = parents[i]
+    }
+    i
+}
+
+@derive(Show)
+priv struct Face {
+    p: [blender_blood.math3d.Vec3; 3],
+    ids: [u64; 3],
+    n: blender_blood.math3d.Vec3,
+    bounds: blender_blood.math3d.Aabb,
+    component: u64,
+    index: u64,
+    quality: f64,
+}
+
+@derive(Show)
+priv struct Node {
+    bounds: blender_blood.math3d.Aabb,
+    start: u64,
+    end: u64,
+    skip: u64,
+}
+
+@derive(Show)
+pub struct Tree {
+    faces: Vec<Face>,
+    nodes: Vec<Node>,
+    pub zero_area: u64,
+    pub nonfinite_vertices: u64,
+    pub nan_vertices: u64,
+    pub invalid: Vec<bool>,
+}
+
+priv fn axis(p: blender_blood.math3d.Vec3, k: u64) -> f64 {
+    if k == 0u64 { p.x } else if k == 1u64 { p.y } else { p.z }
+}
+
+// Preorder BVH with escape indices for stackless queries. Bound depth even for
+// pathological input by splitting badly unbalanced partitions in half.
+priv fn build(mut tree: Tree, start: u64, end: u64) {
+    let bounds = blender_blood.math3d.Aabb.empty()
+    let i = start
+    while i < end {
+        let b = tree.faces[i].bounds
+        bounds = bounds.expand(b.min).expand(b.max)
+        i = i + 1u64
+    }
+    let id = tree.nodes.len()
+    tree.nodes.push(Node { bounds, start, end, skip: id + 1u64 })
+    if end - start <= 6u64 { return }
+    let d = bounds.size()
+    let k = if d.x >= d.y && d.x >= d.z { 0u64 } else if d.y >= d.z { 1u64 } else { 2u64 }
+    let pivot = axis(bounds.center(), k)
+    let mid = start
+    i = start
+    while i < end {
+        if axis(tree.faces[i].bounds.center(), k) < pivot {
+            tree.faces.swap(mid,i)
+            mid = mid + 1u64
+        }
+        i = i + 1u64
+    }
+    if mid - start <= (end - start) / 8u64 || end - mid <= (end - start) / 8u64 {
+        mid = (start + end) / 2u64
+    }
+    tree.nodes[id].end = start
+    build(mut tree, start, mid)
+    build(mut tree, mid, end)
+    tree.nodes[id].skip = tree.nodes.len()
+}
+
+pub fn finite(p: blender_blood.math3d.Vec3) -> bool {
+    std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z)
+}
+
+pub fn prepare(m: blender_blood.mesh.Mesh) -> Tree {
+    build_tree(m, true)
+}
+
+pub fn obstacle(m: blender_blood.mesh.Mesh) -> Tree {
+    build_tree(m, false)
+}
+
+priv fn build_tree(m: blender_blood.mesh.Mesh, components: bool) -> Tree {
+    let parents = if components { weld(m) } else { Vec.filled<u64>(m.vertex_count(),0u64) }
+    let tree = Tree {
+        faces: Vec.new<Face>(), nodes: Vec.new<Node>(), zero_area: 0u64,
+        nonfinite_vertices: 0u64, nan_vertices: 0u64, invalid: Vec.filled<bool>(m.tri_count(), false),
+    }
+    for p in m.positions {
+        if std.f64.is_nan(p.x) || std.f64.is_nan(p.y) || std.f64.is_nan(p.z) { tree.nan_vertices = tree.nan_vertices + 1u64 }
+        if !finite(p) { tree.nonfinite_vertices = tree.nonfinite_vertices + 1u64 }
+    }
+    let t = 0u64
+    while t < m.tri_count() {
+        let base = t * 3u64
+        let a = m.indices[base].to_u64()
+        let b = m.indices[base + 1u64].to_u64()
+        let c = m.indices[base + 2u64].to_u64()
+        let p = m.positions[a]
+        let q = m.positions[b]
+        let r = m.positions[c]
+        let u = q.sub(p)
+        let v = r.sub(p)
+        let cross = u.cross(v)
+        let area2 = cross.length()
+        if !finite(p) || !finite(q) || !finite(r) || !finite(cross) {
+            tree.invalid[t] = true
+        } else if area2 == 0.0 {
+            tree.invalid[t] = true
+            tree.zero_area = tree.zero_area + 1u64
+        } else {
+            let longest = std.f64.max(u.length_sq(), std.f64.max(v.length_sq(), r.sub(q).length_sq()))
+            tree.faces.push(Face {
+                p: [p,q,r], ids: [parents[a],parents[b],parents[c]], n: cross.scale(1.0 / area2),
+                bounds: blender_blood.math3d.Aabb.empty().expand(p).expand(q).expand(r),
+                component: a, index: t, quality: area2 / longest,
+            })
+        }
+        t = t + 1u64
+    }
+    if components {
+        for f in tree.faces {
+            let ra = root(mut parents, f.ids[0u64])
+            let rb = root(mut parents, f.ids[1u64])
+            let rc = root(mut parents, f.ids[2u64])
+            parents[rb] = ra
+            parents[rc] = ra
+        }
+        let i = 0u64
+        while i < tree.faces.len() {
+            tree.faces[i].component = root(mut parents, tree.faces[i].component)
+            i = i + 1u64
+        }
+    }
+    let count = tree.faces.len()
+    if count > 0u64 { build(mut tree, 0u64, count) }
+    tree
+}
+
+priv fn near(a: blender_blood.math3d.Aabb, b: blender_blood.math3d.Aabb, gap: f64) -> bool {
+    a.min.x <= b.max.x + gap && b.min.x <= a.max.x + gap
+        && a.min.y <= b.max.y + gap && b.min.y <= a.max.y + gap
+        && a.min.z <= b.max.z + gap && b.min.z <= a.max.z + gap
+}
+
+priv fn separates(a: Face, b: Face, dir: blender_blood.math3d.Vec3) -> bool {
+    let x = a.p[1u64].sub(a.p[0u64]).dot(dir)
+    let y = a.p[2u64].sub(a.p[0u64]).dot(dir)
+    let l = std.f64.min(0.0, std.f64.min(x, y))
+    let h = std.f64.max(0.0, std.f64.max(x, y))
+    let p = b.p[0u64].sub(a.p[0u64]).dot(dir)
+    let q = b.p[1u64].sub(a.p[0u64]).dot(dir)
+    let r = b.p[2u64].sub(a.p[0u64]).dot(dir)
+    (p < l && q < l && r < l) || (p > h && q > h && r > h)
+}
+
+priv fn edge(f: Face, i: u64) -> blender_blood.math3d.Vec3 {
+    f.p[(i + 1u64) % 3u64].sub(f.p[i])
+}
+
+// Separating axes include in-plane edge normals for coplanar triangles.
+// Also accepts a segment as the first operand (two identical corners).
+priv fn intersects(a: Face, b: Face) -> bool {
+    if separates(a,b,b.n) || separates(a,b,a.n) { return false }
+    let i = 0u64
+    while i < 3u64 {
+        let u = edge(a,i)
+        if separates(a,b,u.cross(b.n)) || separates(a,b,edge(b,i).cross(b.n)) { return false }
+        let j = 0u64
+        while j < 3u64 {
+            if separates(a,b,u.cross(edge(b,j))) { return false }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+// With a single common vertex, overlap beyond that point must reach one
+// of the opposite edges. Shared edges only overlap for a coplanar fold.
+priv fn opposite(a: Face, b: Face, shared: u64) -> bool {
+    let segment = Face { p: a.p, ids: a.ids, n: a.n, bounds: a.bounds, component: a.component, index: a.index, quality: a.quality }
+    segment.p[shared] = a.p[(shared + 1u64) % 3u64]
+    intersects(segment,b)
+}
+
+@derive(Show)
+pub struct Findings {
+    pub pairs: u64,
+    pub folded: u64,
+    pub remove: Vec<bool>,
+}
+
+priv fn examine(a: Face, b: Face, mut result: Findings, sliver: f64) {
+    let shared = 0u64
+    let ai = 0u64
+    let bi = 0u64
+    let i = 0u64
+    while i < 3u64 {
+        let j = 0u64
+        while j < 3u64 {
+            if a.ids[i] == b.ids[j] {
+                ai = i
+                bi = j
+                shared = shared + 1u64
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let hit = false
+    if shared == 2u64 {
+        let dot = a.n.dot(b.n)
+        let next = (ai + 1u64) % 3u64
+        let other = (ai + 2u64) % 3u64
+        let same_order = a.ids[next] == b.ids[(bi + 1u64) % 3u64] || a.ids[other] == b.ids[(bi + 2u64) % 3u64]
+        let fold = if same_order { dot } else { -dot }
+        if fold > 0.95 {
+            let thin = if a.quality < b.quality { a } else { b }
+            if thin.quality <= sliver && !result.remove[thin.index] {
+                result.remove[thin.index] = true
+                result.folded = result.folded + 1u64
+            }
+        }
+        hit = fold > 0.0 && a.n.cross(b.n).length_sq() <= 1.0e-28
+    } else if shared == 1u64 {
+        hit = opposite(a,b,ai) || opposite(b,a,bi)
+    } else {
+        hit = shared == 3u64 || intersects(a,b)
+    }
+    if hit { result.pairs = result.pairs + 1u64 }
+}
+
+pub fn inspect(tree: Tree, sliver: f64) -> Findings {
+    let result = Findings { pairs: 0u64, folded: 0u64, remove: Vec.new<bool>() }
+    for bad in tree.invalid { result.remove.push(bad) }
+    for a in tree.faces {
+        let i = 0u64
+        while i < tree.nodes.len() {
+            let node = tree.nodes[i]
+            if !near(a.bounds,node.bounds,0.0) { i = node.skip; continue }
+            let j = node.start
+            while j < node.end {
+                let b = tree.faces[j]
+                if a.index < b.index && a.component == b.component && near(a.bounds,b.bounds,0.0) {
+                    examine(a,b,mut result,sliver)
+                }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+    }
+    result
+}
+
+// Minimum distance occurs at a vertex/face or edge/edge feature, unless
+// surfaces intersect. Clamp segment parameters for endpoint minima.
+priv fn clamp(t: f64) -> f64 {
+    blender_blood.math3d.clamp_f64(t, 0.0, 1.0)
+}
+
+priv fn close_edges(p: blender_blood.math3d.Vec3, u: blender_blood.math3d.Vec3, q: blender_blood.math3d.Vec3, v: blender_blood.math3d.Vec3, limit: f64) -> bool {
+    let w = p.sub(q)
+    let a = u.dot(u)
+    let b = u.dot(v)
+    let c = v.dot(v)
+    let d = u.dot(w)
+    let e = v.dot(w)
+    let det = a*c - b*b
+    let s = if det > 0.0 { clamp((b*e - c*d) / det) } else { 0.0 }
+    let t = clamp((b*s + e) / c)
+    s = clamp((b*t - d) / a)
+    w.add(u.scale(s)).sub(v.scale(t)).length_sq() <= limit
+}
+
+priv fn close_face(p: blender_blood.math3d.Vec3, f: Face, gap: f64) -> bool {
+    if std.f64.abs(p.sub(f.p[0u64]).dot(f.n)) > gap { return false }
+    let i = 0u64
+    while i < 3u64 {
+        if edge(f,i).cross(p.sub(f.p[i])).dot(f.n) < 0.0 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn within(a: Face, b: Face, gap: f64) -> bool {
+    if intersects(a,b) { return true }
+    if gap == 0.0 { return false }
+    let i = 0u64
+    while i < 3u64 {
+        if close_face(a.p[i],b,gap) || close_face(b.p[i],a,gap) { return true }
+        let j = 0u64
+        while j < 3u64 {
+            if close_edges(a.p[i],edge(a,i),b.p[j],edge(b,j),gap*gap) { return true }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn clearance(surface: Tree, obstacle: Tree, gap: f64) -> u64 {
+    let count = 0u64
+    for a in surface.faces {
+        let i = 0u64
+        while i < obstacle.nodes.len() {
+            let node = obstacle.nodes[i]
+            if !near(a.bounds,node.bounds,gap) { i = node.skip; continue }
+            let j = node.start
+            while j < node.end {
+                let b = obstacle.faces[j]
+                if near(a.bounds,b.bounds,gap) && within(a,b,gap) { count = count + 1u64 }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+    }
+    count
+}
+
+pub fn reversed(m: blender_blood.mesh.Mesh) -> u64 {
+    if m.normals.len() != m.vertex_count() { return 0u64 }
+    let count = 0u64
+    let i = 0u64
+    while i < m.indices.len() {
+        let a = m.positions[m.indices[i].to_u64()]
+        let b = m.positions[m.indices[i+1u64].to_u64()]
+        let c = m.positions[m.indices[i+2u64].to_u64()]
+        let n = b.sub(a).cross(c.sub(a))
+        let k = 0u64
+        while k < 3u64 {
+            if m.normals[m.indices[i+k].to_u64()].dot(n) < 0.0 { count = count + 1u64 }
+            k = k + 1u64
+        }
+        i = i + 3u64
+    }
+    count
+}

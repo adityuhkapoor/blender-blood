@@ -87,6 +87,7 @@ pub fn is_native_subcmd(arg: str) -> bool {
         || arg == "audit"
         || arg == "convert"
         || arg == "decimate"
+        || arg == "sweep"
         || arg == "lod"
         || arg == "render"
         || arg == "turntable"
@@ -226,7 +227,9 @@ pub fn help_text() -> str {
     s.push("  blender-blood convert   <in> <out> [options]                  Convert between GLB/OBJ/STL/PLY (FBX input supported)\n")
     s.push("                          [--scale S] [--center] [--ground] [--recompute-normals] [--flip-winding] [--triangulate]\n")
     s.push("  blender-blood decimate  <in> <out> [--ratio R | --target-tris N]\n")
-    s.push("                                                                Garland-Heckbert QEM mesh decimation\n")
+    s.push("                          [--budgets N,N,...] [--weights FILE] [--silhouette S] [--view X,Y,Z]\n")
+    s.push("  blender-blood sweep     FRAME... [--against MESH]... [--clearance D] [--views N] [--size N]\n")
+    s.push("                          [--elevation DEG] [--sliver R] [--repair OUT] [--strict]\n")
     s.push("  blender-blood lod       <in> <out_prefix> --lods 0.5,0.25,0.1 [--format glb|obj|stl|ply]\n")
     s.push("                                                                Batch multi-LOD QEM generation\n")
     s.push("  blender-blood render    <in> <out.png> [options]              Headless PBR + shadow + SSAO/rim-light PNG render\n")
@@ -409,19 +412,52 @@ pub fn run_convert(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
 pub fn run_decimate(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
     let in_path = ""
     let out_path = ""
+    let weights_path = ""
+    let budgets = Vec.new<u64>()
+    let silhouette = 0.0
+    let view = blender_blood.math3d.Vec3.new(0.0, 0.0, 1.0)
     let ratio_opt: Option<f64> = .None
     let target_opt: Option<u64> = .None
 
     let i: u64 = 1u64
     while i < args.len() {
         let a = args[i]
+        if (a == "--budgets" || a == "--weights" || a == "--silhouette" || a == "--view") && i+1u64 < args.len() {
+            let value = args[i+1u64]
+            if a == "--budgets" {
+                for tok in value.split(",") {
+                    let n = parse_u64_arg(tok.trim()) ?? 0u64
+                    if n == 0u64 { return invalid("expected positive triangle budgets") }
+                    budgets.push(n)
+                }
+            } else if a == "--weights" {
+                weights_path = value.clone()
+            } else if a == "--silhouette" {
+                silhouette = parse_f64_arg(value) ?? -1.0
+                if !std.f64.is_finite(silhouette) || silhouette < 0.0 { return invalid("invalid silhouette weight") }
+            } else {
+                let parts = value.split(",")
+                if parts.len() != 3u64 { return invalid("expected X,Y,Z") }
+                let .Some(x) = parse_f64_arg(parts[0u64]) else { return invalid("invalid X") }
+                let .Some(y) = parse_f64_arg(parts[1u64]) else { return invalid("invalid Y") }
+                let .Some(z) = parse_f64_arg(parts[2u64]) else { return invalid("invalid Z") }
+                view = blender_blood.math3d.Vec3.new(x,y,z).normalize()
+                if !blender_blood.spatial.finite(view) || view.length_sq() < 0.5 { return invalid("invalid view") }
+            }
+            i = i + 2u64
+            continue
+        }
         if a == "--ratio" && i + 1u64 < args.len() {
-            ratio_opt = parse_f64_arg(args[i + 1u64])
+            let r = parse_f64_arg(args[i+1u64]) ?? 0.0
+            if !std.f64.is_finite(r) || r <= 0.0 || r > 1.0 { return invalid("expected ratio in (0,1]") }
+            ratio_opt = .Some(r)
             i = i + 2u64
             continue
         }
         if a == "--target-tris" && i + 1u64 < args.len() {
-            target_opt = parse_u64_arg(args[i + 1u64])
+            let target = parse_u64_arg(args[i+1u64]) ?? 0u64
+            if target == 0u64 { return invalid("expected positive triangle target") }
+            target_opt = .Some(target)
             i = i + 2u64
             continue
         }
@@ -446,11 +482,44 @@ pub fn run_decimate(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
         return 1i32
     }
 
-    let dec = if target_opt is .Some(t) {
-        blender_blood.decimate.decimate_to_tris(mesh, t)
+    if (target_opt is .Some(_) && ratio_opt is .Some(_))
+        || (!budgets.is_empty() && (target_opt is .Some(_) || ratio_opt is .Some(_))) {
+        return invalid("choose one of --ratio, --target-tris, --budgets")
+    }
+    let weights = Vec.new<f64>()
+    if !weights_path.is_empty() {
+        let data = try { std.sys.Fs.read_text(weights_path)? } catch {
+            std.Malformed { .. } | std.sys.IoError { .. } => return invalid("cannot read weight file")
+        }
+        for tok in std.text.split_whitespace(data) {
+            let w = parse_f64_arg(tok) ?? -1.0
+            if !std.f64.is_finite(w) || w < 0.0 { return invalid("invalid vertex weight") }
+            weights.push(w)
+        }
+        if weights.len() != mesh.vertex_count() { return invalid("expected one weight per imported vertex") }
+    }
+    let dec = if budgets.is_empty() {
+        let target = target_opt ?? (mesh.tri_count().to_f64() * (ratio_opt ?? 0.5)).to_u64()
+        let result = blender_blood.decimate.weighted(mesh, target, weights, silhouette, view)
+        if result.tri_count() > target || result.tri_count() == 0u64 { return invalid("unreachable triangle target") }
+        move result
     } else {
-        let r = ratio_opt ?? 0.5
-        blender_blood.decimate.decimate_ratio(mesh, r)
+        if budgets.len() != mesh.submeshes.len() { return invalid("expected one budget per imported submesh") }
+        let result = blender_blood.mesh.Mesh.new(mesh.source_format)
+        for mat in mesh.materials { result.materials.push(mat.clone_mat()) }
+        let k = 0u64
+        for sub in mesh.submeshes {
+            let (part, ids) = blender_blood.mesh.select_faces(mesh, sub.tri_start, sub.tri_count, [])
+            let local_weights = Vec.new<f64>()
+            if !weights.is_empty() {
+                for id in ids { local_weights.push(weights[id]) }
+            }
+            let reduced = blender_blood.decimate.weighted(part, budgets[k], local_weights, silhouette, view)
+            if reduced.tri_count() > budgets[k] || reduced.tri_count() == 0u64 { return invalid("unreachable submesh budget") }
+            blender_blood.mesh.append_part(mut result, reduced, sub.name)
+            k = k + 1u64
+        }
+        move result
     }
 
     let saved = try {
@@ -686,6 +755,7 @@ pub fn run_demo(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
         return 2i32
     }
 
+    if shape != "torus" && shape != "sphere" && shape != "box" { return unknown_flag(shape) }
     let m = if shape == "torus" {
         blender_blood.mesh.make_torus(1.0, 0.36, sectors, rings)
     } else if shape == "box" {
@@ -705,4 +775,140 @@ pub fn run_demo(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
         return 1i32
     }
     0i32
+}
+
+priv fn invalid(msg: str) -> i32 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blender-blood: $msg")
+    2i32
+}
+
+@derive(std.Json)
+priv struct FrameReport {
+    frame: u64,
+    triangles: u64,
+    intersecting_pairs: u64,
+    folded_slivers: u64,
+    zero_area: u64,
+    nonfinite_vertices: u64,
+    nan_vertices: u64,
+    reversed_corners: u64,
+    clearance_pairs: u64,
+    views: Vec<blender_blood.sweep.View>,
+    passed: bool,
+}
+
+priv fn load_frame(path: str) -> Option<blender_blood.mesh.Mesh> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let m = load_mesh_file(path)?
+        if m.tri_count() == 0u64 { return .None }
+        for id in m.indices {
+            if id.to_u64() >= m.vertex_count() { return .None }
+        }
+        .Some(move m)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+}
+
+pub fn run_sweep(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+    let frames = Vec.new<str>()
+    let obstacles = Vec.new<str>()
+    let gap = 0.0
+    let sliver = 0.01
+    let views = 12u64
+    let size = 128u64
+    let elevation = 0.0
+    let repair = ""
+    let strict = false
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        i = i + 1u64
+        if a == "--strict" { strict = true; continue }
+        if !a.starts_with("-") { frames.push(a.clone()); continue }
+        if i >= args.len() { return unknown_flag(a) }
+        let v = args[i]
+        i = i + 1u64
+        if a == "--against" { obstacles.push(v.clone()) }
+        else if a == "--repair" { repair = v.clone() }
+        else if a == "--clearance" { gap = parse_f64_arg(v) ?? -1.0 }
+        else if a == "--sliver" { sliver = parse_f64_arg(v) ?? -1.0 }
+        else if a == "--views" { views = parse_u64_arg(v) ?? 0u64 }
+        else if a == "--size" { size = parse_u64_arg(v) ?? 0u64 }
+        else if a == "--elevation" { elevation = parse_f64_arg(v) ?? 100.0 }
+        else { return unknown_flag(a) }
+    }
+    if frames.is_empty() || views < 1u64 || views > 4096u64 || size < 8u64 || size > 2048u64
+        || !std.f64.is_finite(gap) || gap < 0.0 || !std.f64.is_finite(sliver) || sliver < 0.0 || sliver > 1.0
+        || !std.f64.is_finite(elevation) || std.f64.abs(elevation) > 90.0 {
+        return invalid("invalid frame, sweep range or resolution")
+    }
+    if (gap > 0.0 && obstacles.is_empty()) || (obstacles.len() > 1u64 && obstacles.len() != frames.len()) {
+        return invalid("supply one --against mesh or one per frame")
+    }
+    if !repair.is_empty() && frames.len() != 1u64 { return invalid("repair requires a single frame") }
+    let passed = true
+    let frame = 0u64
+    let reports = Vec.new<FrameReport>()
+    while frame < frames.len() {
+        let path = frames[frame]
+        let .Some(m) = load_frame(path) else { return invalid("invalid frame mesh") }
+        let tree = blender_blood.spatial.prepare(m)
+        let findings = blender_blood.spatial.inspect(tree,sliver)
+        let report = FrameReport {
+            frame, triangles: m.tri_count(), intersecting_pairs: findings.pairs, folded_slivers: findings.folded,
+            zero_area: tree.zero_area, nonfinite_vertices: tree.nonfinite_vertices, nan_vertices: tree.nan_vertices,
+            reversed_corners: blender_blood.spatial.reversed(m), clearance_pairs: 0u64,
+            views: Vec.new<blender_blood.sweep.View>(), passed: true,
+        }
+        report.passed = report.intersecting_pairs == 0u64 && report.folded_slivers == 0u64
+            && report.zero_area == 0u64 && report.nonfinite_vertices == 0u64
+            && report.clearance_pairs == 0u64 && report.reversed_corners == 0u64
+        if tree.nonfinite_vertices == 0u64 {
+            let j = 0u64
+            while j < views {
+                let az = blender_blood.math3d.TAU * j.to_f64() / views.to_f64()
+                let sample = blender_blood.sweep.measure(m,size,az,blender_blood.math3d.deg_to_rad(elevation))
+                if sample.backface_pixels > 0u64 || sample.hole_pixels > 0u64 || sample.covered_pixels == 0u64 {
+                    report.passed = false
+                }
+                report.views.push(sample)
+                j = j + 1u64
+            }
+        }
+        if !repair.is_empty() {
+            let (clean, _) = blender_blood.mesh.select_faces(m, 0u64, m.tri_count(), findings.remove)
+            if clean.tri_count() == 0u64 { return invalid("repair would remove every triangle") }
+            for mat in m.materials { clean.materials.push(mat.clone_mat()) }
+            try { save_mesh_file(repair,clean)? } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => return invalid("cannot write repaired mesh")
+            }
+        }
+        // Reuse BVH and depth results across consecutive frames with a
+        // stationary surface and a moving obstacle.
+        while frame < frames.len() && frames[frame] == path {
+            if !obstacles.is_empty() {
+                let idx = if obstacles.len() == 1u64 { 0u64 } else { frame }
+                let .Some(obstacle) = load_frame(obstacles[idx]) else { return invalid("invalid obstacle mesh") }
+                let other = blender_blood.spatial.obstacle(obstacle)
+                if other.nonfinite_vertices > 0u64 || other.zero_area > 0u64 { return invalid("degenerate obstacle mesh") }
+                report.clearance_pairs = blender_blood.spatial.clearance(tree,other,gap)
+            }
+            let accepted = report.passed && report.clearance_pairs == 0u64
+            passed = passed && accepted
+            let samples = Vec.new<blender_blood.sweep.View>()
+            for sample in report.views { samples.push(sample) }
+            reports.push(FrameReport {
+                frame, triangles: report.triangles, intersecting_pairs: report.intersecting_pairs,
+                folded_slivers: report.folded_slivers, zero_area: report.zero_area,
+                nonfinite_vertices: report.nonfinite_vertices, nan_vertices: report.nan_vertices,
+                reversed_corners: report.reversed_corners, clearance_pairs: report.clearance_pairs,
+                views: move samples, passed: accepted,
+            })
+            frame = frame + 1u64
+        }
+    }
+    let json = std.json.encode(reports)
+    json.push("\n")
+    if !write_out_checked(json) || (strict && !passed) { 1i32 } else { 0i32 }
 }

@@ -25,7 +25,7 @@ priv fn summary(args: Vec<str>) -> str {
     "$kind ($count args)".clone()
 }
 
-priv fn append_usage(home: str, args: Vec<str>, reason: str)
+priv fn append_usage(home: str, custom: str, args: Vec<str>, reason: str)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError }
 {
     let entry = Usage {
@@ -37,8 +37,11 @@ priv fn append_usage(home: str, args: Vec<str>, reason: str)
     let line = std.json.encode(entry)
     line.push("\n")
     let dir = "$home/.local/state"
-    std.sys.Fs.make_dir_all(dir)?
-    let path = std.path.OsPath.from_str("$dir/blood-usage.jsonl")
+    let destination = if custom.is_empty() {
+        std.sys.Fs.make_dir_all(dir)?
+        "$dir/blood-usage.jsonl"
+    } else { custom.clone() }
+    let path = std.path.OsPath.from_str(destination)
     let fd = std.sys.Fs.open_mode_os(path, .Append, 0o600u32)?
     try {
         std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
@@ -64,14 +67,15 @@ pub fn authorize(args: Vec<str>, explicit: bool) -> bool
         reason.push(summary(args))
     }
     let home = std.sys.Env.var("HOME") ?? ""
-    let logged = !home.is_empty() && try {
-        append_usage(home, args, reason)?
+    let custom = std.sys.Env.var("BLOOD_USAGE_LOG") ?? ""
+    let logged = (!home.is_empty() || !custom.is_empty()) && try {
+        append_usage(home, custom, args, reason)?
         true
     } catch {
         std.sys.IoError { .. } => false
     }
     if !logged {
-        std.sys.Stdio.eprintln("[blender-blood] warning: could not append fallback to blood-usage.jsonl")
+        std.sys.Stdio.eprintln("[blender-blood] warning: could not append fallback to usage log")
     }
     std.sys.Stdio.eprintln("[blender-blood] falling back to upstream Blender before execution")
     true
