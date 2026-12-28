@@ -1114,3 +1114,504 @@ pub fn encode_glb_bytes(m: blender_blood.mesh.Mesh) -> Vec<u8> {
 
     glb.into_vec()
 }
+
+// Extended material authoring properties exported alongside canonical Mesh materials.
+pub struct GlbMaterialExt {
+    pub coat_weight: f64,
+    pub coat_roughness: f64,
+    pub emissive_strength: f64,
+    pub alpha_mode: str,
+    pub double_sided: bool,
+    pub png_bytes: Vec<u8>,
+}
+
+pub fn GlbMaterialExt.empty() -> GlbMaterialExt {
+    GlbMaterialExt {
+        coat_weight: 0.0,
+        coat_roughness: 0.0,
+        emissive_strength: 1.0,
+        alpha_mode: "",
+        double_sided: false,
+        png_bytes: Vec.new<u8>(),
+    }
+}
+
+// Optional skeletal skinning payload for glTF 2.0 GLB export.
+pub struct GlbSkinData {
+    pub joint_indices: Vec<[u16; 4]>,
+    pub joint_weights: Vec<[f64; 4]>,
+    pub inverse_bind_mats: Vec<blender_blood.math3d.Mat4>,
+}
+
+// Export canonical Mesh + embedded PNG textures, clearcoat, emissive, alphaMode,
+// authored normals, and optional skeletal skinning / bone node hierarchy into a valid GLB 2.0 buffer.
+pub fn encode_glb_with_ext(
+    m: blender_blood.mesh.Mesh,
+    mat_exts: Vec<GlbMaterialExt>,
+    skin_opt: Option<GlbSkinData>,
+) -> Vec<u8> {
+    let vcount = m.positions.len()
+    let has_nrm = m.normals.len() == vcount && vcount > 0u64
+    let has_uv = m.uvs.len() == vcount && vcount > 0u64
+
+    let has_skin = false
+    let skin_joint_cnt = m.bones.len()
+    if skin_opt is .Some(sk) {
+        if skin_joint_cnt > 0u64
+            && sk.joint_indices.len() == vcount
+            && sk.joint_weights.len() == vcount
+            && vcount > 0u64
+        {
+            has_skin = true
+        }
+    }
+
+    let bounds = blender_blood.mesh.compute_aabb(m)
+    let bmin = if bounds.valid { bounds.min } else { blender_blood.math3d.VEC3_ZERO }
+    let bmax = if bounds.valid { bounds.max } else { blender_blood.math3d.VEC3_ZERO }
+
+    let bin = std.bytes.Bytes.with_capacity(vcount * 48u64 + m.indices.len() * 4u64 + 256u64)
+
+    // bufferView 0: POSITION (f32x3)
+    let pos_len = vcount * 12u64
+    for p in m.positions {
+        blender_blood.math3d.push_f32_le(mut bin, p.x)
+        blender_blood.math3d.push_f32_le(mut bin, p.y)
+        blender_blood.math3d.push_f32_le(mut bin, p.z)
+    }
+
+    // Optional NORMAL (f32x3)
+    let nrm_off = bin.len()
+    let nrm_len = if has_nrm { vcount * 12u64 } else { 0u64 }
+    if has_nrm {
+        for nrm in m.normals {
+            blender_blood.math3d.push_f32_le(mut bin, nrm.x)
+            blender_blood.math3d.push_f32_le(mut bin, nrm.y)
+            blender_blood.math3d.push_f32_le(mut bin, nrm.z)
+        }
+    }
+
+    // Optional TEXCOORD_0 (f32x2)
+    let uv_off = bin.len()
+    let uv_len = if has_uv { vcount * 8u64 } else { 0u64 }
+    if has_uv {
+        for uv in m.uvs {
+            blender_blood.math3d.push_f32_le(mut bin, uv.x)
+            blender_blood.math3d.push_f32_le(mut bin, uv.y)
+        }
+    }
+
+    // Optional JOINTS_0 (u16x4) + WEIGHTS_0 (f32x4)
+    let jnt_off = bin.len()
+    let jnt_len = if has_skin { vcount * 8u64 } else { 0u64 }
+    let wgt_off: u64 = 0u64
+    let wgt_len = if has_skin { vcount * 16u64 } else { 0u64 }
+    if has_skin {
+        if skin_opt is .Some(sk) {
+            for j in sk.joint_indices {
+                bin.push_u16_le(j[0u64])
+                bin.push_u16_le(j[1u64])
+                bin.push_u16_le(j[2u64])
+                bin.push_u16_le(j[3u64])
+            }
+            wgt_off = bin.len()
+            for w in sk.joint_weights {
+                blender_blood.math3d.push_f32_le(mut bin, w[0u64])
+                blender_blood.math3d.push_f32_le(mut bin, w[1u64])
+                blender_blood.math3d.push_f32_le(mut bin, w[2u64])
+                blender_blood.math3d.push_f32_le(mut bin, w[3u64])
+            }
+        }
+    }
+
+    // Indices grouped by (submesh, material)
+    let batches = Vec.new<Vec<u32>>()
+    let batch_mats = Vec.new<i32>()
+    let groups = Map.new<u64, u64>()
+    let group: u64 = 0u64
+    let t: u64 = 0u64
+    while t < m.tri_count() {
+        if group + 1u64 < m.submeshes.len() && m.submeshes[group + 1u64].tri_start == t {
+            group = group + 1u64
+        }
+        let mat = if t < m.tri_materials.len() { m.tri_materials[t] } else { -1i32 }
+        let slot = if mat >= 0i32 && mat.to_u64() < m.materials.len() { mat } else { -1i32 }
+        let key = (group << 32u64) | (slot + 1i32).to_u64()
+        let batch_i: u64 = 0u64
+        if groups.lookup(key) is .Some(found) {
+            batch_i = found
+        } else {
+            batch_i = batches.len()
+            groups.insert(key, batch_i)
+            batches.push(Vec.new<u32>())
+            batch_mats.push(slot)
+        }
+        batches[batch_i].push(m.indices[t * 3u64])
+        batches[batch_i].push(m.indices[t * 3u64 + 1u64])
+        batches[batch_i].push(m.indices[t * 3u64 + 2u64])
+        t = t + 1u64
+    }
+    let idx_off = bin.len()
+    let idx_len: u64 = 0u64
+    for batch in batches {
+        for idx in batch {
+            bin.push_u32_le(idx)
+        }
+        idx_len = idx_len + batch.len() * 4u64
+    }
+
+    // Optional inverseBindMatrices (MAT4 f32x16 per bone)
+    let ibm_off = bin.len()
+    let ibm_len = if has_skin { skin_joint_cnt * 64u64 } else { 0u64 }
+    if has_skin {
+        let ibms = Vec.new<blender_blood.math3d.Mat4>()
+        if skin_opt is .Some(sk) {
+            for im in sk.inverse_bind_mats {
+                ibms.push(blender_blood.math3d.Mat4 { m: im.m })
+            }
+        }
+        let bi: u64 = 0u64
+        while bi < skin_joint_cnt {
+            let mat4 = if bi < ibms.len() { ibms[bi] } else { blender_blood.math3d.Mat4.identity() }
+            let mk: u64 = 0u64
+            while mk < 16u64 {
+                blender_blood.math3d.push_f32_le(mut bin, mat4.m[mk])
+                mk = mk + 1u64
+            }
+            bi = bi + 1u64
+        }
+    }
+
+    // Embedded PNG image bufferViews
+    let img_offs = Vec.new<u64>()
+    let img_lens = Vec.new<u64>()
+    let mat_img_idx = Vec.filled<i64>(m.materials.len(), -1i64)
+    let mi_img: u64 = 0u64
+    while mi_img < m.materials.len() && mi_img < mat_exts.len() {
+        if !mat_exts[mi_img].png_bytes.is_empty() {
+            while bin.len() % 4u64 != 0u64 { bin.push_byte(0u8) }
+            let start = bin.len()
+            bin.push_bytes(mat_exts[mi_img].png_bytes.view_of())
+            let plen = mat_exts[mi_img].png_bytes.len()
+            mat_img_idx[mi_img] = img_offs.len().to_i64()
+            img_offs.push(start)
+            img_lens.push(plen)
+        }
+        mi_img = mi_img + 1u64
+    }
+    while bin.len() % 4u64 != 0u64 {
+        bin.push_byte(0u8)
+    }
+
+    // Check extensions used
+    let uses_clearcoat = false
+    for ext in mat_exts {
+        if ext.coat_weight > 0.0 {
+            uses_clearcoat = true
+        }
+    }
+
+    // Build JSON
+    let js = std.bytes.Bytes.with_capacity(2048u64)
+    js.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"blender-blood\"},")
+    if uses_clearcoat {
+        js.push_str("\"extensionsUsed\":[\"KHR_materials_clearcoat\"],")
+    }
+
+    // Scene & Nodes: Node 0 = MeshNode; optional Nodes 1..=N = bone hierarchy
+    let scene_roots = Vec.new<u64>()
+    scene_roots.push(0u64)
+    if has_skin {
+        let bi: u64 = 0u64
+        while bi < skin_joint_cnt {
+            if m.bones[bi].parent < 0i64 {
+                scene_roots.push(bi + 1u64)
+            }
+            bi = bi + 1u64
+        }
+    }
+    js.push_str("\"scene\":0,\"scenes\":[{\"nodes\":[")
+    let sri: u64 = 0u64
+    while sri < scene_roots.len() {
+        if sri > 0u64 { js.push_byte(44u8) }
+        js.push_u64(scene_roots[sri])
+        sri = sri + 1u64
+    }
+    js.push_str("]}],\"nodes\":[{\"name\":\"Root\",\"mesh\":0")
+    if has_skin { js.push_str(",\"skin\":0") }
+    js.push_byte(125u8)
+    if has_skin {
+        let bi: u64 = 0u64
+        while bi < skin_joint_cnt {
+            let b = m.bones[bi]
+            js.push_str(",{\"name\":"); push_json_str(mut js, b.name)
+            js.push_str(",\"translation\":[")
+            blender_blood.math3d.push_f64_fixed(mut js, b.translation.x, 6u64); js.push_byte(44u8)
+            blender_blood.math3d.push_f64_fixed(mut js, b.translation.y, 6u64); js.push_byte(44u8)
+            blender_blood.math3d.push_f64_fixed(mut js, b.translation.z, 6u64)
+            js.push_byte(93u8)
+            let kids = Vec.new<u64>()
+            let ki: u64 = 0u64
+            while ki < skin_joint_cnt {
+                if m.bones[ki].parent == bi.to_i64() {
+                    kids.push(ki + 1u64)
+                }
+                ki = ki + 1u64
+            }
+            if !kids.is_empty() {
+                js.push_str(",\"children\":[")
+                let k2: u64 = 0u64
+                while k2 < kids.len() {
+                    if k2 > 0u64 { js.push_byte(44u8) }
+                    js.push_u64(kids[k2])
+                    k2 = k2 + 1u64
+                }
+                js.push_byte(93u8)
+            }
+            js.push_byte(125u8)
+            bi = bi + 1u64
+        }
+    }
+    js.push_str("],")
+
+    // Accessor indices
+    let next_acc: u64 = 1u64
+    let nrm_acc_id: i64 = -1i64
+    if has_nrm { nrm_acc_id = next_acc.to_i64(); next_acc = next_acc + 1u64 }
+    let uv_acc_id: i64 = -1i64
+    if has_uv { uv_acc_id = next_acc.to_i64(); next_acc = next_acc + 1u64 }
+    let jnt_acc_id: i64 = -1i64
+    let wgt_acc_id: i64 = -1i64
+    if has_skin {
+        jnt_acc_id = next_acc.to_i64(); next_acc = next_acc + 1u64
+        wgt_acc_id = next_acc.to_i64(); next_acc = next_acc + 1u64
+    }
+    let idx_acc_base: i64 = if idx_len > 0u64 { next_acc.to_i64() } else { -1i64 }
+    if idx_len > 0u64 { next_acc = next_acc + batches.len() }
+    let ibm_acc_id: i64 = -1i64
+    if has_skin { ibm_acc_id = next_acc.to_i64(); next_acc = next_acc + 1u64 }
+
+    // Skins
+    if has_skin {
+        js.push_str("\"skins\":[{\"name\":\"Armature\",\"inverseBindMatrices\":")
+        js.push_i64(ibm_acc_id)
+        js.push_str(",\"joints\":[")
+        let bi: u64 = 0u64
+        while bi < skin_joint_cnt {
+            if bi > 0u64 { js.push_byte(44u8) }
+            js.push_u64(bi + 1u64)
+            bi = bi + 1u64
+        }
+        js.push_str("]}],")
+    }
+
+    // Materials
+    let has_mat = !m.materials.is_empty()
+    if has_mat {
+        js.push_str("\"materials\":[")
+        let mi: u64 = 0u64
+        while mi < m.materials.len() {
+            if mi > 0u64 { js.push_byte(44u8) }
+            let mat = m.materials[mi]
+            let has_ext = mi < mat_exts.len()
+            let coat_w = if has_ext { mat_exts[mi].coat_weight } else { 0.0 }
+            let coat_r = if has_ext { mat_exts[mi].coat_roughness } else { 0.0 }
+            let em_str = if has_ext { mat_exts[mi].emissive_strength } else { 1.0 }
+            let amode = if has_ext { mat_exts[mi].alpha_mode } else { "" }
+            let ds = if has_ext { mat_exts[mi].double_sided } else { false }
+            let tex_id = mat_img_idx[mi]
+
+            js.push_str("{\"name\":"); push_json_str(mut js, mat.name)
+            js.push_str(",\"pbrMetallicRoughness\":{\"baseColorFactor\":[")
+            blender_blood.math3d.push_f64_fixed(mut js, mat.base_color[0u64], 4u64); js.push_byte(44u8)
+            blender_blood.math3d.push_f64_fixed(mut js, mat.base_color[1u64], 4u64); js.push_byte(44u8)
+            blender_blood.math3d.push_f64_fixed(mut js, mat.base_color[2u64], 4u64); js.push_byte(44u8)
+            blender_blood.math3d.push_f64_fixed(mut js, mat.base_color[3u64], 4u64)
+            js.push_str("],\"metallicFactor\":"); blender_blood.math3d.push_f64_fixed(mut js, mat.metallic, 4u64)
+            js.push_str(",\"roughnessFactor\":"); blender_blood.math3d.push_f64_fixed(mut js, mat.roughness, 4u64)
+            if tex_id >= 0i64 {
+                js.push_str(",\"baseColorTexture\":{\"index\":"); js.push_i64(tex_id); js.push_byte(125u8)
+            }
+            js.push_byte(125u8)
+
+            let er = blender_blood.math3d.clamp_f64(mat.emissive[0u64] * em_str, 0.0, 1.0)
+            let eg = blender_blood.math3d.clamp_f64(mat.emissive[1u64] * em_str, 0.0, 1.0)
+            let eb = blender_blood.math3d.clamp_f64(mat.emissive[2u64] * em_str, 0.0, 1.0)
+            if er > 1.0e-5 || eg > 1.0e-5 || eb > 1.0e-5 {
+                js.push_str(",\"emissiveFactor\":[")
+                blender_blood.math3d.push_f64_fixed(mut js, er, 4u64); js.push_byte(44u8)
+                blender_blood.math3d.push_f64_fixed(mut js, eg, 4u64); js.push_byte(44u8)
+                blender_blood.math3d.push_f64_fixed(mut js, eb, 4u64)
+                js.push_byte(93u8)
+            }
+            if !amode.is_empty() {
+                js.push_str(",\"alphaMode\":"); push_json_str(mut js, amode)
+            } else if mat.base_color[3u64] < 0.999 {
+                js.push_str(",\"alphaMode\":\"BLEND\"")
+            }
+            if ds {
+                js.push_str(",\"doubleSided\":true")
+            }
+            if coat_w > 0.0 {
+                js.push_str(",\"extensions\":{\"KHR_materials_clearcoat\":{\"clearcoatFactor\":")
+                blender_blood.math3d.push_f64_fixed(mut js, blender_blood.math3d.clamp_f64(coat_w, 0.0, 1.0), 4u64)
+                js.push_str(",\"clearcoatRoughnessFactor\":")
+                blender_blood.math3d.push_f64_fixed(mut js, blender_blood.math3d.clamp_f64(coat_r, 0.0, 1.0), 4u64)
+                js.push_str("}}")
+            }
+            js.push_byte(125u8)
+            mi = mi + 1u64
+        }
+        js.push_str("],")
+    }
+
+    // Mesh primitives
+    js.push_str("\"meshes\":[{\"name\":\"Mesh\",\"primitives\":[")
+    let bi: u64 = 0u64
+    while bi < batches.len() || bi == 0u64 {
+        if bi > 0u64 { js.push_byte(44u8) }
+        js.push_str("{\"attributes\":{\"POSITION\":0")
+        if nrm_acc_id >= 0i64 { js.push_str(",\"NORMAL\":"); js.push_i64(nrm_acc_id) }
+        if uv_acc_id >= 0i64 { js.push_str(",\"TEXCOORD_0\":"); js.push_i64(uv_acc_id) }
+        if jnt_acc_id >= 0i64 { js.push_str(",\"JOINTS_0\":"); js.push_i64(jnt_acc_id) }
+        if wgt_acc_id >= 0i64 { js.push_str(",\"WEIGHTS_0\":"); js.push_i64(wgt_acc_id) }
+        js.push_byte(125u8)
+        if idx_acc_base >= 0i64 {
+            js.push_str(",\"indices\":"); js.push_i64(idx_acc_base + bi.to_i64())
+        }
+        if bi < batch_mats.len() && batch_mats[bi] >= 0i32 && batch_mats[bi].to_u64() < m.materials.len() {
+            js.push_str(",\"material\":"); js.push_i64(batch_mats[bi].to_i64())
+        }
+        js.push_byte(125u8)
+        bi = bi + 1u64
+    }
+    js.push_str("]}],")
+
+    // Buffers
+    js.push_str("\"buffers\":[{\"byteLength\":"); js.push_u64(bin.len()); js.push_str("}],")
+
+    // BufferViews
+    let next_bv: u64 = 1u64
+    js.push_str("\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":"); js.push_u64(pos_len); js.push_str(",\"target\":34962}")
+    let nrm_bv: u64 = 0u64
+    if has_nrm {
+        nrm_bv = next_bv; next_bv = next_bv + 1u64
+        js.push_str(",{\"buffer\":0,\"byteOffset\":"); js.push_u64(nrm_off)
+        js.push_str(",\"byteLength\":"); js.push_u64(nrm_len); js.push_str(",\"target\":34962}")
+    }
+    let uv_bv: u64 = 0u64
+    if has_uv {
+        uv_bv = next_bv; next_bv = next_bv + 1u64
+        js.push_str(",{\"buffer\":0,\"byteOffset\":"); js.push_u64(uv_off)
+        js.push_str(",\"byteLength\":"); js.push_u64(uv_len); js.push_str(",\"target\":34962}")
+    }
+    let jnt_bv: u64 = 0u64
+    let wgt_bv: u64 = 0u64
+    if has_skin {
+        jnt_bv = next_bv; next_bv = next_bv + 1u64
+        js.push_str(",{\"buffer\":0,\"byteOffset\":"); js.push_u64(jnt_off)
+        js.push_str(",\"byteLength\":"); js.push_u64(jnt_len); js.push_str(",\"target\":34962}")
+        wgt_bv = next_bv; next_bv = next_bv + 1u64
+        js.push_str(",{\"buffer\":0,\"byteOffset\":"); js.push_u64(wgt_off)
+        js.push_str(",\"byteLength\":"); js.push_u64(wgt_len); js.push_str(",\"target\":34962}")
+    }
+    let idx_bv: u64 = 0u64
+    if idx_len > 0u64 {
+        idx_bv = next_bv; next_bv = next_bv + 1u64
+        js.push_str(",{\"buffer\":0,\"byteOffset\":"); js.push_u64(idx_off)
+        js.push_str(",\"byteLength\":"); js.push_u64(idx_len); js.push_str(",\"target\":34963}")
+    }
+    let ibm_bv: u64 = 0u64
+    if has_skin {
+        ibm_bv = next_bv; next_bv = next_bv + 1u64
+        js.push_str(",{\"buffer\":0,\"byteOffset\":"); js.push_u64(ibm_off)
+        js.push_str(",\"byteLength\":"); js.push_u64(ibm_len); js.push_byte(125u8)
+    }
+    let img_bv_base = next_bv
+    let ii_bv: u64 = 0u64
+    while ii_bv < img_offs.len() {
+        js.push_str(",{\"buffer\":0,\"byteOffset\":"); js.push_u64(img_offs[ii_bv])
+        js.push_str(",\"byteLength\":"); js.push_u64(img_lens[ii_bv]); js.push_byte(125u8)
+        next_bv = next_bv + 1u64
+        ii_bv = ii_bv + 1u64
+    }
+    js.push_str("],")
+
+    // Textures / Samplers / Images
+    if !img_offs.is_empty() {
+        js.push_str("\"samplers\":[{\"magFilter\":9729,\"minFilter\":9987,\"wrapS\":10497,\"wrapT\":10497}],")
+        js.push_str("\"images\":[")
+        let imi: u64 = 0u64
+        while imi < img_offs.len() {
+            if imi > 0u64 { js.push_byte(44u8) }
+            js.push_str("{\"bufferView\":"); js.push_u64(img_bv_base + imi)
+            js.push_str(",\"mimeType\":\"image/png\"}")
+            imi = imi + 1u64
+        }
+        js.push_str("],\"textures\":[")
+        let tmi: u64 = 0u64
+        while tmi < img_offs.len() {
+            if tmi > 0u64 { js.push_byte(44u8) }
+            js.push_str("{\"sampler\":0,\"source\":"); js.push_u64(tmi); js.push_byte(125u8)
+            tmi = tmi + 1u64
+        }
+        js.push_str("],")
+    }
+
+    // Accessors
+    js.push_str("\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":"); js.push_u64(vcount)
+    js.push_str(",\"type\":\"VEC3\",\"min\":[")
+    blender_blood.math3d.push_f64_fixed(mut js, bmin.x, 6u64); js.push_byte(44u8)
+    blender_blood.math3d.push_f64_fixed(mut js, bmin.y, 6u64); js.push_byte(44u8)
+    blender_blood.math3d.push_f64_fixed(mut js, bmin.z, 6u64)
+    js.push_str("],\"max\":[")
+    blender_blood.math3d.push_f64_fixed(mut js, bmax.x, 6u64); js.push_byte(44u8)
+    blender_blood.math3d.push_f64_fixed(mut js, bmax.y, 6u64); js.push_byte(44u8)
+    blender_blood.math3d.push_f64_fixed(mut js, bmax.z, 6u64)
+    js.push_str("]}")
+    if has_nrm {
+        js.push_str(",{\"bufferView\":"); js.push_u64(nrm_bv)
+        js.push_str(",\"componentType\":5126,\"count\":"); js.push_u64(vcount); js.push_str(",\"type\":\"VEC3\"}")
+    }
+    if has_uv {
+        js.push_str(",{\"bufferView\":"); js.push_u64(uv_bv)
+        js.push_str(",\"componentType\":5126,\"count\":"); js.push_u64(vcount); js.push_str(",\"type\":\"VEC2\"}")
+    }
+    if has_skin {
+        js.push_str(",{\"bufferView\":"); js.push_u64(jnt_bv)
+        js.push_str(",\"componentType\":5123,\"count\":"); js.push_u64(vcount); js.push_str(",\"type\":\"VEC4\"}")
+        js.push_str(",{\"bufferView\":"); js.push_u64(wgt_bv)
+        js.push_str(",\"componentType\":5126,\"count\":"); js.push_u64(vcount); js.push_str(",\"type\":\"VEC4\"}")
+    }
+    if idx_len > 0u64 {
+        let off: u64 = 0u64
+        for batch in batches {
+            js.push_str(",{\"bufferView\":"); js.push_u64(idx_bv)
+            js.push_str(",\"byteOffset\":"); js.push_u64(off)
+            js.push_str(",\"componentType\":5125,\"count\":"); js.push_u64(batch.len()); js.push_str(",\"type\":\"SCALAR\"}")
+            off = off + batch.len() * 4u64
+        }
+    }
+    if has_skin {
+        js.push_str(",{\"bufferView\":"); js.push_u64(ibm_bv)
+        js.push_str(",\"componentType\":5126,\"count\":"); js.push_u64(skin_joint_cnt); js.push_str(",\"type\":\"MAT4\"}")
+    }
+    js.push_str("]}")
+
+    while js.len() % 4u64 != 0u64 {
+        js.push_byte(32u8)
+    }
+
+    let total_len = 12u64 + 8u64 + js.len() + 8u64 + bin.len()
+    let glb = std.bytes.Bytes.with_capacity(total_len)
+    glb.push_u32_le(GLB_MAGIC)
+    glb.push_u32_le(2u32)
+    glb.push_u32_le(total_len.to_u32())
+    glb.push_u32_le(js.len().to_u32())
+    glb.push_u32_le(GLB_CHUNK_JSON)
+    glb.push_bytes(js.view_of())
+    glb.push_u32_le(bin.len().to_u32())
+    glb.push_u32_le(GLB_CHUNK_BIN)
+    glb.push_bytes(bin.view_of())
+    glb.into_vec()
+}

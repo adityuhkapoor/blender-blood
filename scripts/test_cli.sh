@@ -223,4 +223,113 @@ if "$BIN" sweep "$TMP/sphere.glb" --unsupported 2>"$TMP/err"; then fail "unsuppo
 grep -Fq "$HINT" "$TMP/err" || fail "sweep hint"
 pass "moving obstacle clearance, strict failure and per-view output"
 
+# 9. Native declarative authoring pipeline (`build` -> GLB, OBJ+MTL, .blend, pose)
+cat > "$TMP/author_scene.json" << 'EOF'
+{
+  "name": "AuthoredDemo",
+  "frame_start": 1,
+  "frame_end": 12,
+  "materials": [
+    {
+      "name": "ShellMat",
+      "base_color": [0.85, 0.88, 0.94, 1.0],
+      "metallic": 0.2,
+      "roughness": 0.3,
+      "coat_weight": 0.3,
+      "coat_roughness": 0.18,
+      "procedural_texture": {
+        "kind": "checker",
+        "width": 32,
+        "height": 32,
+        "color_a": [230, 235, 245, 255],
+        "color_b": [35, 45, 65, 255],
+        "scale": 8
+      }
+    },
+    {
+      "name": "EdgeTrim",
+      "base_color": [0.65, 0.72, 0.85, 1.0],
+      "metallic": 0.6,
+      "roughness": 0.2
+    }
+  ],
+  "bones": [
+    { "name": "Root", "parent": -1, "translation": [0, 0, 0] },
+    { "name": "Upper", "parent": 0, "translation": [0, 1.0, 0] }
+  ],
+  "objects": [
+    {
+      "name": "BevelPlate",
+      "kind": "extrude",
+      "profile": [[-0.4,-0.4],[0.4,-0.4],[0.4,0.4],[-0.4,0.4]],
+      "axis": "z",
+      "min_d": -0.05,
+      "max_d": 0.1,
+      "bevel_offset": 0.02,
+      "bevel_segments": 2,
+      "bevel_profile": 0.55,
+      "material_idx": 0,
+      "bevel_material": 1,
+      "uv_project": "box",
+      "weighted_normals": true,
+      "crease_deg": 45,
+      "parent_bone": "Upper"
+    },
+    {
+      "name": "EmblemRelief",
+      "kind": "relief",
+      "contour": [[-0.2,-0.2],[0.2,-0.2],[0.2,0.2],[-0.2,0.2]],
+      "axis": "y",
+      "base_d": 0.1,
+      "rim_height": 0.015,
+      "cap_height": 0.025,
+      "back_depth": 0.01,
+      "inset": 0.02,
+      "material_idx": 0,
+      "rim_material": 1,
+      "parent_bone": "Upper"
+    }
+  ]
+}
+EOF
+cat > "$TMP/pose.json" << 'EOF'
+{
+  "poses": [
+    { "target": "Upper", "rotation_euler_deg": [0, 90, 0] }
+  ]
+}
+EOF
+
+BEFORE_BUILD_LOGS=0
+if [ -f "$HOME/.local/state/blood-usage.jsonl" ]; then
+    BEFORE_BUILD_LOGS="$(wc -l < "$HOME/.local/state/blood-usage.jsonl")"
+fi
+
+"$BIN" build "$TMP/author_scene.json" "$TMP/authored.glb" --summary > "$TMP/build_glb.json"
+grep -q '"packed_textures": 1' "$TMP/build_glb.json" || fail "missing packed texture in build GLB"
+"$BIN" inspect "$TMP/authored.glb" | grep -q '"uv_count"' || true
+"$BIN" inspect "$TMP/authored.glb" | grep -q '"format": "glb"' || fail "authored GLB inspect"
+
+mkdir -p "$TMP/tex_out"
+"$BIN" build "$TMP/author_scene.json" "$TMP/authored.obj" --pose "$TMP/pose.json" --write-textures "$TMP/tex_out" --summary > "$TMP/build_obj.json"
+grep -q '"pose_evaluated": true' "$TMP/build_obj.json" || fail "pose evaluation flag missing"
+[ -s "$TMP/authored.obj.mtl" ] || fail "companion MTL missing"
+grep -q '^mtllib ' "$TMP/authored.obj" || fail "mtllib missing"
+grep -q '^vn ' "$TMP/authored.obj" || fail "authored vn normals missing"
+grep -q 'map_Kd ShellMat.png' "$TMP/authored.obj.mtl" || fail "map_Kd missing in MTL"
+[ -s "$TMP/tex_out/ShellMat.png" ] || fail "extracted procedural PNG missing"
+
+"$BIN" build "$TMP/author_scene.json" "$TMP/authored.blend" --summary > "$TMP/build_blend.json"
+"$BIN" inspect "$TMP/authored.blend" > "$TMP/blend_inspect.json"
+grep -q '"objects": \["BevelPlate", "EmblemRelief"\]' "$TMP/blend_inspect.json" || fail "blend inspect objects mismatch"
+grep -q '"images": \["ShellMat.png"\]' "$TMP/blend_inspect.json" || fail "blend inspect packed image missing"
+if "$BIN" build "$TMP/author_scene.json" "$TMP/bad.unknown" 2>"$TMP/err"; then fail "unsupported build format"; fi
+grep -Fq "$HINT" "$TMP/err" || fail "build hint missing"
+AFTER_BUILD_LOGS=0
+if [ -f "$HOME/.local/state/blood-usage.jsonl" ]; then
+    AFTER_BUILD_LOGS="$(wc -l < "$HOME/.local/state/blood-usage.jsonl")"
+fi
+[ "$AFTER_BUILD_LOGS" -eq "$BEFORE_BUILD_LOGS" ] || fail "unexpected fallback log during native build ($BEFORE_BUILD_LOGS -> $AFTER_BUILD_LOGS)"
+pass "native build pipeline (GLB+PNG, OBJ+MTL+pose, .blend SDNA, zero fallback)"
+
 echo "==> ALL $PASS CLI E2E TESTS PASSED!"

@@ -19,6 +19,18 @@ Clean-room, hyper-optimized 3D asset pipeline and headless Blender CLI accelerat
   - Supports `--version`, `--help`, and `-b <scene.blend>` instant SDNA inspection.
   - Transparently performs side-effect-safe pre-run `execv` fallback to upstream Blender (`BLENDER_BLOOD_REAL_BIN` or standard install paths) whenever `-P`/`--python`/`--python-expr`/`-f`/`-a` or unsupported upstream flags are passed. Never re-runs after side effects.
 
+## Native scene authoring (`build`)
+
+```bash
+blender-blood build scene.json out.glb --summary
+blender-blood build scene.json out.obj --pose pose.json --write-textures textures/ --summary
+blender-blood build scene.json out.blend --summary
+```
+
+- Builds procedural and raw scenes natively in Blood from declarative JSON without launching Blender: primitives (`box`, `sphere`, `torus`, `cylinder`, `plane`), raw n-gon meshes, concave-capable ear-clipped **extruded 2D profiles** with multi-segment rounded/chamfered bevels and dedicated bevel material slots, **multi-ring lofted shells**, and seated **relief shells**.
+- Supports **UV projection** (`box` 3×2 atlas with padding, `planar`, `cylindrical`), **authored corner normals** with sharp crease-angle splitting and area-weighted (`weighted_normals`) plane weighting, **Principled BSDF materials** (`base_color`, `metallic`, `roughness`, `coat_weight`, `coat_roughness`, `emissive`, `emissive_strength`, `alpha_mode`, `double_sided`), and **packed PNG textures** from disk paths, base64 strings, or built-in procedural generators (`checker`, `grid`, `solid`).
+- Evaluates **rigid parent chains, bone attachment, and Linear Blend Skinning (LBS)** from inline `poses` or `--pose pose.json`. Exports `.glb` (embedded PNGs, `KHR_materials_clearcoat`, `emissiveFactor`, `JOINTS_0`/`WEIGHTS_0`/`skins`, authored corner normals), `.obj` + companion `.mtl`, `.stl`, `.ply`, and compact 64-bit LE `.blend` SDNA containers with packed PNG blocks (inspectable directly by `blender-blood inspect`).
+
 ## Weighted reduction and pose checks
 
 ```bash
@@ -110,6 +122,8 @@ blender-blood -b scene.blend -P custom_script.py   # transparent pre-run execv f
 | `src/spatial.blood` | Component-aware BVH, fold checks and surface clearance |
 | `src/sweep.blood` | Orthographic winding and enclosed background tests |
 | `src/render.blood` | Pure-Blood PBR + PCF shadow map + SSAO + rim-light rasterizer & RFC 2083 PNG codec |
+| `src/author.blood` | Declarative scene builder (bevel/loft/relief, UVs, weighted corner normals, PBR+PNG, FK/LBS pose) |
+| `src/blend_write.blood` | Compact 64-bit LE `.blend` SDNA writer with packed PNG image blocks |
 | `src/cli.blood` | Subcommand handlers & side-effect-safe pre-run dispatch planner |
 | `c/sys_shim.c` | Minimal portable C shim for `execv`, CPU count, and executable probe |
 

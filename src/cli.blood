@@ -91,6 +91,7 @@ pub fn is_native_subcmd(arg: str) -> bool {
         || arg == "lod"
         || arg == "render"
         || arg == "turntable"
+        || arg == "build"
         || arg == "info"
         || arg == "demo"
 }
@@ -236,6 +237,8 @@ pub fn help_text() -> str {
     s.push("                          [--width W] [--height H] [--angle DEG] [--elevation DEG] [--bg RRGGBB] [--no-shadows] [--no-ssao]\n")
     s.push("  blender-blood turntable <in> <out.png> [options]              Multi-angle turnaround contact-sheet PNG\n")
     s.push("                          [--width W] [--height H] [--views N] [--angles 0,90,180,35] [--elevation DEG] [--bg RRGGBB]\n")
+    s.push("  blender-blood build     <scene.json> <out> [options]          Author scene natively (GLB/OBJ+MTL/STL/PLY/.blend)\n")
+    s.push("                          [--pose pose.json] [--bake-pose] [--format FMT] [--mtl out.mtl] [--write-textures dir] [--summary]\n")
     s.push("  blender-blood demo      <out.glb|obj> [--shape sphere|torus|box] [--rings N] [--sectors N]\n")
     s.push("                                                                Generate a clean procedural 3D test mesh\n")
     s.push("  blender-blood info                                            Print build, CPU, and upstream Blender info\n\n")

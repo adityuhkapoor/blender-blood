@@ -34,7 +34,7 @@ priv fn run_info() -> i32
     msg.push("platform: $plat/$arch (cpus=$cpus)\n")
     msg.push("upstream_blender: $real_bin\n")
     msg.push("formats: glb, gltf, obj+mtl, stl (bin/ascii), ply (bin/ascii), fbx (binary 7.x), blend (raw/gzip/zstd + SDNA)\n")
-    msg.push("features: inspect, audit (--max-tris), convert, decimate (weighted QEM), sweep, lod, render (PBR+shadow+SSAO), turntable, safe execv fallback\n")
+    msg.push("features: inspect, audit (--max-tris), convert, decimate (weighted QEM), sweep, lod, build (author/bevel/UV/normals/materials/pose), render (PBR+shadow+SSAO), turntable, safe execv fallback\n")
     write_out_quiet(msg)
 }
 
@@ -82,6 +82,8 @@ priv fn dispatch(mut args: Vec<str>) -> i32
                 blender_blood.cli.run_render_or_turntable(args, false)
             } else if cmd == "turntable" {
                 blender_blood.cli.run_render_or_turntable(args, true)
+            } else if cmd == "build" {
+                blender_blood.author.run_build(args)
             } else if cmd == "demo" {
                 blender_blood.cli.run_demo(args)
             } else {

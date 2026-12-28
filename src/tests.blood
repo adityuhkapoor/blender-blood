@@ -572,3 +572,260 @@ test "weighted QEM retains protected positions under reduction and no reversed c
     assert result.tri_count() <= 150u64
     assert blender_blood.spatial.reversed(result) == 0u64
 }
+
+test "ear-clipping triangulation handles concave polygon" {
+    let lshape = Vec.new<blender_blood.math3d.Vec2>()
+    lshape.push(blender_blood.math3d.Vec2.new(0.0, 0.0))
+    lshape.push(blender_blood.math3d.Vec2.new(2.0, 0.0))
+    lshape.push(blender_blood.math3d.Vec2.new(2.0, 0.6))
+    lshape.push(blender_blood.math3d.Vec2.new(0.6, 0.6))
+    lshape.push(blender_blood.math3d.Vec2.new(0.6, 2.0))
+    lshape.push(blender_blood.math3d.Vec2.new(0.0, 2.0))
+    let tris = blender_blood.author.triangulate_polygon_2d(lshape)
+    assert tris.len() == 12u64
+}
+
+test "extruded beveled profile produces watertight multi-material shell" {
+    let prof = Vec.new<blender_blood.math3d.Vec2>()
+    prof.push(blender_blood.math3d.Vec2.new(-0.5, -0.5))
+    prof.push(blender_blood.math3d.Vec2.new(0.5, -0.5))
+    prof.push(blender_blood.math3d.Vec2.new(0.5, 0.5))
+    prof.push(blender_blood.math3d.Vec2.new(-0.5, 0.5))
+    let (m, sm) = blender_blood.author.build_extruded_profile(prof, "z", 0.0, 0.4, 0.06, 2u32, 0.55, 0i32, 1i32)
+    assert m.tri_count() > 20u64
+    assert sm.len() == m.tri_count()
+    let has_body = false
+    let has_bevel = false
+    for mid in m.tri_materials {
+        if mid == 0i32 { has_body = true }
+        if mid == 1i32 { has_bevel = true }
+    }
+    assert has_body && has_bevel
+    let rep = blender_blood.audit.audit_mesh(m, .None)
+    assert rep.is_watertight
+    assert rep.signed_volume > 0.0
+    assert rep.degenerate_triangles == 0u64
+}
+
+test "lofted shell and relief shell build valid closed geometry" {
+    let r0 = blender_blood.author.LoftRing {
+        points: [
+            blender_blood.math3d.Vec3.new(-1.0, 0.0, -1.0),
+            blender_blood.math3d.Vec3.new(1.0, 0.0, -1.0),
+            blender_blood.math3d.Vec3.new(1.0, 0.0, 1.0),
+            blender_blood.math3d.Vec3.new(-1.0, 0.0, 1.0),
+        ],
+        material_idx: 0i32,
+        smooth: true,
+    }
+    let r1 = blender_blood.author.LoftRing {
+        points: [
+            blender_blood.math3d.Vec3.new(-0.6, 1.0, -0.6),
+            blender_blood.math3d.Vec3.new(0.6, 1.0, -0.6),
+            blender_blood.math3d.Vec3.new(0.6, 1.0, 0.6),
+            blender_blood.math3d.Vec3.new(-0.6, 1.0, 0.6),
+        ],
+        material_idx: 1i32,
+        smooth: true,
+    }
+    let (loft, _) = blender_blood.author.build_lofted_shell(
+        [r0, r1],
+        blender_blood.author.LoftOptions { cap_start: true, cap_end: true },
+    )
+    let rep_l = blender_blood.audit.audit_mesh(loft, .None)
+    assert rep_l.is_watertight && rep_l.signed_volume > 0.0
+
+    let contour = Vec.new<blender_blood.math3d.Vec2>()
+    contour.push(blender_blood.math3d.Vec2.new(-0.4, -0.4))
+    contour.push(blender_blood.math3d.Vec2.new(0.4, -0.4))
+    contour.push(blender_blood.math3d.Vec2.new(0.4, 0.4))
+    contour.push(blender_blood.math3d.Vec2.new(-0.4, 0.4))
+    let (rel, _) = blender_blood.author.build_relief_shell(contour, "y", 0.0, 0.05, 0.1, 0.02, 0.08, 0i32, 1i32)
+    let rep_r = blender_blood.audit.audit_mesh(rel, .None)
+    assert rep_r.is_watertight && rep_r.signed_volume > 0.0
+}
+
+test "6-face box UV projection and crease-split corner normals" {
+    let b = blender_blood.mesh.make_box(2.0, 2.0, 2.0)
+    blender_blood.author.project_uv_box(mut b, 0.05, 1.0)
+    assert b.uvs.len() == b.vertex_count()
+    for uv in b.uvs {
+        assert uv.x >= 0.0 && uv.x <= 1.0
+        assert uv.y >= 0.0 && uv.y <= 1.0
+    }
+    let sm = Vec.filled<bool>(b.tri_count(), true)
+    blender_blood.author.apply_corner_normals(
+        mut b,
+        sm,
+        blender_blood.author.CornerNormalOptions {
+            crease_deg: 45.0,
+            weighted: true,
+            weight_strength: 1.5,
+            keep_sharp: true,
+            mat_boundary_sharp: true,
+        },
+    )
+    // Sharp 90-degree edges split cube corners so every face normal stays strictly axis-aligned
+    for n in b.normals {
+        let m = std.f64.max(std.f64.abs(n.x), std.f64.max(std.f64.abs(n.y), std.f64.abs(n.z)))
+        assert m > 0.99
+    }
+}
+
+test "GLB packed PNG clearcoat skinning and OBJ MTL export" {
+    let b = blender_blood.mesh.make_box(1.0, 1.0, 1.0)
+    b.bones.push(blender_blood.mesh.Bone {
+        name: "Root",
+        parent: -1i64,
+        translation: blender_blood.math3d.VEC3_ZERO,
+        has_inverse_bind: true,
+    })
+    b.bones.push(blender_blood.mesh.Bone {
+        name: "Child",
+        parent: 0i64,
+        translation: blender_blood.math3d.Vec3.new(0.0, 1.0, 0.0),
+        has_inverse_bind: true,
+    })
+    let png = blender_blood.author.make_procedural_png("checker", 16u32, 16u32, [220u8, 40u8, 40u8, 255u8], [30u8, 30u8, 40u8, 255u8], 4u32, 1u32)
+    let pinfo = blender_blood.render.validate_png(png.view_of())?
+    assert pinfo.width == 16u32 && pinfo.height == 16u32
+
+    b.materials[0u64].emissive = [0.5, 0.6, 0.9]
+    b.materials[0u64].has_base_color_tex = true
+    b.materials[0u64].texture_name = "panel.png"
+
+    let ext = blender_blood.fmt_gltf.GlbMaterialExt {
+        coat_weight: 0.4,
+        coat_roughness: 0.18,
+        emissive_strength: 0.8,
+        alpha_mode: "",
+        double_sided: true,
+        png_bytes: png,
+    }
+    let j_arr = Vec.filled<[u16; 4]>(b.vertex_count(), [0u16, 1u16, 0u16, 0u16])
+    let w_arr = Vec.filled<[f64; 4]>(b.vertex_count(), [0.75, 0.25, 0.0, 0.0])
+    let skin = blender_blood.fmt_gltf.GlbSkinData {
+        joint_indices: move j_arr,
+        joint_weights: move w_arr,
+        inverse_bind_mats: [blender_blood.math3d.Mat4.identity(), blender_blood.math3d.Mat4.identity()],
+    }
+    let glb = blender_blood.fmt_gltf.encode_glb_with_ext(b, [ext], .Some(move skin))
+    let parsed = blender_blood.fmt_gltf.parse_glb_bytes(glb.view_of())?
+    assert parsed.tri_count() == b.tri_count()
+    assert parsed.materials.len() == 1u64
+    assert parsed.materials[0u64].has_base_color_tex
+    assert parsed.bones.len() == 2u64
+    assert parsed.bones[1u64].parent == 0i64
+
+    let obj_ext = blender_blood.fmt_obj.ObjMaterialExt {
+        coat_weight: 0.4,
+        coat_roughness: 0.18,
+        emissive_strength: 0.8,
+        texture_file: "panel.png",
+    }
+    let mtl = std.text.from_utf8_lossy(blender_blood.fmt_obj.encode_mtl_bytes(b.materials, [obj_ext]).view_of())
+    assert mtl.contains("map_Kd panel.png")
+    assert mtl.contains("Pcr 0.4000")
+    assert mtl.contains("Ke ")
+    let obj = std.text.from_utf8_lossy(blender_blood.fmt_obj.encode_obj_with_mtl(b, "mesh.mtl").view_of())
+    assert obj.contains("mtllib mesh.mtl")
+    assert obj.contains("vn ")
+}
+
+test "blend writer emits SDNA container inspectable by blender-blood" {
+    let b = blender_blood.mesh.make_box(1.0, 1.0, 1.0)
+    let png = blender_blood.author.make_procedural_png("grid", 8u32, 8u32, [200u8, 200u8, 200u8, 255u8], [20u8, 20u8, 20u8, 255u8], 4u32, 1u32)
+    let spec = blender_blood.blend_write.BlendSceneSpec {
+        scene_name: "AuthorScene",
+        frame_start: 1i32,
+        frame_end: 24i32,
+        objects: [
+            blender_blood.blend_write.BlendObjectDesc {
+                name: "PartA",
+                mesh_idx: 0i64,
+                parent_idx: -1i64,
+                obmat: blender_blood.math3d.Mat4.identity(),
+            },
+        ],
+        meshes: [
+            blender_blood.blend_write.BlendMeshDesc {
+                name: "PartAMesh",
+                mesh: move b,
+            },
+        ],
+        materials: [
+            blender_blood.blend_write.BlendMaterialDesc {
+                name: "MatA",
+                base_color: [0.8, 0.2, 0.2, 1.0],
+                metallic: 0.3,
+                roughness: 0.4,
+                coat_weight: 0.2,
+                coat_roughness: 0.19,
+                emissive: [0.0, 0.0, 0.0],
+                emissive_strength: 1.0,
+                image_idx: 0i64,
+            },
+        ],
+        images: [
+            blender_blood.blend_write.BlendImageDesc {
+                name: "albedo.png",
+                png_bytes: move png,
+                width: 8u32,
+                height: 8u32,
+            },
+        ],
+    }
+    let raw = blender_blood.blend_write.encode_blend_bytes(spec)
+    let rep = blender_blood.fmt_blend.inspect_blend_bytes(raw.view_of())?
+    assert rep.objects.len() == 1u64
+    assert rep.objects[0u64] == "PartA"
+    assert rep.meshes.len() == 1u64
+    assert rep.meshes[0u64].verts == 8i64
+    assert rep.meshes[0u64].faces == 12i64
+    assert rep.materials.len() == 1u64
+    assert rep.images.len() == 1u64
+    assert rep.render_frame_start == 1i32 && rep.render_frame_end == 24i32
+}
+
+test "rigid and LBS bone pose evaluation transforms vertices accurately" {
+    let b0 = blender_blood.author.AuthorBone {
+        name: "Root",
+        parent: -1i64,
+        translation: blender_blood.math3d.Vec3.new(0.0, 1.0, 0.0),
+        rotation: blender_blood.math3d.QUAT_IDENTITY,
+        scale: blender_blood.math3d.VEC3_ONE,
+        has_inverse_bind: false,
+        inverse_bind: blender_blood.math3d.Mat4.identity(),
+    }
+    let b1 = blender_blood.author.AuthorBone {
+        name: "Arm",
+        parent: 0i64,
+        translation: blender_blood.math3d.Vec3.new(2.0, 0.0, 0.0),
+        rotation: blender_blood.math3d.QUAT_IDENTITY,
+        scale: blender_blood.math3d.VEC3_ONE,
+        has_inverse_bind: false,
+        inverse_bind: blender_blood.math3d.Mat4.identity(),
+    }
+    let pd = blender_blood.author.PoseDelta {
+        target: "Root",
+        has_translation: false,
+        translation: blender_blood.math3d.VEC3_ZERO,
+        has_rotation: true,
+        rotation: blender_blood.author.quat_from_euler_deg(0.0, 0.0, 90.0),
+        has_scale: false,
+        scale: blender_blood.math3d.VEC3_ONE,
+    }
+    let (world, skin) = blender_blood.author.evaluate_bone_matrices([b0, b1], [pd])
+    let p_child = world[1u64].transform_point(blender_blood.math3d.VEC3_ZERO)
+    // Rotating (2,0,0) by +90 deg around Z gives (0,2,0), plus root translation (0,1,0) => (0,3,0)
+    assert std.f64.abs(p_child.x) < 1.0e-5
+    assert std.f64.abs(p_child.y - 3.0) < 1.0e-5
+
+    let m = blender_blood.mesh.Mesh.new("test")
+    m.positions.push(blender_blood.math3d.Vec3.new(2.0, 1.0, 0.0))
+    m.normals.push(blender_blood.math3d.Vec3.new(1.0, 0.0, 0.0))
+    blender_blood.author.apply_lbs_skinning(mut m, [[1u16, 0u16, 0u16, 0u16]], [[1.0, 0.0, 0.0, 0.0]], skin)
+    assert std.f64.abs(m.positions[0u64].x) < 1.0e-5
+    assert std.f64.abs(m.positions[0u64].y - 3.0) < 1.0e-5
+    assert std.f64.abs(m.normals[0u64].y - 1.0) < 1.0e-5
+}
