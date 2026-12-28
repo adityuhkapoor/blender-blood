@@ -2366,3 +2366,168 @@ test "pathtrace normal roughness metallic texture sampling" {
     let fb = blender_blood.pathtrace.tonemap_to_framebuffer(buf, 0.0, false)
     assert fb.width == 32u32 && fb.height == 32u32
 }
+
+// ---------------------------------------------------------------------------
+// Native Film Engine Unit Tests
+// ---------------------------------------------------------------------------
+
+test "film keyframe interpolation linear ease step" {
+    let fkeys: Vec<blender_blood.film.FloatKey> = [
+        blender_blood.film.FloatKey { frame: 0.0, value: 0.0, interp: blender_blood.film.Interp.Linear },
+        blender_blood.film.FloatKey { frame: 10.0, value: 10.0, interp: blender_blood.film.Interp.Ease },
+        blender_blood.film.FloatKey { frame: 20.0, value: 20.0, interp: blender_blood.film.Interp.Step },
+        blender_blood.film.FloatKey { frame: 30.0, value: 50.0, interp: blender_blood.film.Interp.Linear },
+    ]
+    assert std.f64.abs(blender_blood.film.sample_float_keys(fkeys, -5.0, 99.0) - 0.0) < 1.0e-6
+    assert std.f64.abs(blender_blood.film.sample_float_keys(fkeys, 5.0, 0.0) - 5.0) < 1.0e-6
+    // Ease smoothstep(0.25) = 0.25^2 * (3 - 0.5) = 0.15625 -> 11.5625
+    assert std.f64.abs(blender_blood.film.sample_float_keys(fkeys, 12.5, 0.0) - 11.5625) < 1.0e-6
+    // Ease smoothstep(0.5) = 0.5 -> 15.0
+    assert std.f64.abs(blender_blood.film.sample_float_keys(fkeys, 15.0, 0.0) - 15.0) < 1.0e-6
+    // Step holds 20.0 until frame 30.0
+    assert std.f64.abs(blender_blood.film.sample_float_keys(fkeys, 29.9, 0.0) - 20.0) < 1.0e-6
+    assert std.f64.abs(blender_blood.film.sample_float_keys(fkeys, 30.0, 0.0) - 50.0) < 1.0e-6
+
+    let vkeys: Vec<blender_blood.film.Vec3Key> = [
+        blender_blood.film.Vec3Key { frame: 0.0, value: blender_blood.math3d.Vec3.new(0.0, 2.0, 4.0), interp: blender_blood.film.Interp.Linear },
+        blender_blood.film.Vec3Key { frame: 10.0, value: blender_blood.math3d.Vec3.new(10.0, 6.0, 0.0), interp: blender_blood.film.Interp.Linear },
+    ]
+    let mv = blender_blood.film.sample_vec3_keys(vkeys, 2.5, blender_blood.math3d.VEC3_ZERO)
+    assert std.f64.abs(mv.x - 2.5) < 1.0e-6 && std.f64.abs(mv.y - 3.0) < 1.0e-6 && std.f64.abs(mv.z - 3.0) < 1.0e-6
+
+    let bkeys: Vec<blender_blood.film.BoolKey> = [
+        blender_blood.film.BoolKey { frame: 0.0, value: false },
+        blender_blood.film.BoolKey { frame: 5.0, value: true },
+        blender_blood.film.BoolKey { frame: 12.0, value: false },
+    ]
+    assert !blender_blood.film.sample_bool_keys(bkeys, 4.0, true)
+    assert blender_blood.film.sample_bool_keys(bkeys, 5.0, false)
+    assert blender_blood.film.sample_bool_keys(bkeys, 11.9, false)
+    assert !blender_blood.film.sample_bool_keys(bkeys, 12.0, true)
+
+    let skeys: Vec<blender_blood.film.StrKey> = [
+        blender_blood.film.StrKey { frame: 0.0, value: "Idle" },
+        blender_blood.film.StrKey { frame: 10.0, value: "Wave" },
+    ]
+    assert blender_blood.film.sample_str_keys(skeys, 4.0, "None") == "Idle"
+    assert blender_blood.film.sample_str_keys(skeys, 10.0, "None") == "Wave"
+
+    let fov35 = blender_blood.film.lens_mm_to_fov_deg(35.0)
+    let fov50 = blender_blood.film.lens_mm_to_fov_deg(50.0)
+    assert fov35 > fov50 && fov35 > 35.0 && fov35 < 42.0
+}
+
+test "film bulb_grid expansion creates emissive geometry and area light" {
+    let light = blender_blood.film.FilmLight {
+        name: "wall",
+        kind: blender_blood.film.FilmLightKind.BulbGrid,
+        pos: blender_blood.math3d.Vec3.new(0.0, 2.0, -3.0),
+        pos_keys: Vec.new<blender_blood.film.Vec3Key>(),
+        target: blender_blood.math3d.Vec3.new(0.0, 2.0, 1.0),
+        target_keys: Vec.new<blender_blood.film.Vec3Key>(),
+        color: blender_blood.math3d.Vec3.new(1.0, 0.7, 0.3),
+        color_keys: Vec.new<blender_blood.film.Vec3Key>(),
+        intensity: 4.0,
+        intensity_keys: Vec.new<blender_blood.film.FloatKey>(),
+        width: 3.0,
+        height: 2.0,
+        radius: 0.1,
+        cone_deg: 40.0,
+        spot_softness: 0.25,
+        haze: 0.0,
+        rows: 3u32,
+        cols: 4u32,
+        bulb_radius: 0.06,
+        ignition: 1.0,
+        ignition_keys: Vec.new<blender_blood.film.FloatKey>(),
+        flicker: 0.0,
+        flicker_keys: Vec.new<blender_blood.film.FloatKey>(),
+        pattern: "row_sweep",
+    }
+    let (areas_on, mesh_on, avg_on) = blender_blood.film.expand_bulb_grid(
+        light, 0.0, light.pos, light.target, [1.0, 0.7, 0.3], 4.0, 1.0, 0.0,
+    )
+    assert areas_on.len() == 1u64
+    assert std.f64.abs(avg_on - 1.0) < 1.0e-5
+    assert std.f64.abs(areas_on[0u64].intensity - 4.0) < 1.0e-4
+    // 1 bezel + 12 bulbs = 13 materials
+    assert mesh_on.materials.len() == 13u64
+    assert mesh_on.tri_count() > 100u64
+    assert mesh_on.materials[1u64].emissive[0u64] > 1.0
+
+    let (areas_off, _, avg_off) = blender_blood.film.expand_bulb_grid(
+        light, 0.0, light.pos, light.target, [1.0, 0.7, 0.3], 4.0, 0.0, 0.0,
+    )
+    assert areas_off.is_empty()
+    assert avg_off < 0.001
+
+    let (_, _, avg_mid) = blender_blood.film.expand_bulb_grid(
+        light, 0.0, light.pos, light.target, [1.0, 0.7, 0.3], 4.0, 0.5, 0.0,
+    )
+    assert avg_mid > 0.2 && avg_mid < 0.9
+}
+
+test "film demo json parsing and edl shot lookup" {
+    let json = blender_blood.film.generate_demo_film_json(320u32, 240u32, 24u32, 24u64, 4u32)
+    let spec = try {
+        blender_blood.film.parse_film_json(json)?
+    } catch {
+        std.Malformed { .. } => { assert false; return }
+    }
+    assert spec.shots.len() == 3u64
+    assert spec.fps == 24u32
+    assert spec.width == 320u32 && spec.height == 240u32
+    assert blender_blood.film.total_film_frames(spec) == 24u64
+    assert blender_blood.film.find_shot_for_frame(spec, 0u64) == Option.Some(0u64)
+    assert blender_blood.film.find_shot_for_frame(spec, 8u64) == Option.Some(1u64)
+    assert blender_blood.film.find_shot_for_frame(spec, 16u64) == Option.Some(2u64)
+    assert blender_blood.film.find_shot_for_frame(spec, 24u64).is_none()
+    assert blender_blood.film.find_shot_by_id(spec, "02") == Option.Some(1u64)
+    assert blender_blood.film.find_shot_by_id(spec, "99").is_none()
+    assert spec.assets.len() == 3u64
+    assert !spec.assets[0u64].inline_scene_json.is_empty()
+}
+
+test "film post_fx bw_contrast flash vignette bloom" {
+    let fb = blender_blood.render.Framebuffer.new(16u32, 16u32)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let p = i * 4u64
+        fb.pixels[p] = 220u8
+        fb.pixels[p + 1u64] = 80u8
+        fb.pixels[p + 2u64] = 40u8
+        fb.pixels[p + 3u64] = 255u8
+        i = i + 1u64
+    }
+    let fx = blender_blood.film.PostFx.default()
+    fx.bw_contrast = 1.0
+    blender_blood.film.apply_post_fx(mut fb, fx, 0u64, 10u64)
+    // Pure B&W => R == G == B
+    assert fb.pixels[0u64] == fb.pixels[1u64] && fb.pixels[1u64] == fb.pixels[2u64]
+
+    let fb2 = blender_blood.render.Framebuffer.new(16u32, 16u32)
+    let j: u64 = 0u64
+    while j < 256u64 {
+        let p = j * 4u64
+        fb2.pixels[p] = 20u8; fb2.pixels[p + 1u64] = 20u8; fb2.pixels[p + 2u64] = 20u8; fb2.pixels[p + 3u64] = 255u8
+        j = j + 1u64
+    }
+    let fx2 = blender_blood.film.PostFx.default()
+    fx2.flash_frames = 3u32
+    fx2.flash_intensity = 1.0
+    blender_blood.film.apply_post_fx(mut fb2, fx2, 0u64, 10u64)
+    assert fb2.pixels[0u64] == 255u8
+
+    let fb3 = blender_blood.render.Framebuffer.new(16u32, 16u32)
+    let k: u64 = 0u64
+    while k < 256u64 {
+        let p = k * 4u64
+        fb3.pixels[p] = 200u8; fb3.pixels[p + 1u64] = 200u8; fb3.pixels[p + 2u64] = 200u8; fb3.pixels[p + 3u64] = 255u8
+        k = k + 1u64
+    }
+    let fx3 = blender_blood.film.PostFx.default()
+    fx3.vignette = 0.8
+    blender_blood.film.apply_post_fx(mut fb3, fx3, 0u64, 10u64)
+    let center_p = (8u64 * 16u64 + 8u64) * 4u64
+    assert fb3.pixels[0u64] < fb3.pixels[center_p]
+}

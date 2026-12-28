@@ -117,6 +117,10 @@ priv fn dispatch(mut args: Vec<str>) -> i32
                 blender_blood.shoot.run_sheet(args)
             } else if cmd == "reel" {
                 blender_blood.shoot.run_reel(args)
+            } else if cmd == "film" {
+                blender_blood.film.run_film(args)
+            } else if cmd == "film-demo" {
+                blender_blood.film.run_film_demo(args)
             } else if cmd == "demo" {
                 blender_blood.cli.run_demo(args)
             } else if cmd == "fallback-stats" || cmd == "gaps" {

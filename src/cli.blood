@@ -103,6 +103,8 @@ pub fn is_native_subcmd(arg: str) -> bool {
         || arg == "compare"
         || arg == "sheet"
         || arg == "reel"
+        || arg == "film"
+        || arg == "film-demo"
         || arg == "info"
         || arg == "demo"
         || arg == "fallback-stats"
@@ -403,6 +405,11 @@ pub fn help_text() -> str {
     s.push("  blender-blood sheet     <out.png> <img1.png> ... [options]    Contact-sheet grid PNG [--cols N] [--width W] [--height H] [--labels A,B,...]\n")
     s.push("  blender-blood reel      <in> <out.mp4> [options]              Orbit turnaround video via ffmpeg (+ optional mobile-video)\n")
     s.push("                          [--frames N] [--fps F] [--width W] [--height H] [--elevation DEG] [--mobile|--fast-mobile|--no-mobile]\n")
+    s.push("  blender-blood film      <film.json> <out.mp4|dir|out.png>     Declarative multi-shot cinematic film sequencer & renderer\n")
+    s.push("                          [--engine raster|mt|pathtrace] [--gpu auto|cpu|metal] [--threads N] [--samples N] [--bounces N]\n")
+    s.push("                          [--width W] [--height H] [--fps F] [--audio audio.wav] [--shot ID] [--frame N] [--mobile|--fast-mobile]\n")
+    s.push("  blender-blood film-demo <out.json> [options]                  Generate a procedural multi-shot film.json showcase\n")
+    s.push("                          [--width W] [--height H] [--fps F] [--frames N] [--samples S]\n")
     s.push("  blender-blood demo      <out.glb|obj> [--shape sphere|torus|box] [--rings N] [--sectors N]\n")
     s.push("                                                                Generate a clean procedural 3D test mesh\n")
     s.push("  blender-blood fallback-stats [--json] [--clear]               Summarize recorded unsupported flags/gaps/bypasses (alias: gaps)\n")

@@ -123,6 +123,11 @@ blender-blood card model.glb out_cards/ --preset dramatic --sizes hero,shop,squa
 blender-blood card model.glb hero.png --hdr studio.hdr --floor-reflect 0.5 --floor-roughness 0.18
 blender-blood card model.glb cutout.png --preset studio --transparent --no-floor --width 1024 --height 1280
 
+# Multi-shot cinematic film sequencer & renderer (zero Python/bpy)
+blender-blood film-demo demo_film.json --width 540 --height 960 --fps 24 --frames 72
+blender-blood film demo_film.json lookdev.png --engine mt --gpu auto --shot 01 --frame 0
+blender-blood film demo_film.json film.mp4 --engine raster --audio score.wav --fast-mobile
+
 # Drop-in Blender CLI compatibility
 blender-blood -b scene.blend
 blender-blood -b scene.blend -P custom_script.py   # fails loudly (exit 1); opt in with BLOOD_ALLOW_UPSTREAM=1 + BLOOD_FALLBACK_REASON
@@ -161,6 +166,7 @@ blender-blood -b scene.blend -P custom_script.py   # fails loudly (exit 1); opt 
 | `src/blend_write.blood` | Compact 64-bit LE `.blend` SDNA writer with packed PNG image blocks |
 | `src/fallback_ledger.blood` | Sanitized JSONL fallback/gap ledger, rotation, and `fallback-stats`/`gaps` CLI |
 | `src/render_backend.blood` | Portable thread-pool/tile scheduler, `mt-render` BVH path trace, and `gpu-info` probe |
+| `src/film.blood` | Declarative multi-shot cinematic film sequencer, keyframe tracks, `bulb_grid` marquee expansion, volumetric haze, post-FX, raw-RGBA `ffmpeg` streaming, and `film-demo` |
 | `src/cli.blood` | Subcommand handlers & side-effect-safe pre-run dispatch planner |
 | `c/sys_shim.c` | Portable C shim for `execv`/`_spawnvp`, Win32/POSIX stdin pipes, CPU count, and executable probe |
 | `c/render_mt.c` | Work-stealing `pthreads`/Win32 tile scheduler, BVH builder, and CPU path-trace kernel |
