@@ -32,6 +32,38 @@ priv fn should_skip_backdrop_default(name: str) -> bool {
     name == "Cyc" || name == "Stage" || name == "Backdrop" || name == "StudioFloor"
 }
 
+// Transform a normal vector by the inverse-transpose of a Mat4's upper-left 3x3 block.
+// Fixes skewed normals when objects have non-uniform scaling.
+pub fn transform_normal_inv_t(mat: blender_blood.math3d.Mat4, n: blender_blood.math3d.Vec3) -> blender_blood.math3d.Vec3 {
+    let a = mat.m[0u64]; let b = mat.m[4u64]; let c = mat.m[8u64]
+    let d = mat.m[1u64]; let e = mat.m[5u64]; let f = mat.m[9u64]
+    let g = mat.m[2u64]; let h = mat.m[6u64]; let k = mat.m[10u64]
+    // Cofactor matrix (adjugate transpose == det * inverse transpose)
+    let c00 = e * k - f * h
+    let c01 = -(d * k - f * g)
+    let c02 = d * h - e * g
+    let c10 = -(b * k - c * h)
+    let c11 = a * k - c * g
+    let c12 = -(a * h - b * g)
+    let c20 = b * f - c * e
+    let c21 = -(a * f - c * d)
+    let c22 = a * e - b * d
+    let det = a * c00 + b * c01 + c * c02
+    if std.f64.abs(det) < 1.0e-12 {
+        return mat.transform_dir(n)
+    }
+    let rx = c00 * n.x + c01 * n.y + c02 * n.z
+    let ry = c10 * n.x + c11 * n.y + c12 * n.z
+    let rz = c20 * n.x + c21 * n.y + c22 * n.z
+    let out = if det < 0.0 {
+        blender_blood.math3d.Vec3.new(-rx, -ry, -rz)
+    } else {
+        blender_blood.math3d.Vec3.new(rx, ry, rz)
+    }
+    let len = out.length()
+    if len <= 1.0e-12 { n.normalize() } else { out.scale(1.0 / len) }
+}
+
 // Convert a parsed BlendScene (Z-up) into a textured Y-up RenderScene with authored corner normals.
 pub fn blend_scene_to_render_scene(
     bscene: blender_blood.fmt_blend.BlendScene,
@@ -94,6 +126,7 @@ pub fn blend_scene_to_render_scene(
                 if bscene.find_material(mname) is .Some(bmat_i) && bmat_i < bscene.materials.len() {
                     let bmat = bscene.materials[bmat_i]
                     rmat.base_color = bmat.base_color
+                    rmat.alpha = bmat.base_color[3u64]
                     rmat.metallic = bmat.metallic
                     rmat.roughness = bmat.roughness
                     let em = bmat.emission_strength
@@ -154,7 +187,7 @@ pub fn blend_scene_to_render_scene(
             while k < 3u64 {
                 rs.indices.push(bm.indices[base + k] + v_off)
                 if has_cn {
-                    let wn = wm.transform_dir(bm.corner_normals[base + k])
+                    let wn = transform_normal_inv_t(wm, bm.corner_normals[base + k])
                     rs.corner_normals.push(blender_blood.fmt_blend.zup_to_yup(wn))
                 } else {
                     rs.corner_normals.push(blender_blood.math3d.VEC3_ZERO)
@@ -225,6 +258,8 @@ pub fn load_render_scene_posed(
         let sc = blender_blood.render.RenderScene.from_mesh(mesh)
         let mi: u64 = 0u64
         while mi < mat_exts.len() && mi < sc.materials.len() {
+            sc.materials[mi].coat_weight = mat_exts[mi].coat_weight
+            sc.materials[mi].coat_roughness = mat_exts[mi].coat_roughness
             if !mat_exts[mi].png_bytes.is_empty() {
                 let dec_opt: Option<blender_blood.png_decode.RgbaImage> = try {
                     Option.Some(blender_blood.png_decode.decode_image(mat_exts[mi].png_bytes.view_of())?)

@@ -37,7 +37,7 @@ priv fn run_info() -> i32
     msg.push("platform: $plat/$arch (cpus=$cpus, threads=$mt_name/$mt_cpus, gpu=$gpu_active)\n")
     msg.push("upstream_blender: $real_bin\n")
     msg.push("formats: glb, gltf, obj+mtl, stl (bin/ascii), ply (bin/ascii), fbx (binary 7.x), blend (raw/gzip/zstd + SDNA)\n")
-    msg.push("features: inspect, audit (--max-tris), convert (incl. .blend in/out, .gltf, axis/rotate/translate), merge, modify (mirror/array/solidify/subdivide/bevel), decimate (weighted QEM), sweep, lod, build (author/bevel/UV/normals/materials/pose), render (PBR+shadow+SSAO), mt-render (pthreads/Win32 BVH PT + optional CUDA/Vulkan), gpu-info, turntable, fallback-stats/gaps, safe execv fallback\n")
+    msg.push("features: inspect, audit (--max-tris), convert (incl. .blend in/out, .gltf, axis/rotate/translate), merge, modify (mirror/array/solidify/subdivide/bevel), decimate (weighted QEM), sweep, lod, build (author/bevel/UV/normals/materials/pose), render (PBR+shadow+SSAO+IBL), card (HDRI/IBL, 3pt+rim, atmospheric backdrop, reflective floor, batch sizes), mt-render (pthreads/Win32 BVH PT + optional CUDA/Vulkan), gpu-info, turntable, fallback-stats/gaps, safe execv fallback\n")
     write_out_quiet(msg)
 }
 
@@ -101,6 +101,8 @@ priv fn dispatch(mut args: Vec<str>) -> i32
                 blender_blood.render_backend.run_mt_render(args)
             } else if cmd == "gpu-info" {
                 blender_blood.render_backend.run_gpu_info(args)
+            } else if cmd == "card" {
+                blender_blood.card.run_card(args)
             } else if cmd == "turntable" {
                 blender_blood.cli.run_render_or_turntable(args, true)
             } else if cmd == "build" {
@@ -127,7 +129,7 @@ priv fn dispatch(mut args: Vec<str>) -> i32
                 let (lmode, lreason) = blender_blood.fallback_ledger.classify_blocked_args(args)
                 blender_blood.fallback_ledger.record(lmode, lreason, sum, elapsed_us_since(start_ns))
                 std.sys.Stdio.eprintln("[blender-blood] automatic fallback to upstream Blender is disabled.")
-                std.sys.Stdio.eprintln("[blender-blood] use native subcommands: blender-blood build | shots | blend-audit | reel | render | compare | sheet | inspect | sweep | convert | merge")
+                std.sys.Stdio.eprintln("[blender-blood] use native subcommands: blender-blood build | shots | blend-audit | reel | render | card | compare | sheet | inspect | sweep | convert | merge")
                 std.sys.Stdio.eprintln("[blender-blood] if upstream Blender is truly unavoidable, rerun with: BLOOD_ALLOW_UPSTREAM=1 BLOOD_FALLBACK_REASON=\"<gap>\"")
                 blender_blood.cli.unsupported_hint()
                 return 1i32

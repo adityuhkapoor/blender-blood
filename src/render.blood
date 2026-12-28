@@ -332,6 +332,147 @@ priv fn shade_pbr(
     (out_r, out_g, out_b)
 }
 
+// Extended Cook-Torrance GGX PBR shader with optional clearcoat lobe and
+// customizable studio 3-point + dual-rim lighting + HDRI/SH9 image-based lighting.
+pub fn shade_pbr_ibl(
+    nrm_in: blender_blood.math3d.Vec3,
+    view_dir: blender_blood.math3d.Vec3,
+    key_dir: blender_blood.math3d.Vec3,
+    key_rgb: [f64; 3],
+    key_int: f64,
+    fill_dir: blender_blood.math3d.Vec3,
+    fill_rgb: [f64; 3],
+    fill_int: f64,
+    rim_dir: blender_blood.math3d.Vec3,
+    rim_rgb: [f64; 3],
+    rim_int: f64,
+    rim2_dir: blender_blood.math3d.Vec3,
+    rim2_rgb: [f64; 3],
+    rim2_int: f64,
+    base_rgb: [f64; 3],
+    metallic: f64,
+    roughness: f64,
+    coat_weight: f64,
+    coat_roughness: f64,
+    emissive: [f64; 3],
+    shadow_vis: f64,
+    env: blender_blood.ibl.HdrImage,
+    sh: blender_blood.ibl.Sh9,
+    env_strength: f64,
+    env_rot_rad: f64,
+) -> (f64, f64, f64) {
+    let nrm = nrm_in.normalize()
+    let n = if nrm.dot(view_dir) < 0.0 { nrm.neg() } else { nrm }
+    let ndotv = blender_blood.math3d.clamp_f64(n.dot(view_dir), 0.001, 1.0)
+    let m = blender_blood.math3d.clamp_f64(metallic, 0.0, 1.0)
+    let r = blender_blood.math3d.clamp_f64(roughness, 0.05, 1.0)
+    let alpha = r * r
+    let alpha2 = alpha * alpha
+    let pi = blender_blood.math3d.PI
+
+    let f0_r = blender_blood.math3d.lerp_f64(0.04, base_rgb[0u64], m)
+    let f0_g = blender_blood.math3d.lerp_f64(0.04, base_rgb[1u64], m)
+    let f0_b = blender_blood.math3d.lerp_f64(0.04, base_rgb[2u64], m)
+    let diff_scale = (1.0 - m) / pi
+    let k_geom = (r + 1.0) * (r + 1.0) / 8.0
+    let g_v = ndotv / (ndotv * (1.0 - k_geom) + k_geom)
+
+    // Key light (GGX + Lambert)
+    let ndotl_k = blender_blood.math3d.clamp_f64(n.dot(key_dir), 0.0, 1.0)
+    let hk = key_dir.add(view_dir).normalize()
+    let ndoth_k = blender_blood.math3d.clamp_f64(n.dot(hk), 0.0, 1.0)
+    let vdoth_k = blender_blood.math3d.clamp_f64(view_dir.dot(hk), 0.0, 1.0)
+    let denom_dk = ndoth_k * ndoth_k * (alpha2 - 1.0) + 1.0
+    let ggx_dk = alpha2 / (pi * denom_dk * denom_dk + 1.0e-7)
+    let g_lk = ndotl_k / (ndotl_k * (1.0 - k_geom) + k_geom + 1.0e-7)
+    let fres_k = std.f64.pow(1.0 - vdoth_k, 5.0)
+    let spec_k = (ggx_dk * g_v * g_lk) / (4.0 * ndotv * ndotl_k + 1.0e-5)
+    let key_ir = key_int * shadow_vis * ndotl_k
+    let out_r = key_ir * key_rgb[0u64] * (base_rgb[0u64] * diff_scale + (f0_r + (1.0 - f0_r) * fres_k) * spec_k)
+    let out_g = key_ir * key_rgb[1u64] * (base_rgb[1u64] * diff_scale + (f0_g + (1.0 - f0_g) * fres_k) * spec_k)
+    let out_b = key_ir * key_rgb[2u64] * (base_rgb[2u64] * diff_scale + (f0_b + (1.0 - f0_b) * fres_k) * spec_k)
+
+    // Fill light (soft GGX + Lambert)
+    let ndotl_f = blender_blood.math3d.clamp_f64(n.dot(fill_dir), 0.0, 1.0)
+    if ndotl_f > 0.0 && fill_int > 0.0 {
+        let hf = fill_dir.add(view_dir).normalize()
+        let ndoth_f = blender_blood.math3d.clamp_f64(n.dot(hf), 0.0, 1.0)
+        let r_f = blender_blood.math3d.clamp_f64(r + 0.12, 0.12, 1.0)
+        let a2_f = r_f * r_f * r_f * r_f
+        let denom_df = ndoth_f * ndoth_f * (a2_f - 1.0) + 1.0
+        let ggx_df = a2_f / (pi * denom_df * denom_df + 1.0e-7)
+        let fres_f = std.f64.pow(1.0 - ndotv, 5.0)
+        let spec_f = (ggx_df * g_v) * 0.25
+        let fi = fill_int * ndotl_f
+        out_r = out_r + fi * fill_rgb[0u64] * (base_rgb[0u64] * diff_scale + (f0_r + (1.0 - f0_r) * fres_f) * spec_f * 0.4)
+        out_g = out_g + fi * fill_rgb[1u64] * (base_rgb[1u64] * diff_scale + (f0_g + (1.0 - f0_g) * fres_f) * spec_f * 0.4)
+        out_b = out_b + fi * fill_rgb[2u64] * (base_rgb[2u64] * diff_scale + (f0_b + (1.0 - f0_b) * fres_f) * spec_f * 0.4)
+    }
+
+    // Image-based lighting (SH9 diffuse irradiance + rough-filtered specular reflection)
+    let fres_v = std.f64.pow(1.0 - ndotv, 5.0)
+    let f_env_r = f0_r + (std.f64.max(1.0 - r, f0_r) - f0_r) * fres_v
+    let f_env_g = f0_g + (std.f64.max(1.0 - r, f0_g) - f0_g) * fres_v
+    let f_env_b = f0_b + (std.f64.max(1.0 - r, f0_b) - f0_b) * fres_v
+    if !env.is_empty() && env_strength > 0.0 {
+        let (ir_r, ir_g, ir_b) = sh.eval(n)
+        let refl_dir = n.scale(2.0 * n.dot(view_dir)).sub(view_dir).normalize()
+        let (sr, sg, sb) = blender_blood.ibl.sample_dir_rough(env, refl_dir, r, env_rot_rad)
+        let kd = (1.0 - m) * env_strength
+        let ks = env_strength * (0.45 + 0.55 * (1.0 - r))
+        out_r = out_r + ir_r * base_rgb[0u64] * kd + sr * f_env_r * ks
+        out_g = out_g + ir_g * base_rgb[1u64] * kd + sg * f_env_g * ks
+        out_b = out_b + ir_b * base_rgb[2u64] * kd + sb * f_env_b * ks
+    } else {
+        let hemi = n.y * 0.5 + 0.5
+        out_r = out_r + blender_blood.math3d.lerp_f64(0.10, 0.22, hemi) * base_rgb[0u64] * (1.0 - 0.5 * m)
+        out_g = out_g + blender_blood.math3d.lerp_f64(0.10, 0.24, hemi) * base_rgb[1u64] * (1.0 - 0.5 * m)
+        out_b = out_b + blender_blood.math3d.lerp_f64(0.12, 0.29, hemi) * base_rgb[2u64] * (1.0 - 0.5 * m)
+    }
+
+    // Crisp Fresnel dual rim/kicker lights for hero silhouette separation
+    let rim_pow = std.f64.pow(1.0 - ndotv, 2.75)
+    if rim_int > 0.0 {
+        let rd1 = blender_blood.math3d.clamp_f64(n.dot(rim_dir) * 0.5 + 0.5, 0.0, 1.0)
+        let rw1 = rim_int * rim_pow * (0.25 + 0.75 * rd1 * rd1)
+        out_r = out_r + rw1 * rim_rgb[0u64] * (0.72 + 0.28 * f0_r)
+        out_g = out_g + rw1 * rim_rgb[1u64] * (0.72 + 0.28 * f0_g)
+        out_b = out_b + rw1 * rim_rgb[2u64] * (0.72 + 0.28 * f0_b)
+    }
+    if rim2_int > 0.0 {
+        let rd2 = blender_blood.math3d.clamp_f64(n.dot(rim2_dir) * 0.5 + 0.5, 0.0, 1.0)
+        let rw2 = rim2_int * rim_pow * (0.20 + 0.80 * rd2 * rd2)
+        out_r = out_r + rw2 * rim2_rgb[0u64] * (0.72 + 0.28 * f0_r)
+        out_g = out_g + rw2 * rim2_rgb[1u64] * (0.72 + 0.28 * f0_g)
+        out_b = out_b + rw2 * rim2_rgb[2u64] * (0.72 + 0.28 * f0_b)
+    }
+
+    // Optional physical Clearcoat dielectric GGX lobe (F0 = 0.04)
+    let cw = blender_blood.math3d.clamp_f64(coat_weight, 0.0, 1.0)
+    if cw > 0.001 {
+        let cr = blender_blood.math3d.clamp_f64(coat_roughness, 0.04, 1.0)
+        let ca2 = cr * cr * cr * cr
+        let fc = 0.04 + 0.96 * fres_v
+        let atten = 1.0 - cw * fc * 0.55
+        let ndoth_c = blender_blood.math3d.clamp_f64(n.dot(hk), 0.0, 1.0)
+        let denom_c = ndoth_c * ndoth_c * (ca2 - 1.0) + 1.0
+        let ggx_c = ca2 / (pi * denom_c * denom_c + 1.0e-7)
+        let coat_spec = cw * fc * ggx_c * ndotl_k * shadow_vis * key_int * 0.35
+        let coat_env: (f64, f64, f64) = if !env.is_empty() && env_strength > 0.0 {
+            let rdir = n.scale(2.0 * n.dot(view_dir)).sub(view_dir).normalize()
+            let (er, eg, eb) = blender_blood.ibl.sample_dir_rough(env, rdir, cr, env_rot_rad)
+            (er * cw * fc * env_strength * 0.65, eg * cw * fc * env_strength * 0.65, eb * cw * fc * env_strength * 0.65)
+        } else {
+            (0.0, 0.0, 0.0)
+        }
+        out_r = out_r * atten + coat_spec * key_rgb[0u64] + coat_env.0
+        out_g = out_g * atten + coat_spec * key_rgb[1u64] + coat_env.1
+        out_b = out_b * atten + coat_spec * key_rgb[2u64] + coat_env.2
+    }
+
+    (out_r + emissive[0u64], out_g + emissive[1u64], out_b + emissive[2u64])
+}
+
 // Fast 8-tap screen-space ambient occlusion pass over the depth buffer.
 priv fn apply_ssao(mut fb: Framebuffer) {
     let w = fb.width.to_i64()
@@ -851,6 +992,9 @@ pub struct RenderMaterial {
     pub roughness: f64,
     pub emissive: [f64; 3],
     pub tex_idx: i64, // -1 if untextured, else index into RenderScene.textures
+    pub coat_weight: f64,
+    pub coat_roughness: f64,
+    pub alpha: f64,
 }
 
 pub fn RenderMaterial.default_named(name: str) -> RenderMaterial {
@@ -861,6 +1005,9 @@ pub fn RenderMaterial.default_named(name: str) -> RenderMaterial {
         roughness: 0.48,
         emissive: [0.0, 0.0, 0.0],
         tex_idx: -1i64,
+        coat_weight: 0.0,
+        coat_roughness: 0.12,
+        alpha: 1.0,
     }
 }
 
@@ -911,6 +1058,9 @@ pub fn RenderScene.from_mesh(m: blender_blood.mesh.Mesh) -> RenderScene {
             roughness: mat.roughness,
             emissive: mat.emissive,
             tex_idx: -1i64,
+            coat_weight: 0.0,
+            coat_roughness: 0.12,
+            alpha: mat.base_color[3u64],
         })
     }
     sc

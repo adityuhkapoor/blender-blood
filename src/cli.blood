@@ -95,6 +95,7 @@ pub fn is_native_subcmd(arg: str) -> bool {
         || arg == "render"
         || arg == "mt-render"
         || arg == "gpu-info"
+        || arg == "card"
         || arg == "turntable"
         || arg == "build"
         || arg == "shots"
@@ -226,7 +227,7 @@ pub fn load_mesh_file(path: str) -> blender_blood.mesh.Mesh needs { std.sys.Fs, 
     m
 }
 
-priv fn write_out_checked(data: [u8]) -> bool needs { std.sys.Stdio } {
+pub fn write_out_checked(data: [u8]) -> bool needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out(data)?
         true
@@ -380,7 +381,9 @@ pub fn help_text() -> str {
     s.push("  blender-blood lod       <in> <out_prefix> --lods 0.5,0.25,0.1 [--format glb|obj|stl|ply]\n")
     s.push("                                                                Batch multi-LOD QEM generation\n")
     s.push("  blender-blood render    <in> <out.png> [options]              Headless PBR + shadow + SSAO/rim-light PNG render\n")
-    s.push("                          [--width W] [--height H] [--angle DEG] [--elevation DEG] [--bg RRGGBB] [--anim NAME] [--frame F] [--no-shadows] [--no-ssao]\n")
+    s.push("                          [--width W] [--height H] [--angle DEG] [--elevation DEG] [--bg RRGGBB] [--preset studio|...] [--hdr env.hdr] [--transparent] [--anim NAME] [--frame F]\n")
+    s.push("  blender-blood card      <in> <out.png|out_dir> [options]      Studio card with HDRI/IBL, 3pt+rim rig, atmospheric backdrop, reflective floor & batch --sizes\n")
+    s.push("                          [--preset studio|dramatic|warm|cool|cyber|rim|neutral] [--hdr env.hdr] [--sizes hero,shop,square] [--transparent] [--backdrop atmosphere|gradient|solid]\n")
     s.push("  blender-blood mt-render <in> <out.png> [options]              Multi-threaded BVH path trace (pthreads/Win32 + optional CUDA)\n")
     s.push("                          [--width W] [--height H] [--samples S] [--bounces B] [--threads N] [--gpu auto|cpu|cuda|vulkan] [--no-floor] [--no-denoise] [--transparent] [--timing]\n")
     s.push("  blender-blood gpu-info  [--json]                              Probe CPU thread backend and CUDA/Vulkan GPU compute devices\n")
@@ -952,6 +955,9 @@ pub fn run_render_or_turntable(args: Vec<str>, is_turntable: bool) -> i32 needs 
     let anim_name = ""
     let has_frame = false
     let frame_val = 0.0
+    let preset = ""
+    let hdr_path = ""
+    let transparent = false
 
     let i: u64 = 1u64
     while i < args.len() {
@@ -1011,6 +1017,17 @@ pub fn run_render_or_turntable(args: Vec<str>, is_turntable: bool) -> i32 needs 
             i = i + 2u64
             continue
         }
+        if a == "--preset" && i + 1u64 < args.len() {
+            preset = to_ascii_lower(args[i + 1u64])
+            i = i + 2u64
+            continue
+        }
+        if a == "--hdr" && i + 1u64 < args.len() {
+            hdr_path = args[i + 1u64].clone()
+            i = i + 2u64
+            continue
+        }
+        if a == "--transparent" { transparent = true; i = i + 1u64; continue }
         if a == "--no-shadows" { opts.enable_shadows = false; i = i + 1u64; continue }
         if a == "--no-ssao" { opts.enable_ssao = false; i = i + 1u64; continue }
         if a == "--no-ground" { opts.enable_ground = false; i = i + 1u64; continue }
@@ -1033,7 +1050,41 @@ pub fn run_render_or_turntable(args: Vec<str>, is_turntable: bool) -> i32 needs 
     let bg_t: [u8; 3] = if opts.bg_rgb is .Some(rgb) { rgb } else { [28u8, 32u8, 42u8] }
     let bg_b: [u8; 3] = if opts.bg_rgb is .Some(rgb) { rgb } else { [14u8, 16u8, 22u8] }
 
-    let fb = if is_turntable {
+    let fb = if !is_turntable && (!preset.is_empty() || !hdr_path.is_empty() || transparent) {
+        let p_name = if preset.is_empty() { "studio" } else { preset }
+        let copts = blender_blood.card.CardOptions.from_preset(p_name)
+        copts.azimuth_deg = opts.azimuth_deg
+        copts.elevation_deg = opts.elevation_deg
+        copts.fov_deg = opts.fov_deg
+        copts.enable_shadows = opts.enable_shadows
+        copts.enable_ssao = opts.enable_ssao
+        copts.enable_floor = opts.enable_ground
+        if opts.bg_rgb is .Some(rgb) {
+            copts.bg_top = rgb
+            copts.bg_bot = rgb
+            copts.backdrop_mode = "solid"
+        }
+        if transparent {
+            copts.transparent = true
+            copts.backdrop_mode = "transparent"
+        }
+        let env = if !hdr_path.is_empty() {
+            let h_opt: Option<blender_blood.ibl.HdrImage> = try {
+                Option.Some(blender_blood.ibl.load_hdr_file(hdr_path)?)
+            } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+            }
+            let .Some(loaded_hdr) = h_opt else {
+                std.sys.Stdio.eprintln("blender-blood render: failed to load .hdr environment: $hdr_path")
+                return 1i32
+            }
+            move loaded_hdr
+        } else {
+            blender_blood.ibl.generate_studio_hdr(p_name, 256u32, 128u32)
+        }
+        let sh = blender_blood.ibl.bake_sh9(env)
+        blender_blood.card.render_card_scene(scene, env, sh, copts, opts.width, opts.height)
+    } else if is_turntable {
         let angles = Vec.new<f64>()
         if !angles_str.is_empty() {
             for tok in angles_str.split(",") {
