@@ -70,6 +70,8 @@ priv fn dispatch(mut args: Vec<str>) -> i32
             let cmd = args[0u64]
             if cmd == "inspect" || cmd == "audit" {
                 blender_blood.cli.run_inspect_or_audit(args)
+            } else if cmd == "blend-audit" {
+                blender_blood.cli.run_blend_audit(args)
             } else if cmd == "convert" {
                 blender_blood.cli.run_convert(args)
             } else if cmd == "decimate" {

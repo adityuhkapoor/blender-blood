@@ -635,3 +635,1406 @@ pub fn format_blend_report_json(r: BlendReport) -> str {
     out.push_str("}\n")
     try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
 }
+
+// ============================================================================
+// Full .blend Scene & Geometry Decoder (Blender 2.8–4.x CustomData & 5.x AttributeStorage)
+// ============================================================================
+
+@derive(Show)
+pub struct BlendImage {
+    pub name: str,
+    pub packed_bytes: Vec<u8>,
+}
+
+@derive(Show)
+pub struct BlendMaterial {
+    pub name: str,
+    pub base_color: [f64; 4],
+    pub metallic: f64,
+    pub roughness: f64,
+    pub emissive: [f64; 3],
+    pub emission_strength: f64,
+    pub base_color_image_name: str,
+}
+
+@derive(Show)
+pub struct BlendMesh {
+    pub name: str,
+    pub positions: Vec<blender_blood.math3d.Vec3>,
+    pub indices: Vec<u32>,
+    pub corner_normals: Vec<blender_blood.math3d.Vec3>,
+    pub corner_uvs: Vec<blender_blood.math3d.Vec2>,
+    pub uv_layer_name: str,
+    pub tri_materials: Vec<i32>,
+    pub material_names: Vec<str>,
+    pub has_custom_normals: bool,
+    pub custom_normal_count: u64,
+    pub raw_vert_count: u64,
+    pub raw_face_count: u64,
+    pub sharp_face_count: u64,
+    pub sharp_edge_count: u64,
+    pub nonfinite_vertices: u64,
+    pub nan_vertices: u64,
+    pub tri_sharp_face: Vec<bool>,
+}
+
+@derive(Show)
+pub struct BlendObject {
+    pub name: str,
+    pub obj_type: i32,
+    pub parent_name: str,
+    pub mesh_name: str,
+    pub loc: blender_blood.math3d.Vec3,
+    pub rot: blender_blood.math3d.Vec3,
+    pub quat: blender_blood.math3d.Quat,
+    pub rot_mode: i32,
+    pub scale: blender_blood.math3d.Vec3,
+    pub local_mat: blender_blood.math3d.Mat4,
+    pub world_mat: blender_blood.math3d.Mat4,
+    pub hide_render: bool,
+    pub material_slots: Vec<str>,
+    pub props: Map<str, str>,
+}
+
+@derive(Show)
+pub struct BlendCamera {
+    pub name: str,
+    pub world_mat: blender_blood.math3d.Mat4,
+    pub loc: blender_blood.math3d.Vec3,
+    pub rot: blender_blood.math3d.Vec3,
+    pub is_ortho: bool,
+    pub lens: f64,
+    pub sensor_x: f64,
+    pub sensor_y: f64,
+    pub ortho_scale: f64,
+}
+
+@derive(Show)
+pub struct BlendLight {
+    pub name: str,
+    pub world_mat: blender_blood.math3d.Mat4,
+    pub loc: blender_blood.math3d.Vec3,
+    pub rot: blender_blood.math3d.Vec3,
+    pub light_type: i32,
+    pub color: [f64; 3],
+    pub energy: f64,
+}
+
+@derive(Show)
+pub struct BlendScene {
+    pub blender_version: str,
+    pub compression: str,
+    pub objects: Vec<BlendObject>,
+    pub meshes: Vec<BlendMesh>,
+    pub materials: Vec<BlendMaterial>,
+    pub images: Vec<BlendImage>,
+    pub cameras: Vec<BlendCamera>,
+    pub lights: Vec<BlendLight>,
+    pub mesh_index: Map<str, u64>,
+    pub material_index: Map<str, u64>,
+    pub image_index: Map<str, u64>,
+    pub object_index: Map<str, u64>,
+}
+
+pub fn zup_to_yup(v: blender_blood.math3d.Vec3) -> blender_blood.math3d.Vec3 {
+    // Helper kept pub for scene renderers/exporters; also wired through blend_mesh_to_mesh.
+    blender_blood.math3d.Vec3.new(v.x, v.z, -v.y)
+}
+
+pub fn BlendScene.find_mesh(s: BlendScene, name: str) -> Option<u64> {
+    s.mesh_index.lookup(name)
+}
+
+pub fn BlendScene.find_material(s: BlendScene, name: str) -> Option<u64> {
+    s.material_index.lookup(name)
+}
+
+pub fn BlendScene.find_image(s: BlendScene, name: str) -> Option<u64> {
+    s.image_index.lookup(name)
+}
+
+pub fn BlendScene.find_object(s: BlendScene, name: str) -> Option<u64> {
+    s.object_index.lookup(name)
+}
+
+priv fn read_ptr_e(d: [u8], at: u64, ptr_size: u64, be: bool) -> u64 {
+    if ptr_size == 8u64 {
+        read_u64_e(d, at, be)
+    } else {
+        read_u32_e(d, at, be).to_u64()
+    }
+}
+
+priv fn read_u64_e(d: [u8], at: u64, be: bool) -> u64 {
+    if be { blender_blood.math3d.read_u64_be(d, at) } else { blender_blood.math3d.read_u64_le(d, at) }
+}
+
+priv fn read_i16_e(d: [u8], at: u64, be: bool) -> i16 {
+    read_u16_e(d, at, be).to_i16()
+}
+
+priv fn read_f32_e(d: [u8], at: u64, be: bool) -> f64 {
+    if be { blender_blood.math3d.read_f32_be(d, at) } else { blender_blood.math3d.read_f32_le(d, at) }
+}
+
+@derive(Copy)
+priv struct RawBlock {
+    code_is_data: bool,
+    sdna_nr: i32,
+    old_ptr: u64,
+    payload_start: u64,
+    payload_len: u64,
+    nr: u64,
+}
+
+priv struct BlockTable {
+    blocks: Vec<RawBlock>,
+    codes: Vec<str>,
+    data_end: Vec<u64>,
+    id_by_ptr: Map<u64, u64>,
+}
+
+priv fn build_local_map(bt: BlockTable, owner_idx: u64) -> Map<u64, u64> {
+    let m = Map.new<u64, u64>()
+    let j = owner_idx + 1u64
+    let end = bt.data_end[owner_idx]
+    while j < end {
+        let p = bt.blocks[j].old_ptr
+        if p != 0u64 {
+            m.insert(p, j)
+        }
+        j = j + 1u64
+    }
+    m
+}
+
+priv fn lookup_local(local_map: Map<u64, u64>, ptr: u64) -> Option<u64> {
+    if ptr == 0u64 { return .None }
+    local_map.lookup(ptr)
+}
+
+priv fn lookup_id(bt: BlockTable, ptr: u64) -> Option<u64> {
+    if ptr == 0u64 { return .None }
+    bt.id_by_ptr.lookup(ptr)
+}
+
+priv fn find_sdna_nested_offset(sdna: SdnaInfo, struct_name: str, field_name: str) -> Option<u64> {
+    find_sdna_field_offset(sdna, struct_name, field_name)
+}
+
+priv fn read_block_id_name(data: [u8], blk: RawBlock, id_name_off: u64) -> str {
+    if id_name_off + 2u64 >= blk.payload_len { return "" }
+    let max_l = if blk.payload_len - id_name_off < 258u64 { blk.payload_len - id_name_off } else { 258u64 }
+    strip_id_prefix(read_cstr_at(data, blk.payload_start + id_name_off, max_l))
+}
+
+priv fn mat4_from_blender_euler_xyz(loc: blender_blood.math3d.Vec3, rot: blender_blood.math3d.Vec3, scale: blender_blood.math3d.Vec3) -> blender_blood.math3d.Mat4 {
+    let cx = std.f64.cos(rot.x); let sx = std.f64.sin(rot.x)
+    let cy = std.f64.cos(rot.y); let sy = std.f64.sin(rot.y)
+    let cz = std.f64.cos(rot.z); let sz = std.f64.sin(rot.z)
+    // Blender XYZ Euler: R = Rz * Ry * Rx (column-major)
+    let m00 = cz * cy * scale.x
+    let m01 = sz * cy * scale.x
+    let m02 = -sy * scale.x
+    let m10 = (cz * sy * sx - sz * cx) * scale.y
+    let m11 = (sz * sy * sx + cz * cx) * scale.y
+    let m12 = cy * sx * scale.y
+    let m20 = (cz * sy * cx + sz * sx) * scale.z
+    let m21 = (sz * sy * cx - cz * sx) * scale.z
+    let m22 = cy * cx * scale.z
+    blender_blood.math3d.Mat4 {
+        m: [
+            m00, m01, m02, 0.0,
+            m10, m11, m12, 0.0,
+            m20, m21, m22, 0.0,
+            loc.x, loc.y, loc.z, 1.0,
+        ],
+    }
+}
+
+priv fn clone_mat4(mat: blender_blood.math3d.Mat4) -> blender_blood.math3d.Mat4 {
+    blender_blood.math3d.Mat4 { m: mat.m }
+}
+
+priv fn read_mat4_f32_colmajor(data: [u8], at: u64, be: bool) -> blender_blood.math3d.Mat4 {
+    let arr: [f64; 16] = [0.0; 16]
+    let k: u64 = 0u64
+    while k < 16u64 {
+        arr[k] = read_f32_e(data, at + k * 4u64, be)
+        k = k + 1u64
+    }
+    blender_blood.math3d.Mat4 { m: arr }
+}
+
+priv fn read_object_props(
+    data: [u8],
+    bt: BlockTable,
+    local_map: Map<u64, u64>,
+    ob_blk: RawBlock,
+    id_props_off: Option<u64>,
+    ptr_size: u64,
+    be: bool,
+    sdna: SdnaInfo,
+) -> Map<str, str> {
+    let props = Map.new<str, str>()
+    let .Some(poff) = id_props_off else { return props }
+    if poff + ptr_size > ob_blk.payload_len { return props }
+    let root_ptr = read_ptr_e(data, ob_blk.payload_start + poff, ptr_size, be)
+    let .Some(ridx) = lookup_local(local_map, root_ptr) else { return props }
+    let rblk = bt.blocks[ridx]
+    let idp_type_off = find_sdna_field_offset(sdna, "IDProperty", "type") ?? 16u64
+    let idp_name_off = find_sdna_field_offset(sdna, "IDProperty", "name") ?? 20u64
+    let idp_data_off = find_sdna_field_offset(sdna, "IDProperty", "data") ?? 88u64
+    let idpd_group_off = find_sdna_field_offset(sdna, "IDPropertyData", "group") ?? 8u64
+    let idpd_val_off = find_sdna_field_offset(sdna, "IDPropertyData", "val") ?? 32u64
+    let grp_first_off = idp_data_off + idpd_group_off
+    if grp_first_off + ptr_size > rblk.payload_len { return props }
+    let cur_ptr = read_ptr_e(data, rblk.payload_start + grp_first_off, ptr_size, be)
+    let guard: u64 = 0u64
+    while cur_ptr != 0u64 && guard < 256u64 {
+        let .Some(cidx) = lookup_local(local_map, cur_ptr) else { break }
+        let cblk = bt.blocks[cidx]
+        if cblk.payload_len < idp_data_off + 8u64 { break }
+        let ptype = data[cblk.payload_start + idp_type_off]
+        let pname = read_cstr_at(data, cblk.payload_start + idp_name_off, 64u64)
+        if ptype == 0u8 {
+            // IDP_STRING
+            let sptr = read_ptr_e(data, cblk.payload_start + idp_data_off, ptr_size, be)
+            if lookup_local(local_map, sptr) is .Some(sidx) {
+                let sblk = bt.blocks[sidx]
+                props.insert(pname, read_cstr_at(data, sblk.payload_start, sblk.payload_len))
+            }
+        } else if ptype == 1u8 && idp_data_off + idpd_val_off + 4u64 <= cblk.payload_len {
+            // IDP_INT
+            let iv = read_i32_e(data, cblk.payload_start + idp_data_off + idpd_val_off, be)
+            props.insert(pname, "$iv")
+        }
+        cur_ptr = read_ptr_e(data, cblk.payload_start, ptr_size, be)
+        guard = guard + 1u64
+    }
+    props
+}
+
+priv fn extract_packed_image(
+    data: [u8],
+    bt: BlockTable,
+    im_idx: u64,
+    id_name_off: u64,
+    pf_off: Option<u64>,
+    pfs_off: Option<u64>,
+    pf_size_off: u64,
+    pf_data_off: u64,
+    ipf_pf_off: u64,
+    ptr_size: u64,
+    be: bool,
+) -> BlendImage {
+    let im_blk = bt.blocks[im_idx]
+    let name = read_block_id_name(data, im_blk, id_name_off)
+    let local_map = build_local_map(bt, im_idx)
+    let packed = Vec.new<u8>()
+
+    // 1. Direct Image.packedfile pointer
+    if pf_off is .Some(off) {
+        if off + ptr_size <= im_blk.payload_len {
+            let pptr = read_ptr_e(data, im_blk.payload_start + off, ptr_size, be)
+            if lookup_local(local_map, pptr) is .Some(pidx) {
+                let pblk = bt.blocks[pidx]
+                if pf_data_off + ptr_size <= pblk.payload_len {
+                    let sz = read_i32_e(data, pblk.payload_start + pf_size_off, be)
+                    let dptr = read_ptr_e(data, pblk.payload_start + pf_data_off, ptr_size, be)
+                    if sz > 0i32 && lookup_local(local_map, dptr) is .Some(didx) {
+                        let dblk = bt.blocks[didx]
+                        let take = if sz.to_u64() < dblk.payload_len { sz.to_u64() } else { dblk.payload_len }
+                        let out = std.bytes.Bytes.with_capacity(take)
+                        out.push_bytes(data[dblk.payload_start..(dblk.payload_start + take)])
+                        packed = out.into_vec()
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: Image.packedfiles ListBase of ImagePackedFile
+    if packed.is_empty() && pfs_off is .Some(off) {
+        if off + ptr_size <= im_blk.payload_len {
+            let ipf_ptr = read_ptr_e(data, im_blk.payload_start + off, ptr_size, be)
+            if lookup_local(local_map, ipf_ptr) is .Some(iidx) {
+                let iblk = bt.blocks[iidx]
+                if ipf_pf_off + ptr_size <= iblk.payload_len {
+                    let pptr = read_ptr_e(data, iblk.payload_start + ipf_pf_off, ptr_size, be)
+                    if lookup_local(local_map, pptr) is .Some(pidx) {
+                        let pblk = bt.blocks[pidx]
+                        if pf_data_off + ptr_size <= pblk.payload_len {
+                            let sz = read_i32_e(data, pblk.payload_start + pf_size_off, be)
+                            let dptr = read_ptr_e(data, pblk.payload_start + pf_data_off, ptr_size, be)
+                            if sz > 0i32 && lookup_local(local_map, dptr) is .Some(didx) {
+                                let dblk = bt.blocks[didx]
+                                let take = if sz.to_u64() < dblk.payload_len { sz.to_u64() } else { dblk.payload_len }
+                                let out = std.bytes.Bytes.with_capacity(take)
+                                out.push_bytes(data[dblk.payload_start..(dblk.payload_start + take)])
+                                packed = out.into_vec()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    BlendImage { name, packed_bytes: packed }
+}
+
+priv fn extract_material(
+    data: [u8],
+    bt: BlockTable,
+    ma_idx: u64,
+    sdna: SdnaInfo,
+    id_name_off: u64,
+    ptr_size: u64,
+    be: bool,
+) -> BlendMaterial {
+    let ma_blk = bt.blocks[ma_idx]
+    let name = read_block_id_name(data, ma_blk, id_name_off)
+    let r = if find_sdna_field_offset(sdna, "Material", "r") is .Some(o) { read_f32_e(data, ma_blk.payload_start + o, be) } else { 0.8 }
+    let g = if find_sdna_field_offset(sdna, "Material", "g") is .Some(o) { read_f32_e(data, ma_blk.payload_start + o, be) } else { 0.8 }
+    let b = if find_sdna_field_offset(sdna, "Material", "b") is .Some(o) { read_f32_e(data, ma_blk.payload_start + o, be) } else { 0.8 }
+    let metallic = if find_sdna_field_offset(sdna, "Material", "metallic") is .Some(o) { read_f32_e(data, ma_blk.payload_start + o, be) } else { 0.0 }
+    let roughness = if find_sdna_field_offset(sdna, "Material", "roughness") is .Some(o) { read_f32_e(data, ma_blk.payload_start + o, be) } else { 0.5 }
+    let emissive: [f64; 3] = [0.0, 0.0, 0.0]
+    let emission_strength = 0.0
+    let base_color: [f64; 4] = [r, g, b, 1.0]
+    let base_color_image_name = ""
+
+    let nt_off_opt = find_sdna_field_offset(sdna, "Material", "nodetree")
+    if nt_off_opt is .Some(nt_off) {
+        if nt_off + ptr_size <= ma_blk.payload_len {
+            let local_map = build_local_map(bt, ma_idx)
+            let nt_ptr = read_ptr_e(data, ma_blk.payload_start + nt_off, ptr_size, be)
+            if lookup_local(local_map, nt_ptr) is .Some(nt_idx) {
+                let nt_blk = bt.blocks[nt_idx]
+                let nodes_off = find_sdna_field_offset(sdna, "bNodeTree", "nodes") ?? 528u64
+                let links_off = find_sdna_field_offset(sdna, "bNodeTree", "links") ?? 544u64
+                let n_inputs_off = find_sdna_field_offset(sdna, "bNode", "inputs") ?? 16u64
+                let n_idname_off = find_sdna_field_offset(sdna, "bNode", "idname") ?? 120u64
+                let n_id_off = find_sdna_field_offset(sdna, "bNode", "id") ?? 216u64
+                let s_name_off = find_sdna_field_offset(sdna, "bNodeSocket", "name") ?? 88u64
+                let s_def_off = find_sdna_field_offset(sdna, "bNodeSocket", "default_value") ?? 240u64
+                let l_from_off = find_sdna_field_offset(sdna, "bNodeLink", "fromnode") ?? 16u64
+                let l_to_off = find_sdna_field_offset(sdna, "bNodeLink", "tonode") ?? 24u64
+                let l_tosock_off = find_sdna_field_offset(sdna, "bNodeLink", "tosock") ?? 40u64
+
+                // Walk nodes to read Principled BSDF defaults and collect any fallback TexImage
+                let fallback_tex = ""
+                if nodes_off + ptr_size <= nt_blk.payload_len {
+                    let nptr = read_ptr_e(data, nt_blk.payload_start + nodes_off, ptr_size, be)
+                    let guard: u64 = 0u64
+                    while nptr != 0u64 && guard < 256u64 {
+                        let .Some(nidx) = lookup_local(local_map, nptr) else { break }
+                        let nblk = bt.blocks[nidx]
+                        if n_idname_off + 64u64 <= nblk.payload_len {
+                            let idn = read_cstr_at(data, nblk.payload_start + n_idname_off, 64u64)
+                            if idn == "ShaderNodeTexImage" && n_id_off + ptr_size <= nblk.payload_len {
+                                let im_ptr = read_ptr_e(data, nblk.payload_start + n_id_off, ptr_size, be)
+                                if lookup_id(bt, im_ptr) is .Some(im_idx) {
+                                    let tn = read_block_id_name(data, bt.blocks[im_idx], id_name_off)
+                                    if fallback_tex.is_empty() && !tn.is_empty() {
+                                        fallback_tex = tn
+                                    }
+                                }
+                            } else if idn == "ShaderNodeBsdfPrincipled" && n_inputs_off + ptr_size <= nblk.payload_len {
+                                let sptr = read_ptr_e(data, nblk.payload_start + n_inputs_off, ptr_size, be)
+                                let sguard: u64 = 0u64
+                                while sptr != 0u64 && sguard < 128u64 {
+                                    let .Some(sidx) = lookup_local(local_map, sptr) else { break }
+                                    let sblk = bt.blocks[sidx]
+                                    if s_def_off + ptr_size <= sblk.payload_len {
+                                        let sn = read_cstr_at(data, sblk.payload_start + s_name_off, 64u64)
+                                        let dvptr = read_ptr_e(data, sblk.payload_start + s_def_off, ptr_size, be)
+                                        if lookup_local(local_map, dvptr) is .Some(dvidx) {
+                                            let dvblk = bt.blocks[dvidx]
+                                            if sn == "Base Color" && dvblk.payload_len >= 16u64 {
+                                                base_color = [
+                                                    read_f32_e(data, dvblk.payload_start, be),
+                                                    read_f32_e(data, dvblk.payload_start + 4u64, be),
+                                                    read_f32_e(data, dvblk.payload_start + 8u64, be),
+                                                    read_f32_e(data, dvblk.payload_start + 12u64, be),
+                                                ]
+                                            } else if sn == "Metallic" && dvblk.payload_len >= 8u64 {
+                                                metallic = read_f32_e(data, dvblk.payload_start + 4u64, be)
+                                            } else if sn == "Roughness" && dvblk.payload_len >= 8u64 {
+                                                roughness = read_f32_e(data, dvblk.payload_start + 4u64, be)
+                                            } else if sn == "Emission Color" && dvblk.payload_len >= 12u64 {
+                                                emissive = [
+                                                    read_f32_e(data, dvblk.payload_start, be),
+                                                    read_f32_e(data, dvblk.payload_start + 4u64, be),
+                                                    read_f32_e(data, dvblk.payload_start + 8u64, be),
+                                                ]
+                                            } else if sn == "Emission Strength" && dvblk.payload_len >= 8u64 {
+                                                emission_strength = read_f32_e(data, dvblk.payload_start + 4u64, be)
+                                            }
+                                        }
+                                    }
+                                    sptr = read_ptr_e(data, sblk.payload_start, ptr_size, be)
+                                    sguard = sguard + 1u64
+                                }
+                            }
+                        }
+                        nptr = read_ptr_e(data, nblk.payload_start, ptr_size, be)
+                        guard = guard + 1u64
+                    }
+                }
+
+                // Walk links to find exact TexImage -> Principled BSDF "Base Color" link
+                if links_off + ptr_size <= nt_blk.payload_len {
+                    let lptr = read_ptr_e(data, nt_blk.payload_start + links_off, ptr_size, be)
+                    let lguard: u64 = 0u64
+                    while lptr != 0u64 && lguard < 256u64 {
+                        let .Some(lidx) = lookup_local(local_map, lptr) else { break }
+                        let lblk = bt.blocks[lidx]
+                        if l_tosock_off + ptr_size <= lblk.payload_len {
+                            let fnptr = read_ptr_e(data, lblk.payload_start + l_from_off, ptr_size, be)
+                            let tnptr = read_ptr_e(data, lblk.payload_start + l_to_off, ptr_size, be)
+                            let tsptr = read_ptr_e(data, lblk.payload_start + l_tosock_off, ptr_size, be)
+                            if lookup_local(local_map, fnptr) is .Some(fni)
+                                && lookup_local(local_map, tnptr) is .Some(tni)
+                                && lookup_local(local_map, tsptr) is .Some(tsi)
+                            {
+                                let fn_id = read_cstr_at(data, bt.blocks[fni].payload_start + n_idname_off, 64u64)
+                                let tn_id = read_cstr_at(data, bt.blocks[tni].payload_start + n_idname_off, 64u64)
+                                let ts_name = read_cstr_at(data, bt.blocks[tsi].payload_start + s_name_off, 64u64)
+                                if fn_id == "ShaderNodeTexImage" && tn_id == "ShaderNodeBsdfPrincipled" && ts_name == "Base Color" {
+                                    let im_ptr = read_ptr_e(data, bt.blocks[fni].payload_start + n_id_off, ptr_size, be)
+                                    if lookup_id(bt, im_ptr) is .Some(im_idx) {
+                                        base_color_image_name = read_block_id_name(data, bt.blocks[im_idx], id_name_off)
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        lptr = read_ptr_e(data, lblk.payload_start, ptr_size, be)
+                        lguard = lguard + 1u64
+                    }
+                }
+                if base_color_image_name.is_empty() && !fallback_tex.is_empty() {
+                    base_color_image_name = fallback_tex
+                }
+            }
+        }
+    }
+
+    BlendMaterial {
+        name,
+        base_color,
+        metallic,
+        roughness,
+        emissive,
+        emission_strength,
+        base_color_image_name,
+    }
+}
+
+@derive(Copy)
+priv struct SliceRef {
+    start: u64,
+    len: u64,
+    valid: bool,
+}
+
+priv fn invalid_slice() -> SliceRef {
+    SliceRef { start: 0u64, len: 0u64, valid: false }
+}
+
+priv fn slice_from_block(blk: RawBlock) -> SliceRef {
+    SliceRef { start: blk.payload_start, len: blk.payload_len, valid: true }
+}
+
+priv fn clamp_unit(x: f64) -> f64 {
+    blender_blood.math3d.clamp_f64(x, -1.0, 1.0)
+}
+
+priv fn undirected_edge_u64(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a.to_u64() } else { b.to_u64() }
+    let hi = if a < b { b.to_u64() } else { a.to_u64() }
+    (lo << 32u64) | hi
+}
+
+priv fn extract_mesh(
+    data: [u8],
+    bt: BlockTable,
+    me_idx: u64,
+    sdna: SdnaInfo,
+    id_name_off: u64,
+    ptr_size: u64,
+    be: bool,
+) -> BlendMesh {
+    let me_blk = bt.blocks[me_idx]
+    let name = read_block_id_name(data, me_blk, id_name_off)
+    let local_map = build_local_map(bt, me_idx)
+
+    let v_off = find_sdna_field_offset(sdna, "Mesh", "verts_num") ?? (find_sdna_field_offset(sdna, "Mesh", "totvert") ?? 432u64)
+    let e_off = find_sdna_field_offset(sdna, "Mesh", "edges_num") ?? (find_sdna_field_offset(sdna, "Mesh", "totedge") ?? 436u64)
+    let f_off = find_sdna_field_offset(sdna, "Mesh", "faces_num") ?? (find_sdna_field_offset(sdna, "Mesh", "totpoly") ?? 440u64)
+    let l_off = find_sdna_field_offset(sdna, "Mesh", "corners_num") ?? (find_sdna_field_offset(sdna, "Mesh", "totloop") ?? 444u64)
+    let po_off = find_sdna_field_offset(sdna, "Mesh", "face_offset_indices")
+    if po_off.is_none() {
+        po_off = find_sdna_field_offset(sdna, "Mesh", "poly_offset_indices")
+    }
+    let mat_off = find_sdna_field_offset(sdna, "Mesh", "mat")
+    let totcol_off = find_sdna_field_offset(sdna, "Mesh", "totcol")
+    let as_off = find_sdna_field_offset(sdna, "Mesh", "attribute_storage")
+
+    let verts_num = if v_off + 4u64 <= me_blk.payload_len { read_i32_e(data, me_blk.payload_start + v_off, be).to_u64() } else { 0u64 }
+    let edges_num = if e_off + 4u64 <= me_blk.payload_len { read_i32_e(data, me_blk.payload_start + e_off, be).to_u64() } else { 0u64 }
+    let faces_num = if f_off + 4u64 <= me_blk.payload_len { read_i32_e(data, me_blk.payload_start + f_off, be).to_u64() } else { 0u64 }
+    let loops_num = if l_off + 4u64 <= me_blk.payload_len { read_i32_e(data, me_blk.payload_start + l_off, be).to_u64() } else { 0u64 }
+
+    // Material slot names
+    let material_names = Vec.new<str>()
+    if mat_off is .Some(mo) && totcol_off is .Some(to) {
+        if mo + ptr_size <= me_blk.payload_len && to + 2u64 <= me_blk.payload_len {
+            let totcol = read_i16_e(data, me_blk.payload_start + to, be)
+            let mptr = read_ptr_e(data, me_blk.payload_start + mo, ptr_size, be)
+            if totcol > 0i16 && lookup_local(local_map, mptr) is .Some(midx) {
+                let mblk = bt.blocks[midx]
+                let mi: u64 = 0u64
+                while mi < totcol.to_u64() && (mi + 1u64) * ptr_size <= mblk.payload_len {
+                    let slot_ptr = read_ptr_e(data, mblk.payload_start + mi * ptr_size, ptr_size, be)
+                    if lookup_id(bt, slot_ptr) is .Some(ma_i) {
+                        material_names.push(read_block_id_name(data, bt.blocks[ma_i], id_name_off))
+                    } else {
+                        material_names.push("")
+                    }
+                    mi = mi + 1u64
+                }
+            }
+        }
+    }
+
+    let pos_slice = invalid_slice()
+    let edge_verts_slice = invalid_slice()
+    let corner_vert_slice = invalid_slice()
+    let mat_idx_slice = invalid_slice()
+    let sharp_edge_slice = invalid_slice()
+    let sharp_face_slice = invalid_slice()
+    let custom_norm_slice = invalid_slice()
+    let uv_slice = invalid_slice()
+    let uv_layer_name = ""
+
+    // 1. Blender 5.0+ AttributeStorage
+    if as_off is .Some(ao) && ao + ptr_size + 4u64 <= me_blk.payload_len {
+        let arr_ptr = read_ptr_e(data, me_blk.payload_start + ao, ptr_size, be)
+        let arr_num = read_i32_e(data, me_blk.payload_start + ao + ptr_size, be)
+        if arr_num > 0i32 && lookup_local(local_map, arr_ptr) is .Some(ab_idx) {
+            let ab_blk = bt.blocks[ab_idx]
+            let stride = ptr_size * 2u64 + 8u64 // Attribute { char* name; short dt; i8 dom; i8 st; pad[4]; void* data }
+            let ai: u64 = 0u64
+            while ai < arr_num.to_u64() && (ai + 1u64) * stride <= ab_blk.payload_len {
+                let rec = ab_blk.payload_start + ai * stride
+                let nptr = read_ptr_e(data, rec, ptr_size, be)
+                let dt = read_i16_e(data, rec + ptr_size, be)
+                let dom = data[rec + ptr_size + 2u64]
+                let st = data[rec + ptr_size + 3u64]
+                let dptr = read_ptr_e(data, rec + ptr_size + 8u64, ptr_size, be)
+                if st == 0u8 && lookup_local(local_map, nptr) is .Some(nidx) && lookup_local(local_map, dptr) is .Some(didx) {
+                    let aname = read_cstr_at(data, bt.blocks[nidx].payload_start, bt.blocks[nidx].payload_len)
+                    let aa_blk = bt.blocks[didx]
+                    if aa_blk.payload_len >= ptr_size {
+                        let p_ptr = read_ptr_e(data, aa_blk.payload_start, ptr_size, be)
+                        if lookup_local(local_map, p_ptr) is .Some(pidx) {
+                            let sl = slice_from_block(bt.blocks[pidx])
+                            if aname == "position" && dt == 7i16 && dom == 0u8 { pos_slice = sl }
+                            else if aname == ".edge_verts" && dt == 4i16 && dom == 1u8 { edge_verts_slice = sl }
+                            else if aname == ".corner_vert" && dt == 3i16 && dom == 3u8 { corner_vert_slice = sl }
+                            else if aname == "material_index" && dt == 3i16 && dom == 2u8 { mat_idx_slice = sl }
+                            else if aname == "sharp_edge" && dt == 0i16 && dom == 1u8 { sharp_edge_slice = sl }
+                            else if aname == "sharp_face" && dt == 0i16 && dom == 2u8 { sharp_face_slice = sl }
+                            else if aname == "custom_normal" && dt == 2i16 && dom == 3u8 { custom_norm_slice = sl }
+                            else if dt == 6i16 && dom == 3u8 && !aname.starts_with(".") && !uv_slice.valid {
+                                uv_slice = sl
+                                uv_layer_name = aname
+                            }
+                        }
+                    }
+                }
+                ai = ai + 1u64
+            }
+        }
+    }
+
+    // 2. Fallback: Blender 2.8–4.x CustomData layers (vdata/edata/pdata/ldata)
+    if !pos_slice.valid || !corner_vert_slice.valid {
+        let cd_names = ["vdata", "edata", "pdata", "ldata"]
+        let cdi: u64 = 0u64
+        let cdl_type_off = find_sdna_field_offset(sdna, "CustomDataLayer", "type") ?? 0u64
+        let cdl_name_off = find_sdna_field_offset(sdna, "CustomDataLayer", "name") ?? 24u64
+        let cdl_data_off = find_sdna_field_offset(sdna, "CustomDataLayer", "data") ?? 96u64
+        let cdl_stride = if find_sdna_field_offset(sdna, "CustomDataLayer", "sharing_info") is .Some(o) { o + ptr_size } else { 112u64 }
+        let cd_tot_off = find_sdna_field_offset(sdna, "CustomData", "totlayer") ?? 220u64
+        while cdi < 4u64 {
+            if find_sdna_field_offset(sdna, "Mesh", cd_names[cdi]) is .Some(cdo) {
+                if cdo + cd_tot_off + 4u64 <= me_blk.payload_len {
+                    let lptr = read_ptr_e(data, me_blk.payload_start + cdo, ptr_size, be)
+                    let ltot = read_i32_e(data, me_blk.payload_start + cdo + cd_tot_off, be)
+                    if ltot > 0i32 && lookup_local(local_map, lptr) is .Some(li) {
+                        let lblk = bt.blocks[li]
+                        let k: u64 = 0u64
+                        while k < ltot.to_u64() && (k + 1u64) * cdl_stride <= lblk.payload_len {
+                            let rec = lblk.payload_start + k * cdl_stride
+                            let lname = read_cstr_at(data, rec + cdl_name_off, 68u64)
+                            let ltype = read_i32_e(data, rec + cdl_type_off, be)
+                            let ldptr = read_ptr_e(data, rec + cdl_data_off, ptr_size, be)
+                            if lookup_local(local_map, ldptr) is .Some(ldi) {
+                                let sl = slice_from_block(bt.blocks[ldi])
+                                if cdi == 0u64 && lname == "position" && !pos_slice.valid { pos_slice = sl }
+                                else if cdi == 1u64 && lname == ".edge_verts" && !edge_verts_slice.valid { edge_verts_slice = sl }
+                                else if cdi == 1u64 && lname == "sharp_edge" && !sharp_edge_slice.valid { sharp_edge_slice = sl }
+                                else if cdi == 2u64 && lname == "material_index" && !mat_idx_slice.valid { mat_idx_slice = sl }
+                                else if cdi == 2u64 && lname == "sharp_face" && !sharp_face_slice.valid { sharp_face_slice = sl }
+                                else if cdi == 3u64 && lname == ".corner_vert" && !corner_vert_slice.valid { corner_vert_slice = sl }
+                                else if cdi == 3u64 && lname == "custom_normal" && !custom_norm_slice.valid { custom_norm_slice = sl }
+                                else if cdi == 3u64 && (ltype == 16i32 || ltype == 48i32) && !lname.starts_with(".") && !uv_slice.valid {
+                                    uv_slice = sl
+                                    uv_layer_name = lname
+                                }
+                            }
+                            k = k + 1u64
+                        }
+                    }
+                }
+            }
+            cdi = cdi + 1u64
+        }
+    }
+
+    // Polygon offsets
+    let poly_off_slice = invalid_slice()
+    if po_off is .Some(po) && po + ptr_size <= me_blk.payload_len {
+        let optr = read_ptr_e(data, me_blk.payload_start + po, ptr_size, be)
+        if lookup_local(local_map, optr) is .Some(oidx) {
+            poly_off_slice = slice_from_block(bt.blocks[oidx])
+        }
+    }
+
+    // Read positions
+    let positions = Vec.with_capacity<blender_blood.math3d.Vec3>(verts_num)
+    let nonfinite_verts: u64 = 0u64
+    let nan_verts: u64 = 0u64
+    if pos_slice.valid && pos_slice.len >= verts_num * 12u64 {
+        let vi: u64 = 0u64
+        while vi < verts_num {
+            let at = pos_slice.start + vi * 12u64
+            let x = read_f32_e(data, at, be)
+            let y = read_f32_e(data, at + 4u64, be)
+            let z = read_f32_e(data, at + 8u64, be)
+            if std.f64.is_nan(x) || std.f64.is_nan(y) || std.f64.is_nan(z) {
+                nan_verts = nan_verts + 1u64
+            }
+            if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+                nonfinite_verts = nonfinite_verts + 1u64
+            }
+            positions.push(blender_blood.math3d.Vec3.new(x, y, z))
+            vi = vi + 1u64
+        }
+    }
+
+    // Read corner_vert
+    let corner_verts = Vec.with_capacity<u32>(loops_num)
+    if corner_vert_slice.valid && corner_vert_slice.len >= loops_num * 4u64 {
+        let li: u64 = 0u64
+        while li < loops_num {
+            corner_verts.push(read_i32_e(data, corner_vert_slice.start + li * 4u64, be).to_u32())
+            li = li + 1u64
+        }
+    }
+
+    // Read poly offsets
+    let poly_offsets = Vec.with_capacity<u64>(faces_num + 1u64)
+    if poly_off_slice.valid && poly_off_slice.len >= (faces_num + 1u64) * 4u64 {
+        let fi: u64 = 0u64
+        while fi <= faces_num {
+            poly_offsets.push(read_i32_e(data, poly_off_slice.start + fi * 4u64, be).to_u64())
+            fi = fi + 1u64
+        }
+    }
+
+    // Read material indices
+    let poly_mats = Vec.filled<i32>(faces_num, 0i32)
+    if mat_idx_slice.valid && mat_idx_slice.len >= faces_num * 4u64 {
+        let fi: u64 = 0u64
+        while fi < faces_num {
+            poly_mats[fi] = read_i32_e(data, mat_idx_slice.start + fi * 4u64, be)
+            fi = fi + 1u64
+        }
+    }
+
+    // Read sharp flags
+    let sharp_faces = Vec.filled<bool>(faces_num, false)
+    let sharp_face_count: u64 = 0u64
+    if sharp_face_slice.valid && sharp_face_slice.len >= faces_num {
+        let fi: u64 = 0u64
+        while fi < faces_num {
+            if data[sharp_face_slice.start + fi] != 0u8 {
+                sharp_faces[fi] = true
+                sharp_face_count = sharp_face_count + 1u64
+            }
+            fi = fi + 1u64
+        }
+    }
+
+    let sharp_edge_set = Map.new<u64, bool>()
+    let sharp_edge_count: u64 = 0u64
+    if sharp_edge_slice.valid && edge_verts_slice.valid
+        && sharp_edge_slice.len >= edges_num && edge_verts_slice.len >= edges_num * 8u64
+    {
+        let ei: u64 = 0u64
+        while ei < edges_num {
+            if data[sharp_edge_slice.start + ei] != 0u8 {
+                let va = read_i32_e(data, edge_verts_slice.start + ei * 8u64, be).to_u32()
+                let vb = read_i32_e(data, edge_verts_slice.start + ei * 8u64 + 4u64, be).to_u32()
+                sharp_edge_set.insert(undirected_edge_u64(va, vb), true)
+                sharp_edge_count = sharp_edge_count + 1u64
+            }
+            ei = ei + 1u64
+        }
+    }
+
+    // Read loop UVs
+    let loop_uvs = Vec.with_capacity<blender_blood.math3d.Vec2>(loops_num)
+    if uv_slice.valid && uv_slice.len >= loops_num * 8u64 {
+        let li: u64 = 0u64
+        while li < loops_num {
+            let at = uv_slice.start + li * 8u64
+            loop_uvs.push(blender_blood.math3d.Vec2.new(read_f32_e(data, at, be), read_f32_e(data, at + 4u64, be)))
+            li = li + 1u64
+        }
+    }
+
+    // Compute per-polygon normals (Newell's method, exact for tris & quads/ngons)
+    let poly_normals = Vec.filled<blender_blood.math3d.Vec3>(faces_num, blender_blood.math3d.VEC3_Y)
+    if poly_offsets.len() == faces_num + 1u64 && !positions.is_empty() && !corner_verts.is_empty() {
+        let fi: u64 = 0u64
+        while fi < faces_num {
+            let l0 = poly_offsets[fi]
+            let l1 = poly_offsets[fi + 1u64]
+            if l1 > l0 + 2u64 && l1 <= corner_verts.len() {
+                let nx = 0.0; let ny = 0.0; let nz = 0.0
+                let k = l0
+                while k < l1 {
+                    let va = corner_verts[k].to_u64()
+                    let vb = corner_verts[if k + 1u64 < l1 { k + 1u64 } else { l0 }].to_u64()
+                    if va < positions.len() && vb < positions.len() {
+                        let pa = positions[va]
+                        let pb = positions[vb]
+                        nx = nx + (pa.y - pb.y) * (pa.z + pb.z)
+                        ny = ny + (pa.z - pb.z) * (pa.x + pb.x)
+                        nz = nz + (pa.x - pb.x) * (pa.y + pb.y)
+                    }
+                    k = k + 1u64
+                }
+                let n = blender_blood.math3d.Vec3.new(nx, ny, nz).normalize()
+                if n.length_sq() > 1.0e-18 {
+                    poly_normals[fi] = n
+                }
+            }
+            fi = fi + 1u64
+        }
+    }
+
+    // Build smooth loop normals (angle-weighted vertex fans splitting across sharp_face / sharp_edge)
+    // and decode Blender custom_normal short2 tangent-space offsets when present.
+    let loop_normals = Vec.filled<blender_blood.math3d.Vec3>(loops_num, blender_blood.math3d.VEC3_Y)
+    let has_custom_normals = custom_norm_slice.valid && custom_norm_slice.len >= loops_num * 4u64
+    let custom_normal_count: u64 = 0u64
+
+    if poly_offsets.len() == faces_num + 1u64 && !positions.is_empty() && corner_verts.len() == loops_num {
+        // Store per-loop face id & previous/next vertices at each corner
+        let loop_face = Vec.filled<u64>(loops_num, 0u64)
+        let vert_head = Vec.filled<i64>(verts_num, -1i64)
+        let loop_next_at_vert = Vec.filled<i64>(loops_num, -1i64)
+        let loop_prev_v = Vec.filled<u32>(loops_num, 0u32)
+        let loop_next_v = Vec.filled<u32>(loops_num, 0u32)
+        let loop_weight = Vec.filled<f64>(loops_num, 1.0)
+
+        let fi: u64 = 0u64
+        while fi < faces_num {
+            let l0 = poly_offsets[fi]
+            let l1 = poly_offsets[fi + 1u64]
+            if l1 <= loops_num && l1 > l0 {
+                let k = l0
+                while k < l1 {
+                    let v = corner_verts[k].to_u64()
+                    let vp = corner_verts[if k > l0 { k - 1u64 } else { l1 - 1u64 }]
+                    let vn = corner_verts[if k + 1u64 < l1 { k + 1u64 } else { l0 }]
+                    loop_face[k] = fi
+                    loop_prev_v[k] = vp
+                    loop_next_v[k] = vn
+                    if v < verts_num && vp.to_u64() < verts_num && vn.to_u64() < verts_num {
+                        let p = positions[v]
+                        let e1 = positions[vp.to_u64()].sub(p).normalize()
+                        let e2 = positions[vn.to_u64()].sub(p).normalize()
+                        loop_weight[k] = std.f64.acos(clamp_unit(e1.dot(e2)))
+                        loop_next_at_vert[k] = vert_head[v]
+                        vert_head[v] = k.to_i64()
+                    }
+                    k = k + 1u64
+                }
+            }
+            fi = fi + 1u64
+        }
+
+        // Partition each vertex's incident corners into smooth edge-connected fans
+        let visited = Vec.filled<bool>(loops_num, false)
+        let vi: u64 = 0u64
+        while vi < verts_num {
+            let cur_i = vert_head[vi]
+            let incident = Vec.new<u64>()
+            while cur_i >= 0i64 {
+                incident.push(cur_i.to_u64())
+                cur_i = loop_next_at_vert[cur_i.to_u64()]
+            }
+            let ii: u64 = 0u64
+            while ii < incident.len() {
+                let seed = incident[ii]
+                if visited[seed] { ii = ii + 1u64; continue }
+                visited[seed] = true
+                let seed_f = loop_face[seed]
+                if sharp_faces[seed_f] {
+                    loop_normals[seed] = poly_normals[seed_f]
+                    ii = ii + 1u64
+                    continue
+                }
+                let fan = Vec.new<u64>()
+                fan.push(seed)
+                let qh: u64 = 0u64
+                while qh < fan.len() {
+                    let lc = fan[qh]
+                    qh = qh + 1u64
+                    let ep = undirected_edge_u64(vi.to_u32(), loop_prev_v[lc])
+                    let en = undirected_edge_u64(vi.to_u32(), loop_next_v[lc])
+                    let sp_sharp = sharp_edge_set.lookup(ep) ?? false
+                    let sn_sharp = sharp_edge_set.lookup(en) ?? false
+                    let oi: u64 = 0u64
+                    while oi < incident.len() {
+                        let oc = incident[oi]
+                        if !visited[oc] && !sharp_faces[loop_face[oc]] {
+                            let oep = undirected_edge_u64(vi.to_u32(), loop_prev_v[oc])
+                            let oen = undirected_edge_u64(vi.to_u32(), loop_next_v[oc])
+                            let shares_p = !sp_sharp && (ep == oep || ep == oen)
+                            let shares_n = !sn_sharp && (en == oep || en == oen)
+                            if shares_p || shares_n {
+                                visited[oc] = true
+                                fan.push(oc)
+                            }
+                        }
+                        oi = oi + 1u64
+                    }
+                }
+                // Angle-weighted average normal across fan
+                let accum = blender_blood.math3d.VEC3_ZERO
+                for lc in fan {
+                    accum = accum.add(poly_normals[loop_face[lc]].scale(loop_weight[lc]))
+                }
+                let base_n = accum.normalize()
+                if base_n.length_sq() < 1.0e-18 {
+                    base_n = poly_normals[seed_f]
+                }
+                // Reference tangent frame for Blender short2 custom_normal decoding
+                let ref_dir = blender_blood.math3d.VEC3_ZERO
+                if !fan.is_empty() {
+                    let lc0 = fan[0u64]
+                    let v0 = positions[vi]
+                    let e_raw = positions[loop_next_v[lc0].to_u64()].sub(v0).normalize()
+                    ref_dir = e_raw.sub(base_n.scale(e_raw.dot(base_n))).normalize()
+                }
+                if ref_dir.length_sq() < 1.0e-12 {
+                    let fallback_up = if std.f64.abs(base_n.z) < 0.9 {
+                        blender_blood.math3d.Vec3.new(0.0, 0.0, 1.0)
+                    } else {
+                        blender_blood.math3d.Vec3.new(1.0, 0.0, 0.0)
+                    }
+                    ref_dir = fallback_up.sub(base_n.scale(fallback_up.dot(base_n))).normalize()
+                }
+                let ortho_dir = base_n.cross(ref_dir).normalize()
+
+                for lc in fan {
+                    if has_custom_normals {
+                        let at = custom_norm_slice.start + lc * 4u64
+                        let c0 = read_i16_e(data, at, be).to_f64()
+                        let c1 = read_i16_e(data, at + 2u64, be).to_f64()
+                        if c0 != 0.0 || c1 != 0.0 {
+                            custom_normal_count = custom_normal_count + 1u64
+                            let alpha = (c0 / 32767.0) * blender_blood.math3d.PI
+                            let beta = (c1 / 32767.0) * blender_blood.math3d.TAU
+                            let ca = std.f64.cos(alpha)
+                            let sa = std.f64.sin(alpha)
+                            let cb = std.f64.cos(beta)
+                            let sb = std.f64.sin(beta)
+                            let n_dec = base_n.scale(ca)
+                                .add(ref_dir.scale(sa * cb))
+                                .add(ortho_dir.scale(sa * sb))
+                                .normalize()
+                            loop_normals[lc] = if n_dec.length_sq() > 1.0e-12 { n_dec } else { base_n }
+                        } else {
+                            loop_normals[lc] = base_n
+                        }
+                    } else {
+                        loop_normals[lc] = base_n
+                    }
+                }
+                ii = ii + 1u64
+            }
+            vi = vi + 1u64
+        }
+    }
+
+    // Fan-triangulate faces while preserving exact per-corner normals & UVs
+    let indices = Vec.new<u32>()
+    let corner_normals = Vec.new<blender_blood.math3d.Vec3>()
+    let corner_uvs = Vec.new<blender_blood.math3d.Vec2>()
+    let tri_materials = Vec.new<i32>()
+    let tri_sharp_face = Vec.new<bool>()
+    let has_uvs = loop_uvs.len() == loops_num && loops_num > 0u64
+
+    if poly_offsets.len() == faces_num + 1u64 && corner_verts.len() == loops_num {
+        let fi: u64 = 0u64
+        while fi < faces_num {
+            let l0 = poly_offsets[fi]
+            let l1 = poly_offsets[fi + 1u64]
+            if l1 >= l0 + 3u64 && l1 <= loops_num {
+                let mat_i = poly_mats[fi]
+                let sf = sharp_faces[fi]
+                let k = l0 + 1u64
+                while k + 1u64 < l1 {
+                    let la = l0
+                    let lb = k
+                    let lc = k + 1u64
+                    indices.push(corner_verts[la])
+                    indices.push(corner_verts[lb])
+                    indices.push(corner_verts[lc])
+                    corner_normals.push(loop_normals[la])
+                    corner_normals.push(loop_normals[lb])
+                    corner_normals.push(loop_normals[lc])
+                    if has_uvs {
+                        corner_uvs.push(loop_uvs[la])
+                        corner_uvs.push(loop_uvs[lb])
+                        corner_uvs.push(loop_uvs[lc])
+                    }
+                    tri_materials.push(mat_i)
+                    tri_sharp_face.push(sf)
+                    k = k + 1u64
+                }
+            }
+            fi = fi + 1u64
+        }
+    }
+
+    BlendMesh {
+        name,
+        positions,
+        indices,
+        corner_normals,
+        corner_uvs,
+        uv_layer_name,
+        tri_materials,
+        material_names,
+        has_custom_normals,
+        custom_normal_count,
+        raw_vert_count: verts_num,
+        raw_face_count: faces_num,
+        sharp_face_count,
+        sharp_edge_count,
+        nonfinite_vertices: nonfinite_verts,
+        nan_vertices: nan_verts,
+        tri_sharp_face,
+    }
+}
+
+priv fn compute_world_matrix(
+    objs: Vec<BlendObject>,
+    obj_idx: Map<str, u64>,
+    parent_invs: Vec<blender_blood.math3d.Mat4>,
+    idx: u64,
+    depth: u64,
+) -> blender_blood.math3d.Mat4 {
+    let o = objs[idx]
+    if o.parent_name.is_empty() || depth > 32u64 {
+        return clone_mat4(o.local_mat)
+    }
+    let .Some(pidx) = obj_idx.lookup(o.parent_name) else {
+        return clone_mat4(o.local_mat)
+    }
+    let pw = compute_world_matrix(objs, obj_idx, parent_invs, pidx, depth + 1u64)
+    pw.mul(parent_invs[idx]).mul(o.local_mat)
+}
+
+// Convert a decoded BlendMesh into a flat renderable/auditable Mesh with split corners
+// so exact authored corner normals and UVs are preserved without averaging.
+pub fn blend_mesh_to_mesh(
+    bm: BlendMesh,
+    scene: BlendScene,
+    world_mat: blender_blood.math3d.Mat4,
+    convert_yup: bool,
+) -> blender_blood.mesh.Mesh {
+    let m = blender_blood.mesh.Mesh.new("blend")
+    let tris = bm.indices.len() / 3u64
+    let corners = tris * 3u64
+    m.positions.reserve(corners)
+    m.normals.reserve(corners)
+    if bm.corner_uvs.len() == corners {
+        m.uvs.reserve(corners)
+    }
+    m.indices.reserve(corners)
+    m.tri_materials.reserve(tris)
+
+    // Populate material metadata
+    for mname in bm.material_names {
+        if scene.find_material(mname) is .Some(mi) {
+            let mat = scene.materials[mi]
+            m.materials.push(blender_blood.mesh.Material {
+                name: mat.name.clone(),
+                base_color: mat.base_color,
+                metallic: mat.metallic,
+                roughness: mat.roughness,
+                emissive: mat.emissive,
+                has_base_color_tex: !mat.base_color_image_name.is_empty(),
+                texture_name: mat.base_color_image_name.clone(),
+            })
+        } else {
+            m.materials.push(blender_blood.mesh.Material.default_named(mname))
+        }
+    }
+
+    let c: u64 = 0u64
+    while c < corners {
+        let vi = bm.indices[c].to_u64()
+        let p_local = if vi < bm.positions.len() { bm.positions[vi] } else { blender_blood.math3d.VEC3_ZERO }
+        let p_w = world_mat.transform_point(p_local)
+        m.positions.push(if convert_yup { zup_to_yup(p_w) } else { p_w })
+        let n_local = if c < bm.corner_normals.len() { bm.corner_normals[c] } else { blender_blood.math3d.VEC3_Y }
+        let n_w = world_mat.transform_dir(n_local)
+        m.normals.push(if convert_yup { zup_to_yup(n_w) } else { n_w })
+        if bm.corner_uvs.len() == corners {
+            m.uvs.push(bm.corner_uvs[c])
+        }
+        m.indices.push(c.to_u32())
+        c = c + 1u64
+    }
+    for tm in bm.tri_materials {
+        m.tri_materials.push(tm)
+    }
+    m
+}
+
+pub fn load_blend_scene_bytes(raw_input: [u8]) -> BlendScene fails { std.Malformed } {
+    let (plain_vec, compression) = decompress_blend_if_needed(raw_input)?
+    let data = plain_vec.view_of()
+    if data.len() < 12u64 { fail std.Malformed { at: 0u64 } }
+    if data[0u64] != 66u8 || data[1u64] != 76u8 || data[2u64] != 69u8 || data[3u64] != 78u8
+        || data[4u64] != 68u8 || data[5u64] != 69u8 || data[6u64] != 82u8
+    {
+        fail std.Malformed { at: 0u64 }
+    }
+
+    let ptr_size: u64 = 8u64
+    let be = false
+    let is_large_bhead = false
+    let pos: u64 = 12u64
+    let version_str = ""
+
+    if data[7u64] == 45u8 || data[7u64] == 95u8 {
+        ptr_size = if data[7u64] == 45u8 { 8u64 } else { 4u64 }
+        be = data[8u64] == 86u8
+        let v0 = std.text.from_utf8_lossy(data[9u64..10u64])
+        let v1 = std.text.from_utf8_lossy(data[10u64..12u64])
+        version_str = "$v0.$v1"
+        pos = 12u64
+    } else if data.len() >= 17u64 && data[7u64] == 49u8 && data[8u64] == 55u8 {
+        is_large_bhead = true
+        ptr_size = if data[9u64] == 45u8 { 8u64 } else { 4u64 }
+        be = data[12u64] == 86u8
+        let maj = try { std.num.parse_u64(std.text.from_utf8_lossy(data[13u64..15u64]))? } catch { std.Malformed { .. } | std.Overflow { .. } => 5u64 }
+        let min_s = std.text.from_utf8_lossy(data[15u64..17u64])
+        version_str = "$maj.$min_s"
+        pos = 17u64
+    } else {
+        fail std.Malformed { at: 7u64 }
+    }
+
+    let bhead_size: u64 = if is_large_bhead { 32u64 } else if ptr_size == 8u64 { 24u64 } else { 20u64 }
+    let blocks = Vec.new<RawBlock>()
+    let codes = Vec.new<str>()
+    let id_by_ptr = Map.new<u64, u64>()
+    let sdna_opt: Option<SdnaInfo> = .None
+
+    while pos + bhead_size <= data.len() {
+        let code = trim_code(data[pos], data[pos + 1u64], data[pos + 2u64], data[pos + 3u64])
+        let payload_len: u64 = 0u64
+        let sdna_nr: i32 = 0i32
+        let old_ptr: u64 = 0u64
+        let nr: u64 = 1u64
+        if is_large_bhead {
+            sdna_nr = read_i32_e(data, pos + 4u64, be)
+            old_ptr = read_u64_e(data, pos + 8u64, be)
+            let len64 = read_i64_e(data, pos + 16u64, be)
+            if len64 < 0i64 { fail std.Malformed { at: pos } }
+            payload_len = len64.to_u64()
+            nr = read_i64_e(data, pos + 24u64, be).to_u64()
+        } else if ptr_size == 8u64 {
+            let len32 = read_i32_e(data, pos + 4u64, be)
+            if len32 < 0i32 { fail std.Malformed { at: pos } }
+            payload_len = len32.to_u64()
+            old_ptr = read_u64_e(data, pos + 8u64, be)
+            sdna_nr = read_i32_e(data, pos + 16u64, be)
+            nr = read_i32_e(data, pos + 20u64, be).to_u64()
+        } else {
+            let len32 = read_i32_e(data, pos + 4u64, be)
+            if len32 < 0i32 { fail std.Malformed { at: pos } }
+            payload_len = len32.to_u64()
+            old_ptr = read_u32_e(data, pos + 8u64, be).to_u64()
+            sdna_nr = read_i32_e(data, pos + 12u64, be)
+            nr = read_i32_e(data, pos + 16u64, be).to_u64()
+        }
+        let payload_start = pos + bhead_size
+        if payload_start + payload_len > data.len() { fail std.Malformed { at: pos } }
+        let idx = blocks.len()
+        let is_data = code == "DATA"
+        blocks.push(RawBlock { code_is_data: is_data, sdna_nr, old_ptr, payload_start, payload_len, nr })
+        codes.push(code.clone())
+        if !is_data && old_ptr != 0u64 {
+            id_by_ptr.insert(old_ptr, idx)
+        }
+        if code == "ENDB" { break }
+        if code == "DNA1" {
+            sdna_opt = .Some(parse_sdna(data[payload_start..(payload_start + payload_len)], ptr_size, be)?)
+        }
+        pos = payload_start + payload_len
+    }
+
+    let .Some(sdna) = sdna_opt else { fail std.Malformed { at: 0u64 } }
+
+    // Precompute scoped DATA ranges [i+1 .. data_end[i]) for every block
+    let nblk = blocks.len()
+    let data_end = Vec.filled<u64>(nblk, nblk)
+    let bi = nblk
+    let next_non_data = nblk
+    while bi > 0u64 {
+        bi = bi - 1u64
+        data_end[bi] = next_non_data
+        if !blocks[bi].code_is_data {
+            next_non_data = bi
+        }
+    }
+    let bt = BlockTable { blocks, codes, data_end, id_by_ptr }
+
+    let id_name_off = find_sdna_field_offset(sdna, "ID", "name") ?? 40u64
+    let id_props_off = find_sdna_field_offset(sdna, "ID", "properties")
+    let pf_off = find_sdna_field_offset(sdna, "Image", "packedfile")
+    let pfs_off = find_sdna_field_offset(sdna, "Image", "packedfiles")
+    let pf_size_off = find_sdna_field_offset(sdna, "PackedFile", "size") ?? 0u64
+    let pf_data_off = find_sdna_field_offset(sdna, "PackedFile", "data") ?? 8u64
+    let ipf_pf_off = find_sdna_field_offset(sdna, "ImagePackedFile", "packedfile") ?? 16u64
+
+    let ob_type_off = find_sdna_field_offset(sdna, "Object", "type") ?? 416u64
+    let ob_parent_off = find_sdna_field_offset(sdna, "Object", "parent")
+    let ob_data_off = find_sdna_field_offset(sdna, "Object", "data") ?? 560u64
+    let ob_loc_off = find_sdna_field_offset(sdna, "Object", "loc") ?? 744u64
+    let ob_size_off = find_sdna_field_offset(sdna, "Object", "size") ?? 768u64
+    let ob_rot_off = find_sdna_field_offset(sdna, "Object", "rot") ?? 804u64
+    let ob_quat_off = find_sdna_field_offset(sdna, "Object", "quat")
+    let ob_rotmode_off = find_sdna_field_offset(sdna, "Object", "rotmode")
+    let ob_pinv_off = find_sdna_field_offset(sdna, "Object", "parentinv")
+    let ob_vis_off = find_sdna_field_offset(sdna, "Object", "visibility_flag")
+
+    let images = Vec.new<BlendImage>()
+    let materials = Vec.new<BlendMaterial>()
+    let meshes = Vec.new<BlendMesh>()
+    let objects = Vec.new<BlendObject>()
+    let parent_invs = Vec.new<blender_blood.math3d.Mat4>()
+    let cameras = Vec.new<BlendCamera>()
+    let lights = Vec.new<BlendLight>()
+
+    let image_index = Map.new<str, u64>()
+    let material_index = Map.new<str, u64>()
+    let mesh_index = Map.new<str, u64>()
+    let object_index = Map.new<str, u64>()
+
+    let ca_type_off = find_sdna_field_offset(sdna, "Camera", "type") ?? 416u64
+    let ca_lens_off = find_sdna_field_offset(sdna, "Camera", "lens") ?? 436u64
+    let ca_ortho_off = find_sdna_field_offset(sdna, "Camera", "ortho_scale") ?? 440u64
+    let ca_sx_off = find_sdna_field_offset(sdna, "Camera", "sensor_x") ?? 448u64
+    let ca_sy_off = find_sdna_field_offset(sdna, "Camera", "sensor_y") ?? 452u64
+
+    let la_type_off = find_sdna_field_offset(sdna, "Lamp", "type") ?? 416u64
+    let la_r_off = find_sdna_field_offset(sdna, "Lamp", "r") ?? 424u64
+    let la_g_off = find_sdna_field_offset(sdna, "Lamp", "g") ?? 428u64
+    let la_b_off = find_sdna_field_offset(sdna, "Lamp", "b") ?? 432u64
+    let la_energy_off = find_sdna_field_offset(sdna, "Lamp", "energy") ?? 560u64
+
+    let i: u64 = 0u64
+    while i < nblk {
+        let code = bt.codes[i]
+        if code == "IM" {
+            let im = extract_packed_image(data, bt, i, id_name_off, pf_off, pfs_off, pf_size_off, pf_data_off, ipf_pf_off, ptr_size, be)
+            image_index.insert(im.name.clone(), images.len())
+            images.push(move im)
+        } else if code == "MA" {
+            let ma = extract_material(data, bt, i, sdna, id_name_off, ptr_size, be)
+            material_index.insert(ma.name.clone(), materials.len())
+            materials.push(move ma)
+        } else if code == "ME" {
+            let me = extract_mesh(data, bt, i, sdna, id_name_off, ptr_size, be)
+            mesh_index.insert(me.name.clone(), meshes.len())
+            meshes.push(move me)
+        } else if code == "OB" {
+            let ob_blk = bt.blocks[i]
+            let local_map = build_local_map(bt, i)
+            let name = read_block_id_name(data, ob_blk, id_name_off)
+            let obj_type = if ob_type_off + 2u64 <= ob_blk.payload_len { read_i16_e(data, ob_blk.payload_start + ob_type_off, be).to_i32() } else { 0i32 }
+            let parent_name = ""
+            if ob_parent_off is .Some(po) && po + ptr_size <= ob_blk.payload_len {
+                let pptr = read_ptr_e(data, ob_blk.payload_start + po, ptr_size, be)
+                if lookup_id(bt, pptr) is .Some(pi) {
+                    parent_name = read_block_id_name(data, bt.blocks[pi], id_name_off)
+                }
+            }
+            let mesh_name = ""
+            let data_idx_opt: Option<u64> = .None
+            if ob_data_off + ptr_size <= ob_blk.payload_len {
+                let dptr = read_ptr_e(data, ob_blk.payload_start + ob_data_off, ptr_size, be)
+                if lookup_id(bt, dptr) is .Some(di) {
+                    data_idx_opt = .Some(di)
+                    if bt.codes[di] == "ME" {
+                        mesh_name = read_block_id_name(data, bt.blocks[di], id_name_off)
+                    }
+                }
+            }
+            let loc = if ob_loc_off + 12u64 <= ob_blk.payload_len {
+                blender_blood.math3d.Vec3.new(
+                    read_f32_e(data, ob_blk.payload_start + ob_loc_off, be),
+                    read_f32_e(data, ob_blk.payload_start + ob_loc_off + 4u64, be),
+                    read_f32_e(data, ob_blk.payload_start + ob_loc_off + 8u64, be),
+                )
+            } else { blender_blood.math3d.VEC3_ZERO }
+            let scale = if ob_size_off + 12u64 <= ob_blk.payload_len {
+                blender_blood.math3d.Vec3.new(
+                    read_f32_e(data, ob_blk.payload_start + ob_size_off, be),
+                    read_f32_e(data, ob_blk.payload_start + ob_size_off + 4u64, be),
+                    read_f32_e(data, ob_blk.payload_start + ob_size_off + 8u64, be),
+                )
+            } else { blender_blood.math3d.VEC3_ONE }
+            let rot = if ob_rot_off + 12u64 <= ob_blk.payload_len {
+                blender_blood.math3d.Vec3.new(
+                    read_f32_e(data, ob_blk.payload_start + ob_rot_off, be),
+                    read_f32_e(data, ob_blk.payload_start + ob_rot_off + 4u64, be),
+                    read_f32_e(data, ob_blk.payload_start + ob_rot_off + 8u64, be),
+                )
+            } else { blender_blood.math3d.VEC3_ZERO }
+            let quat = if ob_quat_off is .Some(qo) && qo + 16u64 <= ob_blk.payload_len {
+                let qw = read_f32_e(data, ob_blk.payload_start + qo, be)
+                let qx = read_f32_e(data, ob_blk.payload_start + qo + 4u64, be)
+                let qy = read_f32_e(data, ob_blk.payload_start + qo + 8u64, be)
+                let qz = read_f32_e(data, ob_blk.payload_start + qo + 12u64, be)
+                blender_blood.math3d.Quat { x: qx, y: qy, z: qz, w: qw }.normalize()
+            } else { blender_blood.math3d.QUAT_IDENTITY }
+            let rot_mode = if ob_rotmode_off is .Some(ro) && ro + 2u64 <= ob_blk.payload_len {
+                read_i16_e(data, ob_blk.payload_start + ro, be).to_i32()
+            } else { 1i32 }
+            let local_mat = if rot_mode == 0i32 {
+                blender_blood.math3d.Mat4.from_trs(loc, quat, scale)
+            } else {
+                mat4_from_blender_euler_xyz(loc, rot, scale)
+            }
+            let pinv = if ob_pinv_off is .Some(po) && po + 64u64 <= ob_blk.payload_len {
+                read_mat4_f32_colmajor(data, ob_blk.payload_start + po, be)
+            } else { blender_blood.math3d.Mat4.identity() }
+            let hide_render = if ob_vis_off is .Some(vo) && vo < ob_blk.payload_len {
+                (data[ob_blk.payload_start + vo] & 4u8) != 0u8
+            } else { false }
+            let props = read_object_props(data, bt, local_map, ob_blk, id_props_off, ptr_size, be, sdna)
+
+            object_index.insert(name.clone(), objects.len())
+            parent_invs.push(pinv)
+            objects.push(BlendObject {
+                name: name.clone(),
+                obj_type,
+                parent_name,
+                mesh_name,
+                loc,
+                rot,
+                quat,
+                rot_mode,
+                scale,
+                local_mat: clone_mat4(local_mat),
+                world_mat: clone_mat4(local_mat),
+                hide_render,
+                material_slots: Vec.new<str>(),
+                props,
+            })
+
+            if obj_type == 11i32 && data_idx_opt is .Some(di) && bt.codes[di] == "CA" {
+                let cblk = bt.blocks[di]
+                let is_ortho = if ca_type_off < cblk.payload_len { data[cblk.payload_start + ca_type_off] == 1u8 } else { false }
+                let lens = if ca_lens_off + 4u64 <= cblk.payload_len { read_f32_e(data, cblk.payload_start + ca_lens_off, be) } else { 50.0 }
+                let ortho_scale = if ca_ortho_off + 4u64 <= cblk.payload_len { read_f32_e(data, cblk.payload_start + ca_ortho_off, be) } else { 6.0 }
+                let sensor_x = if ca_sx_off + 4u64 <= cblk.payload_len { read_f32_e(data, cblk.payload_start + ca_sx_off, be) } else { 36.0 }
+                let sensor_y = if ca_sy_off + 4u64 <= cblk.payload_len { read_f32_e(data, cblk.payload_start + ca_sy_off, be) } else { 24.0 }
+                cameras.push(BlendCamera { name: name.clone(), world_mat: clone_mat4(local_mat), loc, rot, is_ortho, lens, sensor_x, sensor_y, ortho_scale })
+            } else if obj_type == 10i32 && data_idx_opt is .Some(di) && bt.codes[di] == "LA" {
+                let lblk = bt.blocks[di]
+                let ltype = if la_type_off + 2u64 <= lblk.payload_len { read_i16_e(data, lblk.payload_start + la_type_off, be).to_i32() } else { 0i32 }
+                let lr = if la_r_off + 4u64 <= lblk.payload_len { read_f32_e(data, lblk.payload_start + la_r_off, be) } else { 1.0 }
+                let lg = if la_g_off + 4u64 <= lblk.payload_len { read_f32_e(data, lblk.payload_start + la_g_off, be) } else { 1.0 }
+                let lb = if la_b_off + 4u64 <= lblk.payload_len { read_f32_e(data, lblk.payload_start + la_b_off, be) } else { 1.0 }
+                let energy = if la_energy_off + 4u64 <= lblk.payload_len { read_f32_e(data, lblk.payload_start + la_energy_off, be) } else { 1.0 }
+                lights.push(BlendLight { name, world_mat: clone_mat4(local_mat), loc, rot, light_type: ltype, color: [lr, lg, lb], energy })
+            }
+        }
+        i = i + 1u64
+    }
+
+    // Resolve hierarchical world matrices & attach default mesh material slot names
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        objects[oi].world_mat = compute_world_matrix(objects, object_index, parent_invs, oi, 0u64)
+        let mn = objects[oi].mesh_name
+        if !mn.is_empty() {
+            if mesh_index.lookup(mn) is .Some(mi) {
+                for mname in meshes[mi].material_names {
+                    objects[oi].material_slots.push(mname.clone())
+                }
+            }
+        }
+        oi = oi + 1u64
+    }
+
+    // Propagate final world matrices to cameras/lights
+    let ci: u64 = 0u64
+    while ci < cameras.len() {
+        if object_index.lookup(cameras[ci].name) is .Some(oi2) {
+            cameras[ci].world_mat = clone_mat4(objects[oi2].world_mat)
+        }
+        ci = ci + 1u64
+    }
+    let li2: u64 = 0u64
+    while li2 < lights.len() {
+        if object_index.lookup(lights[li2].name) is .Some(oi3) {
+            lights[li2].world_mat = clone_mat4(objects[oi3].world_mat)
+        }
+        li2 = li2 + 1u64
+    }
+
+    BlendScene {
+        blender_version: version_str,
+        compression,
+        objects,
+        meshes,
+        materials,
+        images,
+        cameras,
+        lights,
+        mesh_index,
+        material_index,
+        image_index,
+        object_index,
+    }
+}

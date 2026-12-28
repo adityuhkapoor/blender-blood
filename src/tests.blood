@@ -829,3 +829,99 @@ test "rigid and LBS bone pose evaluation transforms vertices accurately" {
     assert std.f64.abs(m.positions[0u64].y - 3.0) < 1.0e-5
     assert std.f64.abs(m.normals[0u64].y - 1.0) < 1.0e-5
 }
+
+test "blend scene zup conversion and blend_audit catches bad normals winding and blank faces" {
+    let yup = blender_blood.fmt_blend.zup_to_yup(blender_blood.math3d.Vec3.new(1.0, 2.0, 3.0))
+    assert std.f64.abs(yup.x - 1.0) < 1.0e-9
+    assert std.f64.abs(yup.y - 3.0) < 1.0e-9
+    assert std.f64.abs(yup.z - (-2.0)) < 1.0e-9
+
+    // Synthetic BlendScene with one clean quad (2 tris, reversed corner normal on tri 1)
+    let positions = Vec.new<blender_blood.math3d.Vec3>()
+    positions.push(blender_blood.math3d.Vec3.new(0.0, 0.0, 0.0))
+    positions.push(blender_blood.math3d.Vec3.new(1.0, 0.0, 0.0))
+    positions.push(blender_blood.math3d.Vec3.new(1.0, 1.0, 0.0))
+    positions.push(blender_blood.math3d.Vec3.new(0.0, 1.0, 0.0))
+    let indices = Vec.new<u32>()
+    for ix in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { indices.push(ix) }
+    let up = blender_blood.math3d.Vec3.new(0.0, 0.0, 1.0)
+    let down = blender_blood.math3d.Vec3.new(0.0, 0.0, -1.0)
+    let corner_normals = Vec.new<blender_blood.math3d.Vec3>()
+    for cn in [up, up, up, down, up, up] { corner_normals.push(cn) }
+    let corner_uvs = Vec.new<blender_blood.math3d.Vec2>()
+    corner_uvs.push(blender_blood.math3d.Vec2.new(0.0, 0.0))
+    corner_uvs.push(blender_blood.math3d.Vec2.new(1.0, 0.0))
+    corner_uvs.push(blender_blood.math3d.Vec2.new(1.0, 1.0))
+    corner_uvs.push(blender_blood.math3d.Vec2.new(0.0, 0.0))
+    corner_uvs.push(blender_blood.math3d.Vec2.new(1.0, 1.0))
+    corner_uvs.push(blender_blood.math3d.Vec2.new(0.0, 1.0))
+    let tri_mats = Vec.new<i32>(); tri_mats.push(0i32); tri_mats.push(0i32)
+    let mat_names = Vec.new<str>(); mat_names.push("Mat")
+    let tri_sf = Vec.new<bool>(); tri_sf.push(false); tri_sf.push(false)
+    let bm = blender_blood.fmt_blend.BlendMesh {
+        name: "Plate",
+        positions,
+        indices,
+        corner_normals,
+        corner_uvs,
+        uv_layer_name: "UVMap",
+        tri_materials: tri_mats,
+        material_names: mat_names,
+        has_custom_normals: true,
+        custom_normal_count: 6u64,
+        raw_vert_count: 4u64,
+        raw_face_count: 2u64,
+        sharp_face_count: 0u64,
+        sharp_edge_count: 0u64,
+        nonfinite_vertices: 0u64,
+        nan_vertices: 0u64,
+        tri_sharp_face: tri_sf,
+    }
+    let solid_px = Vec.with_capacity<u8>(64u64 * 4u64)
+    let pi: u64 = 0u64
+    while pi < 64u64 {
+        solid_px.push(220u8); solid_px.push(220u8); solid_px.push(220u8); solid_px.push(255u8)
+        pi = pi + 1u64
+    }
+    let raw_png = blender_blood.render.encode_png(blender_blood.render.Framebuffer {
+        width: 8u32, height: 8u32,
+        pixels: move solid_px, depth: Vec.filled<f32>(64u64, 1.0f32),
+    })
+    let ma = blender_blood.fmt_blend.BlendMaterial {
+        name: "Mat", base_color: [0.8, 0.8, 0.8, 1.0], metallic: 0.0, roughness: 0.5,
+        emissive: [0.0, 0.0, 0.0], emission_strength: 0.0, base_color_image_name: "plate.png",
+    }
+    let im = blender_blood.fmt_blend.BlendImage { name: "plate.png", packed_bytes: raw_png }
+    let obj_slots = Vec.new<str>(); obj_slots.push("Mat")
+    let obj = blender_blood.fmt_blend.BlendObject {
+        name: "Plate", obj_type: 1i32, parent_name: "", mesh_name: "Plate",
+        loc: blender_blood.math3d.VEC3_ZERO, rot: blender_blood.math3d.VEC3_ZERO,
+        quat: blender_blood.math3d.QUAT_IDENTITY, rot_mode: 1i32,
+        scale: blender_blood.math3d.VEC3_ONE,
+        local_mat: blender_blood.math3d.Mat4.identity(),
+        world_mat: blender_blood.math3d.Mat4.identity(),
+        hide_render: false, material_slots: obj_slots, props: Map.new<str, str>(),
+    }
+    let objs = Vec.new<blender_blood.fmt_blend.BlendObject>(); objs.push(move obj)
+    let meshes_v = Vec.new<blender_blood.fmt_blend.BlendMesh>(); meshes_v.push(move bm)
+    let mats_v = Vec.new<blender_blood.fmt_blend.BlendMaterial>(); mats_v.push(move ma)
+    let imgs_v = Vec.new<blender_blood.fmt_blend.BlendImage>(); imgs_v.push(move im)
+    let mesh_index = Map.new<str, u64>(); mesh_index.insert("Plate", 0u64)
+    let material_index = Map.new<str, u64>(); material_index.insert("Mat", 0u64)
+    let image_index = Map.new<str, u64>(); image_index.insert("plate.png", 0u64)
+    let object_index = Map.new<str, u64>(); object_index.insert("Plate", 0u64)
+    let scene = blender_blood.fmt_blend.BlendScene {
+        blender_version: "5.00", compression: "none",
+        objects: objs, meshes: meshes_v, materials: mats_v, images: imgs_v,
+        cameras: Vec.new<blender_blood.fmt_blend.BlendCamera>(),
+        lights: Vec.new<blender_blood.fmt_blend.BlendLight>(),
+        mesh_index, material_index, image_index, object_index,
+    }
+    let opts = blender_blood.blend_audit.AuditOptions.default()
+    let rep = blender_blood.blend_audit.audit_blend_scene(scene, "", "", opts)
+    assert !rep.passed
+    assert rep.total_reversed_corner_normals == 1u64
+    assert rep.total_inconsistent_winding_edges == 0u64
+    assert rep.total_blank_faces == 1u64
+    assert rep.objects[0u64].blank_faces[0u64] == "+Z"
+}
