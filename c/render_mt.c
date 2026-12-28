@@ -953,7 +953,7 @@ int32_t bb_backend_trace_pt(
     job.flags = bb_u32_from_f32(params[21]);
     job.out_rgba = out_rgba;
 
-    // Try optional GPU compute backend (CUDA / Vulkan) first when requested/auto.
+    // Try optional GPU compute backend (Metal / CUDA / Vulkan) first when requested/auto.
     if (backend_req != BB_BACKEND_CPU) {
         if (bb_gpu_dispatch_pt(&job, backend_req) == 0) {
             return bb_gpu_active_backend_id(backend_req);

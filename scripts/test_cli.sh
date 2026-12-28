@@ -582,6 +582,7 @@ pass "keyframe animation export (glTF 2.0 animations[]), inspect, and --anim/--f
 "$BIN" info | grep -q "threads=" || fail "info missing threads="
 "$BIN" info | grep -q "gpu=" || fail "info missing gpu="
 "$BIN" gpu-info --json | grep -q '"cpu_threads":' || fail "gpu-info --json missing cpu_threads"
+"$BIN" gpu-info --json | grep -q '"metal":' || fail "gpu-info --json missing metal"
 "$BIN" gpu-info --json | grep -q '"cuda":' || fail "gpu-info --json missing cuda"
 "$BIN" gpu-info --json | grep -q '"vulkan":' || fail "gpu-info --json missing vulkan"
 "$BIN" mt-render "$TMP/sphere.glb" "$TMP/mt1.png" --width 96 --height 96 --samples 4 --bounces 3 --threads 1 --gpu cpu --timing | grep -q '"backend":"cpu"'

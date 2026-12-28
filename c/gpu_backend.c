@@ -453,7 +453,16 @@ int32_t bb_gpu_vulkan_available(void) {
     return g_vk.available ? 1 : 0;
 }
 
+int32_t bb_gpu_metal_available(void) {
+#if defined(__APPLE__)
+    return bb_metal_probe(NULL) ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
 int32_t bb_gpu_active_backend_id(int32_t backend_req) {
+    int metal_ok = bb_gpu_metal_available();
     bb_cuda_probe();
     bb_vulkan_probe();
     int has_ptx = (bb_find_ptx_path() != NULL);
@@ -461,6 +470,9 @@ int32_t bb_gpu_active_backend_id(int32_t backend_req) {
     (void)has_spv;
 
     if (backend_req == BB_BACKEND_CPU) return BB_BACKEND_CPU;
+    if (backend_req == BB_BACKEND_METAL) {
+        return metal_ok ? BB_BACKEND_METAL : BB_BACKEND_CPU;
+    }
     if (backend_req == BB_BACKEND_CUDA) {
         return (g_cuda.available && has_ptx) ? BB_BACKEND_CUDA : BB_BACKEND_CPU;
     }
@@ -468,12 +480,27 @@ int32_t bb_gpu_active_backend_id(int32_t backend_req) {
         // Vulkan compute pipeline dispatch is staged via pt_bvh.comp/spv; falls back to CPU until descriptor runtime is built.
         return BB_BACKEND_CPU;
     }
+#if defined(__APPLE__)
+    if (metal_ok) return BB_BACKEND_METAL;
+#endif
     if (g_cuda.available && has_ptx) return BB_BACKEND_CUDA;
     return BB_BACKEND_CPU;
 }
 
 int32_t bb_gpu_dispatch_pt(const bb_pt_job *job, int32_t backend_req) {
     if (!job || backend_req == BB_BACKEND_CPU) return -1;
+#if defined(__APPLE__)
+    if (backend_req == BB_BACKEND_AUTO || backend_req == BB_BACKEND_METAL) {
+        if (bb_metal_render_pt(job) == 0) {
+            return 0;
+        }
+        if (backend_req == BB_BACKEND_METAL) {
+            return -1;
+        }
+    }
+#else
+    if (backend_req == BB_BACKEND_METAL) return -1;
+#endif
     if (backend_req == BB_BACKEND_AUTO || backend_req == BB_BACKEND_CUDA) {
         if (bb_cuda_dispatch_pt(job) == 0) {
             return 0;
@@ -500,6 +527,11 @@ static void bb_json_escape(const char *src, char *dst, size_t cap) {
 
 int32_t bb_gpu_probe_json(uint8_t *out_buf, size_t out_cap) {
     if (!out_buf || out_cap < 64u) return -1;
+    bb_metal_info mi;
+    memset(&mi, 0, sizeof(mi));
+#if defined(__APPLE__)
+    bb_metal_probe(&mi);
+#endif
     bb_cuda_probe();
     bb_vulkan_probe();
     const char *ptx = bb_find_ptx_path();
@@ -507,22 +539,31 @@ int32_t bb_gpu_probe_json(uint8_t *out_buf, size_t out_cap) {
     const char *mt_name = (bb_mt_backend_id() == 2) ? "win32" : "pthreads";
     uint32_t cpus = bb_mt_cpu_count();
     int32_t active = bb_gpu_active_backend_id(BB_BACKEND_AUTO);
-    const char *active_name = (active == BB_BACKEND_CUDA) ? "cuda" :
+    const char *active_name = (active == BB_BACKEND_METAL) ? "metal" :
+                              (active == BB_BACKEND_CUDA) ? "cuda" :
                               (active == BB_BACKEND_VULKAN ? "vulkan" : "cpu");
 
+    char metal_name_esc[320];
     char cuda_name_esc[320];
     char vk_name_esc[320];
+    bb_json_escape(mi.name, metal_name_esc, sizeof(metal_name_esc));
     bb_json_escape(g_cuda.name, cuda_name_esc, sizeof(cuda_name_esc));
     bb_json_escape(g_vk.name, vk_name_esc, sizeof(vk_name_esc));
 
     int n = snprintf(
         (char *)out_buf, out_cap,
         "{\"cpu_threads\":%u,\"thread_backend\":\"%s\",\"active_backend\":\"%s\","
+        "\"metal\":{\"available\":%s,\"name\":\"%s\",\"working_set_mb\":%llu,"
+        "\"max_buffer_mb\":%llu,\"unified_memory\":%s,\"raytracing_hw\":%s,\"kernel_ready\":%s},"
         "\"cuda\":{\"available\":%s,\"device_count\":%d,\"name\":\"%s\",\"vram_mb\":%llu,"
         "\"sm_count\":%d,\"compute\":\"%d.%d\",\"ptx_ready\":%s},"
         "\"vulkan\":{\"available\":%s,\"device_count\":%u,\"name\":\"%s\","
         "\"api\":\"%u.%u\",\"spv_ready\":%s}}",
         cpus, mt_name, active_name,
+        mi.available ? "true" : "false", metal_name_esc,
+        (unsigned long long)mi.working_set_mb, (unsigned long long)mi.max_buffer_mb,
+        mi.unified_memory ? "true" : "false", mi.raytracing_hw ? "true" : "false",
+        mi.kernel_ready ? "true" : "false",
         g_cuda.available ? "true" : "false", g_cuda.device_count, cuda_name_esc,
         (unsigned long long)g_cuda.vram_mb, g_cuda.sm_count, g_cuda.cc_major, g_cuda.cc_minor,
         ptx ? "true" : "false",
