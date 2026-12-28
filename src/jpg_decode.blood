@@ -1,0 +1,809 @@
+namespace blender_blood.jpg_decode
+
+// Clean-room pure-Blood ISO/IEC 10918-1 Baseline JPEG (SOF0) Decoder.
+// Supports 8-bit Huffman entropy coding, DRI restart intervals, DQT 8/16-bit
+// quantization tables, separable 8x8 inverse DCT, and YCbCr->RGB conversion
+// for grayscale, 4:4:4, 4:2:2, and 4:2:0 chroma subsampling.
+// Returns top-down tightly packed RGBA8 matching png_decode.RgbaImage.
+
+const MAX_DIM: u32 = 16384u32
+
+const ZIGZAG: [u64; 64] = [
+     0u64,  1u64,  8u64, 16u64,  9u64,  2u64,  3u64, 10u64,
+    17u64, 24u64, 32u64, 25u64, 18u64, 11u64,  4u64,  5u64,
+    12u64, 19u64, 26u64, 33u64, 40u64, 48u64, 41u64, 34u64,
+    27u64, 20u64, 13u64,  6u64,  7u64, 14u64, 21u64, 28u64,
+    35u64, 42u64, 49u64, 56u64, 57u64, 50u64, 43u64, 36u64,
+    29u64, 22u64, 15u64, 23u64, 30u64, 37u64, 44u64, 51u64,
+    58u64, 59u64, 52u64, 45u64, 38u64, 31u64, 39u64, 46u64,
+    53u64, 60u64, 61u64, 54u64, 47u64, 55u64, 62u64, 63u64,
+]
+
+pub fn is_jpeg(data: [u8]) -> bool {
+    data.len() >= 2u64 && data[0u64] == 0xFFu8 && data[1u64] == 0xD8u8
+}
+
+// Fast header-only dimension probe for baseline/extended/progressive JPEGs.
+pub fn probe_jpeg_dims(data: [u8]) -> (u32, u32) fails { std.Malformed } {
+    if !is_jpeg(data) {
+        fail std.Malformed { at: 0u64 }
+    }
+    let pos: u64 = 2u64
+    let n = data.len()
+    while pos + 1u64 < n {
+        if data[pos] != 0xFFu8 {
+            pos = pos + 1u64
+            continue
+        }
+        while pos < n && data[pos] == 0xFFu8 {
+            pos = pos + 1u64
+        }
+        if pos >= n { break }
+        let marker = data[pos]
+        pos = pos + 1u64
+        if marker == 0xD9u8 || marker == 0xDAu8 { break }
+        if marker == 0x00u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD8u8) {
+            continue
+        }
+        if pos + 2u64 > n { fail std.Malformed { at: pos } }
+        let seg_len = blender_blood.math3d.read_u16_be(data, pos).to_u64()
+        if seg_len < 2u64 || pos + seg_len > n {
+            fail std.Malformed { at: pos }
+        }
+        if (marker == 0xC0u8 || marker == 0xC1u8 || marker == 0xC2u8) && seg_len >= 7u64 {
+            let h = blender_blood.math3d.read_u16_be(data, pos + 3u64).to_u32()
+            let w = blender_blood.math3d.read_u16_be(data, pos + 5u64).to_u32()
+            if w == 0u32 || h == 0u32 { fail std.Malformed { at: pos } }
+            return (w, h)
+        }
+        pos = pos + seg_len
+    }
+    fail std.Malformed { at: pos }
+}
+
+priv struct HuffTable {
+    pub valid: bool,
+    pub counts: [u8; 16],
+    pub max_code: [i32; 16],
+    pub min_code: [i32; 16],
+    pub val_offset: [u64; 16],
+    pub values: Vec<u8>,
+    // Fast 8-bit prefix lookup: packed (len << 8) | sym, 0 if > 8 bits
+    pub fast: [u16; 256],
+}
+
+priv fn HuffTable.empty() -> HuffTable {
+    HuffTable {
+        valid: false,
+        counts: [0u8; 16],
+        max_code: [-1i32; 16],
+        min_code: [0i32; 16],
+        val_offset: [0u64; 16],
+        values: Vec.new<u8>(),
+        fast: [0u16; 256],
+    }
+}
+
+priv fn build_huff_table(counts: [u8; 16], move values: Vec<u8>) -> HuffTable {
+    let ht = HuffTable.empty()
+    ht.valid = true
+    ht.counts = counts
+    ht.values = move values
+
+    let code: i32 = 0i32
+    let vi: u64 = 0u64
+    let len_idx: u64 = 0u64
+    while len_idx < 16u64 {
+        let cnt = ht.counts[len_idx].to_i32()
+        ht.val_offset[len_idx] = vi
+        if cnt > 0i32 {
+            ht.min_code[len_idx] = code
+            ht.max_code[len_idx] = code + cnt - 1i32
+            let blen = len_idx + 1u64
+            if blen <= 8u64 {
+                let shift = 8u64 - blen
+                let k: i32 = 0i32
+                while k < cnt {
+                    let sym = ht.values[vi + k.to_u64()]
+                    let c_base = (code + k).to_u64() << shift
+                    let span = 1u64 << shift
+                    let packed = (blen.to_u16() << 8u16) | sym.to_u16()
+                    let s: u64 = 0u64
+                    while s < span {
+                        let slot = c_base + s
+                        if slot < 256u64 {
+                            ht.fast[slot] = packed
+                        }
+                        s = s + 1u64
+                    }
+                    k = k + 1i32
+                }
+            }
+            code = code + cnt
+            vi = vi + cnt.to_u64()
+        } else {
+            ht.min_code[len_idx] = 0i32
+            ht.max_code[len_idx] = -1i32
+        }
+        code = code << 1i32
+        len_idx = len_idx + 1u64
+    }
+    ht
+}
+
+priv struct ComponentInfo {
+    pub id: u8,
+    pub h: u32,
+    pub v: u32,
+    pub q_id: u64,
+    pub dc_id: u64,
+    pub ac_id: u64,
+    pub dc_pred: i32,
+}
+
+priv fn ComponentInfo.empty() -> ComponentInfo {
+    ComponentInfo {
+        id: 0u8,
+        h: 1u32,
+        v: 1u32,
+        q_id: 0u64,
+        dc_id: 0u64,
+        ac_id: 0u64,
+        dc_pred: 0i32,
+    }
+}
+
+priv struct BitReader {
+    pub pos: u64,
+    pub end: u64,
+    pub buf: u64,
+    pub cnt: i32,
+    pub marker: u8,
+    pub eof: bool,
+}
+
+priv fn BitReader.new(start: u64, end: u64) -> BitReader {
+    BitReader {
+        pos: start,
+        end,
+        buf: 0u64,
+        cnt: 0i32,
+        marker: 0u8,
+        eof: false,
+    }
+}
+
+priv fn next_entropy_byte(data: [u8], mut br: BitReader) -> u8 {
+    if br.marker != 0u8 || br.eof {
+        return 0u8
+    }
+    while br.pos < br.end {
+        let b = data[br.pos]
+        if b != 0xFFu8 {
+            br.pos = br.pos + 1u64
+            return b
+        }
+        // Skip one or more 0xFF bytes
+        let p = br.pos + 1u64
+        while p < br.end && data[p] == 0xFFu8 {
+            p = p + 1u64
+        }
+        if p >= br.end {
+            br.pos = br.end
+            br.eof = true
+            return 0u8
+        }
+        let nxt = data[p]
+        if nxt == 0x00u8 {
+            // Byte-stuffed literal 0xFF
+            br.pos = p + 1u64
+            return 0xFFu8
+        }
+        // Encountered marker (RST0..RST7, EOI, etc.) — pause at marker
+        br.marker = nxt
+        br.pos = p + 1u64
+        return 0u8
+    }
+    br.eof = true
+    0u8
+}
+
+priv fn ensure_bits(data: [u8], mut br: BitReader, needed: i32) {
+    while br.cnt < needed && br.cnt <= 56i32 {
+        let b = next_entropy_byte(data, mut br)
+        br.buf = (br.buf << 8u64) | b.to_u64()
+        br.cnt = br.cnt + 8i32
+    }
+}
+
+priv fn read_bits(data: [u8], mut br: BitReader, n: i32) -> i32 {
+    if n <= 0i32 {
+        return 0i32
+    }
+    ensure_bits(data, mut br, n)
+    let shift = (br.cnt - n).to_u64()
+    let mask = (1u64 << n.to_u64()) - 1u64
+    let val = ((br.buf >> shift) & mask).to_i32()
+    br.cnt = br.cnt - n
+    val
+}
+
+priv fn decode_huff(data: [u8], mut br: BitReader, ht: HuffTable) -> u8 fails { std.Malformed } {
+    ensure_bits(data, mut br, 16i32)
+    // Fast 8-bit prefix lookup
+    let top8 = ((br.buf >> (br.cnt - 8i32).to_u64()) & 0xFFu64)
+    let entry = ht.fast[top8]
+    if entry != 0u16 {
+        let blen = (entry >> 8u16).to_i32()
+        br.cnt = br.cnt - blen
+        return (entry & 0xFFu16).to_u8()
+    }
+    // Slow path for 9..16-bit codes
+    let code: i32 = ((br.buf >> (br.cnt - 8i32).to_u64()) & 0xFFu64).to_i32()
+    let l: u64 = 8u64
+    while l < 16u64 {
+        let bit = ((br.buf >> (br.cnt - (l.to_i32() + 1i32)).to_u64()) & 1u64).to_i32()
+        code = (code << 1i32) | bit
+        let mx = ht.max_code[l]
+        if mx >= 0i32 && code <= mx {
+            let idx = ht.val_offset[l] + (code - ht.min_code[l]).to_u64()
+            if idx < ht.values.len() {
+                br.cnt = br.cnt - (l.to_i32() + 1i32)
+                return ht.values[idx]
+            }
+            fail std.Malformed { at: br.pos }
+        }
+        l = l + 1u64
+    }
+    fail std.Malformed { at: br.pos }
+}
+
+priv fn consume_restart(data: [u8], mut br: BitReader) {
+    br.buf = 0u64
+    br.cnt = 0i32
+    if br.marker >= 0xD0u8 && br.marker <= 0xD7u8 {
+        br.marker = 0u8
+        return
+    }
+    if br.marker != 0u8 {
+        return
+    }
+    // Advance past any padding bytes / 0xFF fill bytes to consume RSTm if present
+    while br.pos + 1u64 < br.end {
+        if data[br.pos] == 0xFFu8 {
+            let p = br.pos + 1u64
+            while p < br.end && data[p] == 0xFFu8 {
+                p = p + 1u64
+            }
+            if p >= br.end { break }
+            let m = data[p]
+            if m >= 0xD0u8 && m <= 0xD7u8 {
+                br.pos = p + 1u64
+                return
+            }
+            if m == 0x00u8 {
+                // Skip stuffed zero inside padding
+                br.pos = p + 1u64
+                continue
+            }
+            // Non-restart marker (e.g. EOI)
+            br.marker = m
+            br.pos = p + 1u64
+            return
+        }
+        br.pos = br.pos + 1u64
+    }
+}
+
+priv fn receive_extend(bits: i32, nbits: i32) -> i32 {
+    if nbits <= 0i32 {
+        return 0i32
+    }
+    let thresh = 1i32 << (nbits - 1i32)
+    if bits < thresh {
+        bits - ((1i32 << nbits) - 1i32)
+    } else {
+        bits
+    }
+}
+
+priv fn build_cos_table() -> [f64; 64] {
+    let tab: [f64; 64] = [0.0; 64]
+    let inv_sqrt2 = 0.70710678118654752440
+    let u: u64 = 0u64
+    while u < 8u64 {
+        let cu = if u == 0u64 { inv_sqrt2 } else { 1.0 }
+        let x: u64 = 0u64
+        while x < 8u64 {
+            let ang = (2.0 * x.to_f64() + 1.0) * u.to_f64() * blender_blood.math3d.PI / 16.0
+            tab[u * 8u64 + x] = cu * std.f64.cos(ang) * 0.5
+            x = x + 1u64
+        }
+        u = u + 1u64
+    }
+    tab
+}
+
+// Separable 2D 8x8 inverse DCT + level shift (+128.0) + clamp [0, 255].
+priv fn idct_8x8(coeff: [f64; 64], cos_tab: [f64; 64], mut out_px: [f64; 64]) {
+    let tmp: [f64; 64] = [0.0; 64]
+    // 1D row pass
+    let r: u64 = 0u64
+    while r < 8u64 {
+        let ro = r * 8u64
+        let c0 = coeff[ro]
+        let c1 = coeff[ro + 1u64]
+        let c2 = coeff[ro + 2u64]
+        let c3 = coeff[ro + 3u64]
+        let c4 = coeff[ro + 4u64]
+        let c5 = coeff[ro + 5u64]
+        let c6 = coeff[ro + 6u64]
+        let c7 = coeff[ro + 7u64]
+        if c1 == 0.0 && c2 == 0.0 && c3 == 0.0 && c4 == 0.0 && c5 == 0.0 && c6 == 0.0 && c7 == 0.0 {
+            let dc_val = c0 * cos_tab[0u64]
+            tmp[ro] = dc_val; tmp[ro + 1u64] = dc_val; tmp[ro + 2u64] = dc_val; tmp[ro + 3u64] = dc_val
+            tmp[ro + 4u64] = dc_val; tmp[ro + 5u64] = dc_val; tmp[ro + 6u64] = dc_val; tmp[ro + 7u64] = dc_val
+        } else {
+            let x: u64 = 0u64
+            while x < 8u64 {
+                tmp[ro + x] = c0 * cos_tab[x]
+                    + c1 * cos_tab[8u64 + x]
+                    + c2 * cos_tab[16u64 + x]
+                    + c3 * cos_tab[24u64 + x]
+                    + c4 * cos_tab[32u64 + x]
+                    + c5 * cos_tab[40u64 + x]
+                    + c6 * cos_tab[48u64 + x]
+                    + c7 * cos_tab[56u64 + x]
+                x = x + 1u64
+            }
+        }
+        r = r + 1u64
+    }
+
+    // 1D col pass + level shift
+    let col: u64 = 0u64
+    while col < 8u64 {
+        let t0 = tmp[col]
+        let t1 = tmp[8u64 + col]
+        let t2 = tmp[16u64 + col]
+        let t3 = tmp[24u64 + col]
+        let t4 = tmp[32u64 + col]
+        let t5 = tmp[40u64 + col]
+        let t6 = tmp[48u64 + col]
+        let t7 = tmp[56u64 + col]
+        if t1 == 0.0 && t2 == 0.0 && t3 == 0.0 && t4 == 0.0 && t5 == 0.0 && t6 == 0.0 && t7 == 0.0 {
+            let v = blender_blood.math3d.clamp_f64(t0 * cos_tab[0u64] + 128.0, 0.0, 255.0)
+            out_px[col] = v; out_px[8u64 + col] = v; out_px[16u64 + col] = v; out_px[24u64 + col] = v
+            out_px[32u64 + col] = v; out_px[40u64 + col] = v; out_px[48u64 + col] = v; out_px[56u64 + col] = v
+        } else {
+            let y: u64 = 0u64
+            while y < 8u64 {
+                let s = t0 * cos_tab[y]
+                    + t1 * cos_tab[8u64 + y]
+                    + t2 * cos_tab[16u64 + y]
+                    + t3 * cos_tab[24u64 + y]
+                    + t4 * cos_tab[32u64 + y]
+                    + t5 * cos_tab[40u64 + y]
+                    + t6 * cos_tab[48u64 + y]
+                    + t7 * cos_tab[56u64 + y]
+                out_px[y * 8u64 + col] = blender_blood.math3d.clamp_f64(s + 128.0, 0.0, 255.0)
+                y = y + 1u64
+            }
+        }
+        col = col + 1u64
+    }
+}
+
+priv fn clamp_u8(v: f64) -> u8 {
+    let x = if v < 0.0 { 0.0 } else if v > 255.0 { 255.0 } else { v }
+    (x + 0.5).to_u8()
+}
+
+// Decode a baseline JPEG (SOF0, 8-bit) byte slice into a top-down RGBA8 RgbaImage.
+pub fn decode_jpeg(data: [u8]) -> blender_blood.png_decode.RgbaImage fails { std.Malformed } {
+    if !is_jpeg(data) {
+        fail std.Malformed { at: 0u64 }
+    }
+
+    let qtables = Vec.with_capacity<Vec<f64>>(4u64)
+    let qt_valid: [bool; 4] = [false; 4]
+    let qi: u64 = 0u64
+    while qi < 4u64 {
+        qtables.push(Vec.filled<f64>(64u64, 1.0))
+        qi = qi + 1u64
+    }
+
+    let dc_tables = Vec.with_capacity<HuffTable>(4u64)
+    let ac_tables = Vec.with_capacity<HuffTable>(4u64)
+    let hi: u64 = 0u64
+    while hi < 4u64 {
+        dc_tables.push(HuffTable.empty())
+        ac_tables.push(HuffTable.empty())
+        hi = hi + 1u64
+    }
+
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let num_comp: u64 = 0u64
+    let comps = Vec.new<ComponentInfo>()
+    let restart_interval: u64 = 0u64
+    let saw_sof0 = false
+    let scan_start: u64 = 0u64
+    let saw_sos = false
+
+    let pos: u64 = 2u64
+    let n = data.len()
+    while pos < n {
+        if data[pos] != 0xFFu8 {
+            pos = pos + 1u64
+            continue
+        }
+        while pos < n && data[pos] == 0xFFu8 {
+            pos = pos + 1u64
+        }
+        if pos >= n { break }
+        let marker = data[pos]
+        pos = pos + 1u64
+
+        if marker == 0xD9u8 { break } // EOI
+        if marker == 0x00u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD8u8) {
+            continue
+        }
+        if pos + 2u64 > n { fail std.Malformed { at: pos } }
+        let seg_len = blender_blood.math3d.read_u16_be(data, pos).to_u64()
+        if seg_len < 2u64 || pos + seg_len > n {
+            fail std.Malformed { at: pos }
+        }
+        let seg_start = pos + 2u64
+        let seg_end = pos + seg_len
+
+        if marker == 0xDBu8 {
+            // DQT: Quantization tables (stored in zigzag order)
+            let p = seg_start
+            while p < seg_end {
+                let pq_tq = data[p]
+                p = p + 1u64
+                let pq = pq_tq >> 4u8
+                let tq = (pq_tq & 0x0Fu8).to_u64()
+                if tq >= 4u64 || (pq != 0u8 && pq != 1u8) {
+                    fail std.Malformed { at: p }
+                }
+                let qsz: u64 = if pq == 0u8 { 64u64 } else { 128u64 }
+                if p + qsz > seg_end { fail std.Malformed { at: p } }
+                let k: u64 = 0u64
+                while k < 64u64 {
+                    let qv = if pq == 0u8 {
+                        data[p + k].to_f64()
+                    } else {
+                        blender_blood.math3d.read_u16_be(data, p + k * 2u64).to_f64()
+                    }
+                    qtables[tq][k] = qv
+                    k = k + 1u64
+                }
+                qt_valid[tq] = true
+                p = p + qsz
+            }
+        } else if marker == 0xC4u8 {
+            // DHT: Huffman tables
+            let p = seg_start
+            while p < seg_end {
+                if p + 17u64 > seg_end { fail std.Malformed { at: p } }
+                let tc_th = data[p]
+                p = p + 1u64
+                let tc = tc_th >> 4u8
+                let th = (tc_th & 0x0Fu8).to_u64()
+                if th >= 4u64 || tc > 1u8 {
+                    fail std.Malformed { at: p }
+                }
+                let counts: [u8; 16] = [0u8; 16]
+                let total: u64 = 0u64
+                let ci: u64 = 0u64
+                while ci < 16u64 {
+                    counts[ci] = data[p + ci]
+                    total = total + data[p + ci].to_u64()
+                    ci = ci + 1u64
+                }
+                p = p + 16u64
+                if p + total > seg_end { fail std.Malformed { at: p } }
+                let vals = Vec.with_capacity<u8>(total)
+                let vi: u64 = 0u64
+                while vi < total {
+                    vals.push(data[p + vi])
+                    vi = vi + 1u64
+                }
+                p = p + total
+                let ht = build_huff_table(counts, move vals)
+                if tc == 0u8 {
+                    dc_tables[th] = move ht
+                } else {
+                    ac_tables[th] = move ht
+                }
+            }
+        } else if marker == 0xDDu8 {
+            // DRI: Restart interval
+            if seg_len < 4u64 { fail std.Malformed { at: seg_start } }
+            restart_interval = blender_blood.math3d.read_u16_be(data, seg_start).to_u64()
+        } else if marker == 0xC0u8 {
+            // SOF0: Baseline DCT
+            if seg_len < 8u64 { fail std.Malformed { at: seg_start } }
+            let prec = data[seg_start]
+            if prec != 8u8 { fail std.Malformed { at: seg_start } }
+            height = blender_blood.math3d.read_u16_be(data, seg_start + 1u64).to_u32()
+            width = blender_blood.math3d.read_u16_be(data, seg_start + 3u64).to_u32()
+            num_comp = data[seg_start + 5u64].to_u64()
+            if width == 0u32 || height == 0u32 || width > MAX_DIM || height > MAX_DIM {
+                fail std.Malformed { at: seg_start }
+            }
+            if num_comp != 1u64 && num_comp != 3u64 {
+                fail std.Malformed { at: seg_start + 5u64 }
+            }
+            if seg_start + 6u64 + num_comp * 3u64 > seg_end {
+                fail std.Malformed { at: seg_start }
+            }
+            comps = Vec.with_capacity<ComponentInfo>(num_comp)
+            let ci: u64 = 0u64
+            while ci < num_comp {
+                let off = seg_start + 6u64 + ci * 3u64
+                let cid = data[off]
+                let hv = data[off + 1u64]
+                let ch = (hv >> 4u8).to_u32()
+                let cv = (hv & 0x0Fu8).to_u32()
+                let tq = data[off + 2u64].to_u64()
+                if ch == 0u32 || ch > 4u32 || cv == 0u32 || cv > 4u32 || tq >= 4u64 {
+                    fail std.Malformed { at: off }
+                }
+                comps.push(ComponentInfo {
+                    id: cid, h: ch, v: cv, q_id: tq, dc_id: 0u64, ac_id: 0u64, dc_pred: 0i32,
+                })
+                ci = ci + 1u64
+            }
+            saw_sof0 = true
+        } else if marker == 0xC1u8 || marker == 0xC2u8 || marker == 0xC3u8
+            || marker == 0xC5u8 || marker == 0xC6u8 || marker == 0xC7u8
+            || marker == 0xC9u8 || marker == 0xCAu8 || marker == 0xCBu8
+            || marker == 0xCDu8 || marker == 0xCEu8 || marker == 0xCFu8
+        {
+            // Non-baseline JPEG frame (e.g., progressive SOF2) — unsupported
+            fail std.Malformed { at: seg_start }
+        } else if marker == 0xDAu8 {
+            // SOS: Start of Scan
+            if !saw_sof0 { fail std.Malformed { at: seg_start } }
+            let ns = data[seg_start].to_u64()
+            if ns != num_comp || seg_start + 1u64 + ns * 2u64 + 3u64 > seg_end {
+                fail std.Malformed { at: seg_start }
+            }
+            let si: u64 = 0u64
+            while si < ns {
+                let off = seg_start + 1u64 + si * 2u64
+                let sel = data[off]
+                let td_ta = data[off + 1u64]
+                let td = (td_ta >> 4u8).to_u64()
+                let ta = (td_ta & 0x0Fu8).to_u64()
+                if td >= 4u64 || ta >= 4u64 { fail std.Malformed { at: off } }
+                let matched = false
+                let ci: u64 = 0u64
+                while ci < num_comp {
+                    if comps[ci].id == sel {
+                        comps[ci].dc_id = td
+                        comps[ci].ac_id = ta
+                        matched = true
+                        break
+                    }
+                    ci = ci + 1u64
+                }
+                if !matched { fail std.Malformed { at: off } }
+                si = si + 1u64
+            }
+            let ss = data[seg_start + 1u64 + ns * 2u64]
+            let se = data[seg_start + 2u64 + ns * 2u64]
+            if ss != 0u8 || se != 63u8 {
+                fail std.Malformed { at: seg_start }
+            }
+            scan_start = seg_end
+            saw_sos = true
+            break
+        }
+        pos = seg_end
+    }
+
+    if !saw_sof0 || !saw_sos {
+        fail std.Malformed { at: pos }
+    }
+
+    // Validate referenced tables
+    let h_max: u32 = 1u32
+    let v_max: u32 = 1u32
+    let vi_c: u64 = 0u64
+    while vi_c < num_comp {
+        let c = comps[vi_c]
+        if !qt_valid[c.q_id] || !dc_tables[c.dc_id].valid || !ac_tables[c.ac_id].valid {
+            fail std.Malformed { at: scan_start }
+        }
+        if c.h > h_max { h_max = c.h }
+        if c.v > v_max { v_max = c.v }
+        vi_c = vi_c + 1u64
+    }
+
+    let mcu_w = h_max * 8u32
+    let mcu_h = v_max * 8u32
+    let mcus_x = (width + mcu_w - 1u32) / mcu_w
+    let mcus_y = (height + mcu_h - 1u32) / mcu_h
+
+    let w_u = width.to_u64()
+    let h_u = height.to_u64()
+    let rgba = Vec.filled<u8>(w_u * h_u * 4u64, 255u8)
+    let cos_tab = build_cos_table()
+    let br = BitReader.new(scan_start, n)
+
+    // Per-component sample buffers for one MCU (at most 4x4 = 16 blocks per component)
+    let mcu_comp_sz = (mcu_w.to_u64()) * (mcu_h.to_u64())
+    let y_buf = Vec.filled<f64>(mcu_comp_sz, 0.0)
+    let cb_buf = Vec.filled<f64>(mcu_comp_sz, 128.0)
+    let cr_buf = Vec.filled<f64>(mcu_comp_sz, 128.0)
+    let coeff: [f64; 64] = [0.0; 64]
+    let block_px: [f64; 64] = [0.0; 64]
+
+    let mcus_done: u64 = 0u64
+    let my: u32 = 0u32
+    while my < mcus_y {
+        let mx: u32 = 0u32
+        while mx < mcus_x {
+            if restart_interval > 0u64 && mcus_done > 0u64 && (mcus_done % restart_interval) == 0u64 {
+                consume_restart(data, mut br)
+                let rc: u64 = 0u64
+                while rc < num_comp {
+                    comps[rc].dc_pred = 0i32
+                    rc = rc + 1u64
+                }
+            }
+
+            let ci: u64 = 0u64
+            while ci < num_comp {
+                let comp = comps[ci]
+                let qt = qtables[comp.q_id]
+                let dc_ht = dc_tables[comp.dc_id]
+                let ac_ht = ac_tables[comp.ac_id]
+                let comp_w = (comp.h * 8u32).to_u64()
+
+                let bv: u32 = 0u32
+                while bv < comp.v {
+                    let bh: u32 = 0u32
+                    while bh < comp.h {
+                        // Zero coefficient buffer
+                        let zi: u64 = 0u64
+                        while zi < 64u64 { coeff[zi] = 0.0; zi = zi + 1u64 }
+
+                        // Decode DC coefficient
+                        let s_dc = decode_huff(data, mut br, dc_ht)?.to_i32()
+                        if s_dc > 11i32 { fail std.Malformed { at: br.pos } }
+                        let dc_diff = if s_dc > 0i32 {
+                            receive_extend(read_bits(data, mut br, s_dc), s_dc)
+                        } else {
+                            0i32
+                        }
+                        let dc_val = comps[ci].dc_pred + dc_diff
+                        comps[ci].dc_pred = dc_val
+                        coeff[0u64] = dc_val.to_f64() * qt[0u64]
+
+                        // Decode AC coefficients (zigzag indices 1..63)
+                        let k: u64 = 1u64
+                        while k < 64u64 {
+                            let rs = decode_huff(data, mut br, ac_ht)?
+                            let r = (rs >> 4u8).to_u64()
+                            let s = (rs & 0x0Fu8).to_i32()
+                            if s == 0i32 {
+                                if r == 15u64 {
+                                    // ZRL: skip 16 zeros
+                                    k = k + 16u64
+                                } else {
+                                    // EOB: remaining coefficients are zero
+                                    break
+                                }
+                            } else {
+                                k = k + r
+                                if k >= 64u64 { break }
+                                let ac_bits = read_bits(data, mut br, s)
+                                let ac_val = receive_extend(ac_bits, s)
+                                coeff[ZIGZAG[k]] = ac_val.to_f64() * qt[k]
+                                k = k + 1u64
+                            }
+                        }
+
+                        idct_8x8(coeff, cos_tab, mut block_px)
+
+                        // Scatter 8x8 block into component MCU buffer
+                        let bx = (bh * 8u32).to_u64()
+                        let by = (bv * 8u32).to_u64()
+                        let py: u64 = 0u64
+                        while py < 8u64 {
+                            let dst_row = (by + py) * comp_w + bx
+                            let src_row = py * 8u64
+                            let px: u64 = 0u64
+                            while px < 8u64 {
+                                let v_px = block_px[src_row + px]
+                                if ci == 0u64 {
+                                    y_buf[dst_row + px] = v_px
+                                } else if ci == 1u64 {
+                                    cb_buf[dst_row + px] = v_px
+                                } else {
+                                    cr_buf[dst_row + px] = v_px
+                                }
+                                px = px + 1u64
+                            }
+                            py = py + 1u64
+                        }
+                        bh = bh + 1u32
+                    }
+                    bv = bv + 1u32
+                }
+                ci = ci + 1u64
+            }
+
+            // Convert MCU to RGB and write clipped pixels into output RGBA8 buffer
+            let origin_x = (mx * mcu_w).to_u64()
+            let origin_y = (my * mcu_h).to_u64()
+            let max_py = if origin_y + mcu_h.to_u64() <= h_u { mcu_h.to_u64() } else { h_u - origin_y }
+            let max_px = if origin_x + mcu_w.to_u64() <= w_u { mcu_w.to_u64() } else { w_u - origin_x }
+
+            if num_comp == 1u64 {
+                let cw0 = (comps[0u64].h * 8u32).to_u64()
+                let py: u64 = 0u64
+                while py < max_py {
+                    let sy = (py * comps[0u64].v.to_u64()) / v_max.to_u64()
+                    let dst_r = (origin_y + py) * w_u + origin_x
+                    let px: u64 = 0u64
+                    while px < max_px {
+                        let sx = (px * comps[0u64].h.to_u64()) / h_max.to_u64()
+                        let g = clamp_u8(y_buf[sy * cw0 + sx])
+                        let dp = (dst_r + px) * 4u64
+                        rgba[dp] = g
+                        rgba[dp + 1u64] = g
+                        rgba[dp + 2u64] = g
+                        rgba[dp + 3u64] = 255u8
+                        px = px + 1u64
+                    }
+                    py = py + 1u64
+                }
+            } else {
+                let yh = comps[0u64].h.to_u64(); let yv = comps[0u64].v.to_u64(); let yw = yh * 8u64
+                let cbh = comps[1u64].h.to_u64(); let cbv = comps[1u64].v.to_u64(); let cbw = cbh * 8u64
+                let crh = comps[2u64].h.to_u64(); let crv = comps[2u64].v.to_u64(); let crw = crh * 8u64
+                let hm = h_max.to_u64()
+                let vm = v_max.to_u64()
+
+                let py: u64 = 0u64
+                while py < max_py {
+                    let yy = (py * yv) / vm
+                    let cby = (py * cbv) / vm
+                    let cry = (py * crv) / vm
+                    let dst_r = (origin_y + py) * w_u + origin_x
+                    let px: u64 = 0u64
+                    while px < max_px {
+                        let yx = (px * yh) / hm
+                        let cbx = (px * cbh) / hm
+                        let crx = (px * crh) / hm
+                        let lv = y_buf[yy * yw + yx]
+                        let cb = cb_buf[cby * cbw + cbx] - 128.0
+                        let cr = cr_buf[cry * crw + crx] - 128.0
+                        let r = lv + 1.402 * cr
+                        let g = lv - 0.344136 * cb - 0.714136 * cr
+                        let b = lv + 1.772 * cb
+                        let dp = (dst_r + px) * 4u64
+                        rgba[dp] = clamp_u8(r)
+                        rgba[dp + 1u64] = clamp_u8(g)
+                        rgba[dp + 2u64] = clamp_u8(b)
+                        rgba[dp + 3u64] = 255u8
+                        px = px + 1u64
+                    }
+                    py = py + 1u64
+                }
+            }
+
+            mcus_done = mcus_done + 1u64
+            mx = mx + 1u32
+        }
+        my = my + 1u32
+    }
+
+    blender_blood.png_decode.RgbaImage { width, height, pixels: rgba }
+}

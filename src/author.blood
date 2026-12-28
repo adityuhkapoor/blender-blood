@@ -56,6 +56,7 @@ pub struct AuthorObject {
     pub scale: blender_blood.math3d.Vec3,
     pub mesh: blender_blood.mesh.Mesh,
     pub face_smooth: Vec<bool>,
+    pub modifiers: Vec<blender_blood.modifiers.ModifierSpec>,
     pub has_skin: bool,
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f64; 4]>,
@@ -1673,7 +1674,8 @@ pub fn parse_scene_json(data: [u8], base_dir: str) -> AuthorScene needs { std.sy
                     }
                     let .Some(bytes) = dec_opt else { fail std.Malformed { at: mi } }
                     png_bytes = move bytes
-                    tex_file = "${mname}_albedo.png"
+                    let ext_sfx = if blender_blood.jpg_decode.is_jpeg(png_bytes.view_of()) { "jpg" } else { "png" }
+                    tex_file = "${mname}_albedo.$ext_sfx"
                 }
             }
             let pt_opt: Option<std.json.Cursor> = try { mo.opt_field("procedural_texture")? } catch { std.json.Bad { .. } => Option.None }
@@ -1698,6 +1700,16 @@ pub fn parse_scene_json(data: [u8], base_dir: str) -> AuthorScene needs { std.sy
                 if pinfo_opt is .Some(pi) {
                     tw = pi.width
                     th = pi.height
+                } else if blender_blood.jpg_decode.is_jpeg(png_bytes.view_of()) {
+                    let jdim_opt: Option<(u32, u32)> = try {
+                        Option.Some(blender_blood.jpg_decode.probe_jpeg_dims(png_bytes.view_of())?)
+                    } catch {
+                        std.Malformed { .. } => Option.None
+                    }
+                    if jdim_opt is .Some((jw, jh)) {
+                        tw = jw
+                        th = jh
+                    }
                 }
                 mat.has_base_color_tex = true
                 mat.texture_name = tex_file.clone()
@@ -1779,6 +1791,73 @@ pub fn parse_scene_json(data: [u8], base_dir: str) -> AuthorScene needs { std.sy
             let scl = read_vec3_field(oo, "scale", blender_blood.math3d.VEC3_ONE)
 
             let (mesh, face_smooth) = parse_object_mesh(oo)
+
+            // Optional declarative modifier stack
+            let modifiers = Vec.new<blender_blood.modifiers.ModifierSpec>()
+            let mod_opt: Option<std.json.Cursor> = try { oo.opt_field("modifiers")? } catch { std.json.Bad { .. } => Option.None }
+            if mod_opt is .Some(mcur_in) {
+                let mcur = mcur_in
+                while true {
+                    let me = try { mcur.next_elem()? } catch { std.json.Bad { .. } => break }
+                    let .Some(mo) = me else { break }
+                    let mtype = blender_blood.cli.to_ascii_lower(str_field_or(mo, "type", ""))
+                    if mtype == "mirror" {
+                        let ax_s = str_field_or(mo, "axis", "x")
+                        let ax = blender_blood.modifiers.parse_axis(ax_s) ?? blender_blood.modifiers.Axis.X
+                        let eps = try { mo.f64_or("weld_eps", 0.0001)? } catch { std.json.Bad { .. } => 0.0001 }
+                        modifiers.push(blender_blood.modifiers.ModifierSpec {
+                            kind: blender_blood.modifiers.ModifierKind.Mirror,
+                            axis: ax, count: 1u32, amount: eps, param: 0.0, dx: 0.0, dy: 0.0, dz: 0.0,
+                        })
+                    } else if mtype == "array_linear" || mtype == "array" {
+                        let cnt = (try { mo.u64_or("count", 2u64)? } catch { std.json.Bad { .. } => 2u64 }).to_u32()
+                        let off_v = read_vec3_field(mo, "offset", blender_blood.math3d.VEC3_ZERO)
+                        let dx = try { mo.f64_or("dx", off_v.x)? } catch { std.json.Bad { .. } => off_v.x }
+                        let dy = try { mo.f64_or("dy", off_v.y)? } catch { std.json.Bad { .. } => off_v.y }
+                        let dz = try { mo.f64_or("dz", off_v.z)? } catch { std.json.Bad { .. } => off_v.z }
+                        modifiers.push(blender_blood.modifiers.ModifierSpec {
+                            kind: blender_blood.modifiers.ModifierKind.ArrayLinear,
+                            axis: blender_blood.modifiers.Axis.X, count: cnt, amount: 0.0, param: 0.0, dx, dy, dz,
+                        })
+                    } else if mtype == "array_radial" {
+                        let cnt = (try { mo.u64_or("count", 4u64)? } catch { std.json.Bad { .. } => 4u64 }).to_u32()
+                        let ax_s = str_field_or(mo, "axis", "y")
+                        let ax = blender_blood.modifiers.parse_axis(ax_s) ?? blender_blood.modifiers.Axis.Y
+                        let default_step = if cnt > 0u32 { 360.0 / cnt.to_f64() } else { 90.0 }
+                        let step = try { mo.f64_or("step_deg", default_step)? } catch { std.json.Bad { .. } => default_step }
+                        modifiers.push(blender_blood.modifiers.ModifierSpec {
+                            kind: blender_blood.modifiers.ModifierKind.ArrayRadial,
+                            axis: ax, count: cnt, amount: step, param: 0.0, dx: 0.0, dy: 0.0, dz: 0.0,
+                        })
+                    } else if mtype == "solidify" {
+                        let th = try { mo.f64_or("thickness", 0.05)? } catch { std.json.Bad { .. } => 0.05 }
+                        modifiers.push(blender_blood.modifiers.ModifierSpec {
+                            kind: blender_blood.modifiers.ModifierKind.Solidify,
+                            axis: blender_blood.modifiers.Axis.X, count: 1u32, amount: th, param: 0.0, dx: 0.0, dy: 0.0, dz: 0.0,
+                        })
+                    } else if mtype == "subdivide" || mtype == "subdivide_loop" {
+                        let lv = (try { mo.u64_or("levels", 1u64)? } catch { std.json.Bad { .. } => 1u64 }).to_u32()
+                        modifiers.push(blender_blood.modifiers.ModifierSpec {
+                            kind: blender_blood.modifiers.ModifierKind.SubdivideLoop,
+                            axis: blender_blood.modifiers.Axis.X, count: lv, amount: 0.0, param: 0.0, dx: 0.0, dy: 0.0, dz: 0.0,
+                        })
+                    } else if mtype == "bevel" || mtype == "bevel_edges" {
+                        let w = try { mo.f64_or("width", 0.02)? } catch { std.json.Bad { .. } => 0.02 }
+                        let ang = try { mo.f64_or("angle_deg", 35.0)? } catch { std.json.Bad { .. } => 35.0 }
+                        modifiers.push(blender_blood.modifiers.ModifierSpec {
+                            kind: blender_blood.modifiers.ModifierKind.BevelEdges,
+                            axis: blender_blood.modifiers.Axis.X, count: 1u32, amount: w, param: ang, dx: 0.0, dy: 0.0, dz: 0.0,
+                        })
+                    }
+                }
+            }
+            if !modifiers.is_empty() {
+                let prev_smooth = if !face_smooth.is_empty() { face_smooth[0u64] } else { false }
+                mesh = blender_blood.modifiers.apply_stack(mesh, modifiers)
+                if face_smooth.len() != mesh.tri_count() {
+                    face_smooth = Vec.filled<bool>(mesh.tri_count(), prev_smooth)
+                }
+            }
 
             // Optional UV projection
             let uv_mode = str_field_or(oo, "uv_project", "")
@@ -1865,6 +1944,7 @@ pub fn parse_scene_json(data: [u8], base_dir: str) -> AuthorScene needs { std.sy
                 scale: scl,
                 mesh: move mesh,
                 face_smooth: move face_smooth,
+                modifiers: move modifiers,
                 has_skin,
                 joints: move joints,
                 weights: move weights,

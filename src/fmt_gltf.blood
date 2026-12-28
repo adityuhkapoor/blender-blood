@@ -903,6 +903,176 @@ pub fn load_gltf_file(path: str) -> blender_blood.mesh.Mesh needs { std.sys.Fs }
     parse_gltf_json_and_buffers(raw.view_of(), move buffers, "gltf")?
 }
 
+// Extract and decode embedded/URI baseColor images (PNG or JPEG) from a GLB or glTF JSON+buffers.
+// Returns (per-material texture index into returned images Vec, decoded RgbaImage list).
+priv fn extract_textures_from_json(
+    json_bytes: [u8],
+    buffers: Vec<Vec<u8>>,
+    parent_dir: str,
+    allow_fs: bool,
+) -> (Vec<i64>, Vec<blender_blood.png_decode.RgbaImage>) needs { std.sys.Fs } {
+    let mat_tex = Vec.new<i64>()
+    let decoded = Vec.new<blender_blood.png_decode.RgbaImage>()
+    if json_bytes.is_empty() {
+        return (mat_tex, decoded)
+    }
+    let root = std.json.Cursor.new(json_bytes)
+
+    // Parse bufferViews[]
+    let bvs = Vec.new<GltfBufferView>()
+    let bvs_opt: Option<std.json.Cursor> = try { root.opt_field("bufferViews")? } catch { std.json.Bad { .. } => Option.None }
+    if bvs_opt is .Some(bcur_in) {
+        let bcur = bcur_in
+        while true {
+            let be = try { bcur.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(bo) = be else { break }
+            let buf_i = try { bo.u64_or("buffer", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+            let off = try { bo.u64_or("byteOffset", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+            let len = try { bo.u64_or("byteLength", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+            let strd = try { bo.u64_or("byteStride", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+            bvs.push(GltfBufferView { buffer: buf_i, byte_offset: off, byte_length: len, byte_stride: strd })
+        }
+    }
+
+    // Parse images[] and decode PNG/JPEG payloads
+    let img_map = Vec.new<i64>()
+    let imgs_opt: Option<std.json.Cursor> = try { root.opt_field("images")? } catch { std.json.Bad { .. } => Option.None }
+    if imgs_opt is .Some(icur_in) {
+        let icur = icur_in
+        while true {
+            let ie = try { icur.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(io) = ie else { break }
+            let raw_bytes = Vec.new<u8>()
+            let bv_i = try { io.i64_or("bufferView", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
+            if bv_i >= 0i64 && bv_i.to_u64() < bvs.len() {
+                let bv = bvs[bv_i.to_u64()]
+                if bv.buffer < buffers.len() {
+                    let bview = buffers[bv.buffer].view_of()
+                    if bv.byte_offset + bv.byte_length <= bview.len() {
+                        let tmp = std.bytes.Bytes.with_capacity(bv.byte_length)
+                        tmp.push_bytes(bview[bv.byte_offset..(bv.byte_offset + bv.byte_length)])
+                        raw_bytes = tmp.into_vec()
+                    }
+                }
+            }
+            if raw_bytes.is_empty() {
+                let uri_opt: Option<str> = try { io.opt_str("uri")? } catch { std.json.Bad { .. } => Option.None }
+                if uri_opt is .Some(uri) && !uri.is_empty() {
+                    if decode_data_uri_base64(uri) is .Some(dbytes) {
+                        raw_bytes = move dbytes
+                    } else if allow_fs && !parent_dir.is_empty() {
+                        let full = std.path.join(parent_dir, uri)
+                        let fopt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(full)?) } catch { std.sys.IoError { .. } => Option.None }
+                        if fopt is .Some(fb) { raw_bytes = move fb }
+                    }
+                }
+            }
+            if !raw_bytes.is_empty() {
+                let dec_opt: Option<blender_blood.png_decode.RgbaImage> = try {
+                    Option.Some(blender_blood.png_decode.decode_image(raw_bytes.view_of())?)
+                } catch {
+                    std.Malformed { .. } => Option.None
+                }
+                if dec_opt is .Some(rgba) {
+                    img_map.push(decoded.len().to_i64())
+                    decoded.push(rgba)
+                } else {
+                    img_map.push(-1i64)
+                }
+            } else {
+                img_map.push(-1i64)
+            }
+        }
+    }
+
+    // Parse textures[] -> image index
+    let tex_to_img = Vec.new<i64>()
+    let tcur_opt: Option<std.json.Cursor> = try { root.opt_field("textures")? } catch { std.json.Bad { .. } => Option.None }
+    if tcur_opt is .Some(tcur_in) {
+        let tcur = tcur_in
+        while true {
+            let te = try { tcur.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(to) = te else { break }
+            let src = try { to.i64_or("source", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
+            if src >= 0i64 && src.to_u64() < img_map.len() {
+                tex_to_img.push(img_map[src.to_u64()])
+            } else {
+                tex_to_img.push(-1i64)
+            }
+        }
+    }
+
+    // Map materials[].pbrMetallicRoughness.baseColorTexture.index -> decoded texture index
+    let mcur_opt: Option<std.json.Cursor> = try { root.opt_field("materials")? } catch { std.json.Bad { .. } => Option.None }
+    if mcur_opt is .Some(mcur_in) {
+        let mcur = mcur_in
+        while true {
+            let me = try { mcur.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(mo) = me else { break }
+            let mapped: i64 = -1i64
+            let pbr_opt: Option<std.json.Cursor> = try { mo.opt_field("pbrMetallicRoughness")? } catch { std.json.Bad { .. } => Option.None }
+            if pbr_opt is .Some(pbr) {
+                let bct_opt: Option<std.json.Cursor> = try { pbr.opt_field("baseColorTexture")? } catch { std.json.Bad { .. } => Option.None }
+                if bct_opt is .Some(bt) {
+                    let tid = try { bt.i64_or("index", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
+                    if tid >= 0i64 && tid.to_u64() < tex_to_img.len() {
+                        mapped = tex_to_img[tid.to_u64()]
+                    }
+                }
+            }
+            mat_tex.push(mapped)
+        }
+    }
+
+    (mat_tex, decoded)
+}
+
+// Extract and decode embedded PNG/JPEG textures from a GLB binary buffer.
+pub fn extract_glb_textures(data: [u8]) -> (Vec<i64>, Vec<blender_blood.png_decode.RgbaImage>) needs { std.sys.Fs } {
+    if data.len() < 20u64 {
+        return (Vec.new<i64>(), Vec.new<blender_blood.png_decode.RgbaImage>())
+    }
+    let magic = blender_blood.math3d.read_u32_le(data, 0u64)
+    let version = blender_blood.math3d.read_u32_le(data, 4u64)
+    let total_len = blender_blood.math3d.read_u32_le(data, 8u64).to_u64()
+    if magic != GLB_MAGIC || version != 2u32 || total_len > data.len() || total_len < 20u64 {
+        return (Vec.new<i64>(), Vec.new<blender_blood.png_decode.RgbaImage>())
+    }
+    let pos: u64 = 12u64
+    let json_start: u64 = 0u64
+    let json_end: u64 = 0u64
+    let has_json = false
+    let buffers = Vec.new<Vec<u8>>()
+    while pos + 8u64 <= total_len {
+        let clen = blender_blood.math3d.read_u32_le(data, pos).to_u64()
+        let ctype = blender_blood.math3d.read_u32_le(data, pos + 4u64)
+        let cstart = pos + 8u64
+        if cstart + clen > total_len { break }
+        if ctype == GLB_CHUNK_JSON && !has_json {
+            json_start = cstart
+            json_end = cstart + clen
+            has_json = true
+        } else if ctype == GLB_CHUNK_BIN {
+            let b = std.bytes.Bytes.with_capacity(clen)
+            b.push_bytes(data[cstart..(cstart + clen)])
+            buffers.push(b.into_vec())
+        }
+        pos = cstart + clen
+    }
+    if !has_json {
+        return (Vec.new<i64>(), Vec.new<blender_blood.png_decode.RgbaImage>())
+    }
+    extract_textures_from_json(data[json_start..json_end], buffers, "", false)
+}
+
+// Extract and decode embedded data: URI or external relative PNG/JPEG textures from a .gltf file.
+pub fn extract_gltf_textures_file(path: str) -> (Vec<i64>, Vec<blender_blood.png_decode.RgbaImage>) needs { std.sys.Fs } {
+    let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(raw) = raw_opt else { return (Vec.new<i64>(), Vec.new<blender_blood.png_decode.RgbaImage>()) }
+    let parent_dir = try { std.path.parent(path)? } catch { std.NotFound => "." }
+    extract_textures_from_json(raw.view_of(), Vec.new<Vec<u8>>(), parent_dir, true)
+}
+
 priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
     out.push_byte(34u8)
     let i: u64 = 0u64
@@ -1133,9 +1303,10 @@ pub fn encode_glb_with_ext(
         }
     }
 
-    // Embedded PNG image bufferViews
+    // Embedded image bufferViews (PNG or JPEG)
     let img_offs = Vec.new<u64>()
     let img_lens = Vec.new<u64>()
+    let img_mimes = Vec.new<str>()
     let mat_img_idx = Vec.filled<i64>(m.materials.len(), -1i64)
     let mi_img: u64 = 0u64
     while mi_img < m.materials.len() && mi_img < mat_exts.len() {
@@ -1144,9 +1315,15 @@ pub fn encode_glb_with_ext(
             let start = bin.len()
             bin.push_bytes(mat_exts[mi_img].png_bytes.view_of())
             let plen = mat_exts[mi_img].png_bytes.len()
+            let mime = if blender_blood.jpg_decode.is_jpeg(mat_exts[mi_img].png_bytes.view_of()) {
+                "image/jpeg"
+            } else {
+                "image/png"
+            }
             mat_img_idx[mi_img] = img_offs.len().to_i64()
             img_offs.push(start)
             img_lens.push(plen)
+            img_mimes.push(mime)
         }
         mi_img = mi_img + 1u64
     }
@@ -1396,7 +1573,7 @@ pub fn encode_glb_with_ext(
         while imi < img_offs.len() {
             if imi > 0u64 { js.push_byte(44u8) }
             js.push_str("{\"bufferView\":"); js.push_u64(img_bv_base + imi)
-            js.push_str(",\"mimeType\":\"image/png\"}")
+            js.push_str(",\"mimeType\":\""); js.push_str(img_mimes[imi]); js.push_str("\"}")
             imi = imi + 1u64
         }
         js.push_str("],\"textures\":[")

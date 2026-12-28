@@ -34,7 +34,7 @@ priv fn run_info() -> i32
     msg.push("platform: $plat/$arch (cpus=$cpus)\n")
     msg.push("upstream_blender: $real_bin\n")
     msg.push("formats: glb, gltf, obj+mtl, stl (bin/ascii), ply (bin/ascii), fbx (binary 7.x), blend (raw/gzip/zstd + SDNA)\n")
-    msg.push("features: inspect, audit (--max-tris), convert (incl. .blend in/out, .gltf, axis/rotate/translate), merge, decimate (weighted QEM), sweep, lod, build (author/bevel/UV/normals/materials/pose), render (PBR+shadow+SSAO), turntable, fallback-stats/gaps, safe execv fallback\n")
+    msg.push("features: inspect, audit (--max-tris), convert (incl. .blend in/out, .gltf, axis/rotate/translate), merge, modify (mirror/array/solidify/subdivide/bevel), decimate (weighted QEM), sweep, lod, build (author/bevel/UV/normals/materials/pose), render (PBR+shadow+SSAO), turntable, fallback-stats/gaps, safe execv fallback\n")
     write_out_quiet(msg)
 }
 
@@ -84,6 +84,8 @@ priv fn dispatch(mut args: Vec<str>) -> i32
                 blender_blood.cli.run_convert(args)
             } else if cmd == "merge" {
                 blender_blood.cli.run_merge(args)
+            } else if cmd == "modify" {
+                blender_blood.cli.run_modify(args)
             } else if cmd == "decimate" {
                 blender_blood.cli.run_decimate(args)
             } else if cmd == "sweep" {

@@ -1340,3 +1340,345 @@ test "compact blend_write roundtrips through load_blend_scene_bytes and exports 
     let bounds = blender_blood.mesh.compute_aabb(parsed)
     assert std.f64.abs(bounds.center().y - 2.0) < 1.0e-4
 }
+
+// Helper: assert all triangles in a closed convex-centered mesh face outward from origin.
+priv fn count_outward_tris(m: blender_blood.mesh.Mesh, origin: blender_blood.math3d.Vec3) -> (u64, u64) {
+    let outward: u64 = 0u64
+    let inward: u64 = 0u64
+    let t: u64 = 0u64
+    let tris = m.tri_count()
+    while t < tris {
+        let b = t * 3u64
+        let p0 = m.positions[m.indices[b].to_u64()]
+        let p1 = m.positions[m.indices[b + 1u64].to_u64()]
+        let p2 = m.positions[m.indices[b + 2u64].to_u64()]
+        let fn_v = p1.sub(p0).cross(p2.sub(p0))
+        let cent = p0.add(p1).add(p2).scale(1.0 / 3.0).sub(origin)
+        if fn_v.dot(cent) >= 0.0 {
+            outward = outward + 1u64
+        } else {
+            inward = inward + 1u64
+        }
+        t = t + 1u64
+    }
+    (outward, inward)
+}
+
+test "modifier mirror welds seam vertices and keeps outward normals" {
+    let b = blender_blood.mesh.make_box(2.0, 2.0, 2.0)
+    // Shift box so its left face sits on x = 0 ([0..2] x [-1..1] x [-1..1])
+    blender_blood.mesh.translate_mesh(mut b, blender_blood.math3d.Vec3.new(1.0, 0.0, 0.0))
+    let mir = blender_blood.modifiers.mirror(b, blender_blood.modifiers.Axis.X, 0.001)
+    // 8 original + 4 mirrored non-seam = 12 welded vertices; 12 * 2 = 24 triangles
+    assert mir.vertex_count() == 12u64
+    assert mir.tri_count() == 24u64
+    let bounds = blender_blood.mesh.compute_aabb(mir)
+    assert std.f64.abs(bounds.min.x - (-2.0)) < 1.0e-6
+    assert std.f64.abs(bounds.max.x - 2.0) < 1.0e-6
+    // Verify mirrored outer face (-X at x=-2) has negative X normal
+    let found_neg_x = false
+    let t: u64 = 12u64
+    while t < mir.tri_count() {
+        let base = t * 3u64
+        let p0 = mir.positions[mir.indices[base].to_u64()]
+        let p1 = mir.positions[mir.indices[base + 1u64].to_u64()]
+        let p2 = mir.positions[mir.indices[base + 2u64].to_u64()]
+        let cx = (p0.x + p1.x + p2.x) / 3.0
+        if cx < -1.9 {
+            let fn_v = p1.sub(p0).cross(p2.sub(p0))
+            assert fn_v.x < 0.0
+            found_neg_x = true
+        }
+        t = t + 1u64
+    }
+    assert found_neg_x
+    // No welding keeps all 16 vertices
+    let unwelded = blender_blood.modifiers.mirror(b, blender_blood.modifiers.Axis.Y, 0.0)
+    assert unwelded.vertex_count() == 16u64
+    assert unwelded.tri_count() == 24u64
+    let mir_z = blender_blood.modifiers.mirror(b, blender_blood.modifiers.Axis.Z, 0.0)
+    assert mir_z.vertex_count() == 16u64
+    assert mir_z.tri_count() == 24u64
+}
+
+test "modifier array_linear and array_radial duplicate geometry and preserve materials" {
+    let b = blender_blood.mesh.make_box(1.0, 1.0, 1.0)
+    let lin = blender_blood.modifiers.array_linear(b, 3u32, 2.0, 0.5, 0.0)
+    assert lin.vertex_count() == 24u64
+    assert lin.tri_count() == 36u64
+    assert lin.materials.len() == 1u64
+    assert lin.tri_materials.len() == 36u64
+    let lb = blender_blood.mesh.compute_aabb(lin)
+    assert std.f64.abs(lb.min.x - (-0.5)) < 1.0e-6
+    assert std.f64.abs(lb.max.x - 4.5) < 1.0e-6
+    assert std.f64.abs(lb.max.y - 1.5) < 1.0e-6
+
+    let off_b = blender_blood.mesh.make_box(0.5, 0.5, 0.5)
+    blender_blood.mesh.translate_mesh(mut off_b, blender_blood.math3d.Vec3.new(2.0, 0.0, 0.0))
+    let rad = blender_blood.modifiers.array_radial(off_b, 4u32, blender_blood.modifiers.Axis.Y, 90.0)
+    assert rad.vertex_count() == 32u64
+    assert rad.tri_count() == 48u64
+    let rb = blender_blood.mesh.compute_aabb(rad)
+    assert std.f64.abs(rb.min.x - (-2.25)) < 1.0e-5
+    assert std.f64.abs(rb.max.x - 2.25) < 1.0e-5
+    assert std.f64.abs(rb.min.z - (-2.25)) < 1.0e-5
+    assert std.f64.abs(rb.max.z - 2.25) < 1.0e-5
+}
+
+test "modifier solidify extrudes open quad into watertight outward box and closed box into double shell" {
+    // Open flat quad in XZ plane with +Y normal
+    let q = blender_blood.mesh.Mesh.new("test")
+    q.positions = [
+        blender_blood.math3d.Vec3.new(-1.0, 0.0, 1.0),
+        blender_blood.math3d.Vec3.new(1.0, 0.0, 1.0),
+        blender_blood.math3d.Vec3.new(1.0, 0.0, -1.0),
+        blender_blood.math3d.Vec3.new(-1.0, 0.0, -1.0),
+    ]
+    q.uvs = [
+        blender_blood.math3d.Vec2.new(0.0, 0.0),
+        blender_blood.math3d.Vec2.new(1.0, 0.0),
+        blender_blood.math3d.Vec2.new(1.0, 1.0),
+        blender_blood.math3d.Vec2.new(0.0, 1.0),
+    ]
+    q.indices = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    q.materials.push(blender_blood.mesh.Material.default_named("Plate"))
+    blender_blood.mesh.ensure_tri_materials(mut q, 0i32)
+    blender_blood.mesh.recompute_normals(mut q)
+
+    let sol = blender_blood.modifiers.solidify(q, 0.4)
+    assert sol.vertex_count() == 8u64
+    assert sol.tri_count() == 12u64
+    let sb = blender_blood.mesh.compute_aabb(sol)
+    assert std.f64.abs(sb.min.y - 0.0) < 1.0e-6
+    assert std.f64.abs(sb.max.y - 0.4) < 1.0e-6
+    let (out_c, in_c) = count_outward_tris(sol, sb.center())
+    assert out_c == 12u64
+    assert in_c == 0u64
+
+    let b = blender_blood.mesh.make_box(2.0, 2.0, 2.0)
+    let bsol = blender_blood.modifiers.solidify(b, 0.2)
+    // Closed box: 0 boundary edges, so 2*8=16 verts, 2*12=24 tris
+    assert bsol.vertex_count() == 16u64
+    assert bsol.tri_count() == 24u64
+}
+
+test "modifier subdivide_loop subdivides box accurately and clamps huge levels" {
+    let b = blender_blood.mesh.make_box(2.0, 2.0, 2.0)
+    let s1 = blender_blood.modifiers.subdivide_loop(b, 1u32)
+    // Box: V=8, E=18, T=12 -> level 1: V=26, T=48
+    assert s1.vertex_count() == 26u64
+    assert s1.tri_count() == 48u64
+    let (out1, in1) = count_outward_tris(s1, blender_blood.math3d.VEC3_ZERO)
+    assert out1 == 48u64
+    assert in1 == 0u64
+
+    // Clamping huge level (99) stops at level 2 (V=98, T=192) with warning
+    let s_clamped = blender_blood.modifiers.subdivide_loop(b, 99u32)
+    assert s_clamped.vertex_count() == 98u64
+    assert s_clamped.tri_count() == 192u64
+    assert !s_clamped.warnings.is_empty()
+}
+
+test "modifier bevel_edges chamfers sharp box edges with outward normals and preserved bounds" {
+    let b = blender_blood.mesh.make_box(2.0, 2.0, 2.0)
+    let bev = blender_blood.modifiers.bevel_edges(b, 0.15, 35.0)
+    // 8 corners * 3 face regions = 24 verts
+    // 12 original tris + 12 sharp edges * 2 bevel tris (24) + 8 corner cap tris = 44 tris
+    assert bev.vertex_count() == 24u64
+    assert bev.tri_count() == 44u64
+    assert bev.materials.len() == 1u64
+    assert bev.tri_materials.len() == 44u64
+    let bb = blender_blood.mesh.compute_aabb(bev)
+    assert std.f64.abs(bb.min.x - (-1.0)) < 1.0e-5
+    assert std.f64.abs(bb.max.x - 1.0) < 1.0e-5
+    assert std.f64.abs(bb.min.y - (-1.0)) < 1.0e-5
+    assert std.f64.abs(bb.max.y - 1.0) < 1.0e-5
+    assert std.f64.abs(bb.min.z - (-1.0)) < 1.0e-5
+    assert std.f64.abs(bb.max.z - 1.0) < 1.0e-5
+    let (out_c, in_c) = count_outward_tris(bev, blender_blood.math3d.VEC3_ZERO)
+    assert out_c == 44u64
+    assert in_c == 0u64
+    let rep = blender_blood.audit.audit_mesh(bev, .None)
+    assert rep.is_watertight
+}
+
+test "author parse_scene_json evaluates declarative modifiers array" {
+    provide { std.sys.Host } {
+        let json = "{\"name\":\"ModScene\",\"objects\":[{\"name\":\"Tile\",\"kind\":\"box\",\"size\":[1.0,1.0,1.0],\"translation\":[0.5,0.0,0.0],\"modifiers\":[{\"type\":\"bevel\",\"width\":0.1,\"angle_deg\":35.0},{\"type\":\"subdivide\",\"levels\":1},{\"type\":\"array_linear\",\"count\":2,\"dx\":2.0,\"dy\":0.0,\"dz\":0.0}]}]}"
+        let jb = std.bytes.Bytes.new()
+        jb.push_str(json)
+        let scene = blender_blood.author.parse_scene_json(jb.view_of(), ".")?
+        assert scene.objects.len() == 1u64
+        let obj = scene.objects[0u64]
+        assert obj.modifiers.len() == 3u64
+        // box (12 tris) -> bevel (44 tris) -> subdivide 1 (176 tris) -> array x2 (352 tris)
+        assert obj.mesh.tri_count() == 352u64
+    }
+}
+
+test "jpg_decode decodes baseline 4:2:0 solid, 4:4:0 solid, and 4:2:0 test pattern with AC coefficients" {
+    // 16x16 solid #ff4020 baseline JPEG (4:2:0, 2x2/1x1/1x1)
+    let jpg_420: [u8; 223] = [
+        0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 0x00u8, 0x10u8, 0x4au8, 0x46u8, 0x49u8, 0x46u8, 0x00u8, 0x01u8,
+        0x02u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0xffu8, 0xfeu8, 0x00u8, 0x0fu8,
+        0x4cu8, 0x61u8, 0x76u8, 0x63u8, 0x36u8, 0x33u8, 0x2eu8, 0x31u8, 0x2eu8, 0x31u8, 0x30u8, 0x32u8,
+        0x00u8, 0xffu8, 0xdbu8, 0x00u8, 0x43u8, 0x00u8, 0x08u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8,
+        0x05u8, 0x05u8, 0x05u8, 0x05u8, 0x05u8, 0x05u8, 0x06u8, 0x06u8, 0x06u8, 0x06u8, 0x06u8, 0x06u8,
+        0x06u8, 0x06u8, 0x06u8, 0x06u8, 0x06u8, 0x06u8, 0x06u8, 0x07u8, 0x07u8, 0x07u8, 0x08u8, 0x08u8,
+        0x08u8, 0x07u8, 0x07u8, 0x07u8, 0x06u8, 0x06u8, 0x07u8, 0x07u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8,
+        0x09u8, 0x09u8, 0x09u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x09u8, 0x09u8, 0x0au8, 0x0au8, 0x0au8,
+        0x0cu8, 0x0cu8, 0x0bu8, 0x0bu8, 0x0eu8, 0x0eu8, 0x0eu8, 0x11u8, 0x11u8, 0x14u8, 0xffu8, 0xc4u8,
+        0x00u8, 0x4cu8, 0x00u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x01u8, 0x01u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x06u8, 0x07u8, 0x10u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x11u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xffu8, 0xc0u8, 0x00u8, 0x11u8, 0x08u8, 0x00u8, 0x10u8, 0x00u8,
+        0x10u8, 0x03u8, 0x01u8, 0x22u8, 0x00u8, 0x02u8, 0x11u8, 0x00u8, 0x03u8, 0x11u8, 0x00u8, 0xffu8,
+        0xdau8, 0x00u8, 0x0cu8, 0x03u8, 0x01u8, 0x00u8, 0x02u8, 0x11u8, 0x03u8, 0x11u8, 0x00u8, 0x3fu8,
+        0x00u8, 0x94u8, 0x00u8, 0xf5u8, 0x85u8, 0xffu8, 0xd9u8,
+    ]
+    assert blender_blood.jpg_decode.is_jpeg(jpg_420)
+    let (jw, jh) = blender_blood.jpg_decode.probe_jpeg_dims(jpg_420)?
+    assert jw == 16u32
+    assert jh == 16u32
+    let img420 = blender_blood.png_decode.decode_image(jpg_420)?
+    assert img420.width == 16u32
+    assert img420.height == 16u32
+    assert img420.pixels.len() == 16u64 * 16u64 * 4u64
+    let r0 = img420.pixels[0u64].to_i32()
+    let g0 = img420.pixels[1u64].to_i32()
+    let b0 = img420.pixels[2u64].to_i32()
+    let a0 = img420.pixels[3u64]
+    assert r0 > 240i32
+    assert g0 > 45i32 && g0 < 85i32
+    assert b0 > 15i32 && b0 < 55i32
+    assert a0 == 255u8
+
+    // 16x16 solid #2080ff baseline JPEG (1x2 chroma layout)
+    let jpg_blue: [u8; 226] = [
+        0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 0x00u8, 0x10u8, 0x4au8, 0x46u8, 0x49u8, 0x46u8, 0x00u8, 0x01u8,
+        0x02u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0xffu8, 0xfeu8, 0x00u8, 0x0fu8,
+        0x4cu8, 0x61u8, 0x76u8, 0x63u8, 0x36u8, 0x33u8, 0x2eu8, 0x31u8, 0x2eu8, 0x31u8, 0x30u8, 0x32u8,
+        0x00u8, 0xffu8, 0xdbu8, 0x00u8, 0x43u8, 0x00u8, 0x08u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8,
+        0x05u8, 0x05u8, 0x05u8, 0x05u8, 0x05u8, 0x05u8, 0x06u8, 0x06u8, 0x06u8, 0x06u8, 0x06u8, 0x06u8,
+        0x06u8, 0x06u8, 0x06u8, 0x06u8, 0x06u8, 0x06u8, 0x06u8, 0x07u8, 0x07u8, 0x07u8, 0x08u8, 0x08u8,
+        0x08u8, 0x07u8, 0x07u8, 0x07u8, 0x06u8, 0x06u8, 0x07u8, 0x07u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8,
+        0x09u8, 0x09u8, 0x09u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x09u8, 0x09u8, 0x0au8, 0x0au8, 0x0au8,
+        0x0cu8, 0x0cu8, 0x0bu8, 0x0bu8, 0x0eu8, 0x0eu8, 0x0eu8, 0x11u8, 0x11u8, 0x14u8, 0xffu8, 0xc4u8,
+        0x00u8, 0x4du8, 0x00u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x01u8, 0x01u8, 0x01u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x07u8, 0x10u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x11u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xffu8, 0xc0u8, 0x00u8, 0x11u8, 0x08u8, 0x00u8, 0x10u8,
+        0x00u8, 0x10u8, 0x03u8, 0x01u8, 0x12u8, 0x00u8, 0x02u8, 0x12u8, 0x00u8, 0x03u8, 0x12u8, 0x00u8,
+        0xffu8, 0xdau8, 0x00u8, 0x0cu8, 0x03u8, 0x01u8, 0x00u8, 0x02u8, 0x11u8, 0x03u8, 0x11u8, 0x00u8,
+        0x3fu8, 0x00u8, 0x84u8, 0x69u8, 0xe2u8, 0x10u8, 0x00u8, 0x07u8, 0xffu8, 0xd9u8,
+    ]
+    let img_blue = blender_blood.jpg_decode.decode_jpeg(jpg_blue)?
+    assert img_blue.width == 16u32
+    assert img_blue.height == 16u32
+    let rb = img_blue.pixels[0u64].to_i32()
+    let gb = img_blue.pixels[1u64].to_i32()
+    let bb = img_blue.pixels[2u64].to_i32()
+    assert rb > 15i32 && rb < 55i32
+    assert gb > 105i32 && gb < 150i32
+    assert bb > 235i32
+
+    // 16x16 non-solid 4:2:0 baseline JPEG with AC coefficients & FF 00 byte stuffing
+    let jpg_grad: [u8; 502] = [
+        0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 0x00u8, 0x10u8, 0x4au8, 0x46u8, 0x49u8, 0x46u8, 0x00u8, 0x01u8,
+        0x02u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0xffu8, 0xfeu8, 0x00u8, 0x0fu8,
+        0x4cu8, 0x61u8, 0x76u8, 0x63u8, 0x36u8, 0x33u8, 0x2eu8, 0x31u8, 0x2eu8, 0x31u8, 0x30u8, 0x32u8,
+        0x00u8, 0xffu8, 0xdbu8, 0x00u8, 0x43u8, 0x00u8, 0x08u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8,
+        0x05u8, 0x05u8, 0x05u8, 0x05u8, 0x05u8, 0x05u8, 0x06u8, 0x06u8, 0x06u8, 0x06u8, 0x06u8, 0x06u8,
+        0x06u8, 0x06u8, 0x06u8, 0x06u8, 0x06u8, 0x06u8, 0x06u8, 0x07u8, 0x07u8, 0x07u8, 0x08u8, 0x08u8,
+        0x08u8, 0x07u8, 0x07u8, 0x07u8, 0x06u8, 0x06u8, 0x07u8, 0x07u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8,
+        0x09u8, 0x09u8, 0x09u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x09u8, 0x09u8, 0x0au8, 0x0au8, 0x0au8,
+        0x0cu8, 0x0cu8, 0x0bu8, 0x0bu8, 0x0eu8, 0x0eu8, 0x0eu8, 0x11u8, 0x11u8, 0x14u8, 0xffu8, 0xc4u8,
+        0x00u8, 0x6bu8, 0x00u8, 0x01u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x03u8, 0x05u8, 0x01u8, 0x01u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x02u8, 0x10u8, 0x00u8, 0x02u8, 0x02u8, 0x01u8, 0x04u8, 0x00u8,
+        0x05u8, 0x05u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x03u8,
+        0x02u8, 0x05u8, 0x01u8, 0x12u8, 0x06u8, 0x07u8, 0x11u8, 0x21u8, 0x00u8, 0x13u8, 0x22u8, 0x14u8,
+        0x31u8, 0x24u8, 0x41u8, 0x23u8, 0x16u8, 0x15u8, 0x11u8, 0x00u8, 0x01u8, 0x04u8, 0x03u8, 0x01u8,
+        0x01u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x02u8, 0x03u8, 0x05u8, 0x11u8, 0x04u8, 0x06u8, 0x12u8, 0x13u8, 0x14u8, 0x22u8, 0x15u8, 0xffu8,
+        0xc0u8, 0x00u8, 0x11u8, 0x08u8, 0x00u8, 0x10u8, 0x00u8, 0x10u8, 0x03u8, 0x01u8, 0x22u8, 0x00u8,
+        0x02u8, 0x11u8, 0x00u8, 0x03u8, 0x11u8, 0x00u8, 0xffu8, 0xdau8, 0x00u8, 0x0cu8, 0x03u8, 0x01u8,
+        0x00u8, 0x02u8, 0x11u8, 0x03u8, 0x11u8, 0x00u8, 0x3fu8, 0x00u8, 0x33u8, 0x2au8, 0x8bu8, 0x5eu8,
+        0x3du8, 0xe2u8, 0xbau8, 0x22u8, 0x83u8, 0xb0u8, 0x78u8, 0x76u8, 0x36u8, 0x41u8, 0x0fu8, 0x69u8,
+        0x32u8, 0xabu8, 0xcau8, 0x7au8, 0x67u8, 0x04u8, 0x9du8, 0x21u8, 0xcau8, 0x11u8, 0x50u8, 0x64u8,
+        0x22u8, 0x86u8, 0x42u8, 0x50u8, 0x14u8, 0xcdu8, 0x24u8, 0x46u8, 0x3du8, 0xe3u8, 0x2du8, 0x93u8,
+        0x31u8, 0xaeu8, 0x70u8, 0xc4u8, 0x73u8, 0xe5u8, 0xb6u8, 0xf9u8, 0xdeu8, 0x23u8, 0xf0u8, 0xd6u8,
+        0xecu8, 0x06u8, 0xc6u8, 0xaau8, 0xbcu8, 0x31u8, 0x2au8, 0xd2u8, 0x50u8, 0xffu8, 0x00u8, 0xe8u8,
+        0x00u8, 0x10u8, 0x23u8, 0x42u8, 0x2cu8, 0x0du8, 0x9fu8, 0x15u8, 0x64u8, 0x7cu8, 0x75u8, 0x2eu8,
+        0x43u8, 0x46u8, 0x24u8, 0x45u8, 0x44u8, 0xbdu8, 0x83u8, 0xfeu8, 0xd5u8, 0xafu8, 0x2fu8, 0xccu8,
+        0x72u8, 0xddu8, 0x51u8, 0xefu8, 0x19u8, 0xcau8, 0xb7u8, 0x17u8, 0x6fu8, 0x6fu8, 0x0eu8, 0x34u8,
+        0xdbu8, 0x6au8, 0xfeu8, 0x96u8, 0xacu8, 0x18u8, 0x03u8, 0x57u8, 0x57u8, 0x54u8, 0xe6u8, 0xfau8,
+        0xc3u8, 0x3eu8, 0x30u8, 0xc8u8, 0x43u8, 0x06u8, 0x34u8, 0x5au8, 0xcfu8, 0xbbu8, 0x56u8, 0x17u8,
+        0xebu8, 0x48u8, 0x49u8, 0x74u8, 0xb9u8, 0x67u8, 0xdbu8, 0x99u8, 0x66u8, 0x3au8, 0xa5u8, 0xa7u8,
+        0xc6u8, 0x3cu8, 0xb7u8, 0x57u8, 0xb8u8, 0xf9u8, 0x1au8, 0xfeu8, 0xc6u8, 0xa1u8, 0x14u8, 0x36u8,
+        0xc2u8, 0xe5u8, 0x5au8, 0x34u8, 0x35u8, 0x42u8, 0x14u8, 0x6eu8, 0x5du8, 0xd6u8, 0x11u8, 0x2fu8,
+        0x6au8, 0xe2u8, 0x84u8, 0xfdu8, 0x62u8, 0x8du8, 0x5eu8, 0x12u8, 0x97u8, 0x84u8, 0xbbu8, 0xfcu8,
+        0x79u8, 0x99u8, 0x00u8, 0xdeu8, 0xccu8, 0x8du8, 0x45u8, 0xcdu8, 0x4eu8, 0x90u8, 0x23u8, 0x55u8,
+        0xb0u8, 0x1du8, 0x92u8, 0x8fu8, 0xf2u8, 0x94u8, 0xfau8, 0x88u8, 0x8eu8, 0xe3u8, 0xb4u8, 0xe5u8,
+        0xfcu8, 0xcau8, 0x91u8, 0x2du8, 0x81u8, 0x93u8, 0x61u8, 0x90u8, 0xffu8, 0x00u8, 0x90u8, 0x51u8,
+        0xbeu8, 0x42u8, 0xc5u8, 0x98u8, 0x8au8, 0x46u8, 0x46u8, 0xc9u8, 0x0du8, 0x01u8, 0x2fu8, 0xc2u8,
+        0xa4u8, 0xd9u8, 0x33u8, 0x43u8, 0x2du8, 0xbcu8, 0xb0u8, 0x90u8, 0xc2u8, 0xcfu8, 0x9eu8, 0xc6u8,
+        0x98u8, 0x2bu8, 0xcbu8, 0x72u8, 0xb1u8, 0x1fu8, 0x53u8, 0x6du8, 0xaeu8, 0x13u8, 0xe2u8, 0xa7u8,
+        0x56u8, 0x5bu8, 0x0du8, 0x30u8, 0x53u8, 0x5eu8, 0x1fu8, 0x9fu8, 0xffu8, 0xd9u8,
+    ]
+    let img_grad = blender_blood.png_decode.decode_image(jpg_grad)?
+    assert img_grad.width == 16u32
+    assert img_grad.height == 16u32
+    // Check pixel (0,0) ~ (0, 3, 0), pixel (6,0) ~ (219, 221, 220), pixel (14,0) ~ (255, 253, 252)
+    let p00_r = img_grad.pixels[0u64].to_i32()
+    let p00_g = img_grad.pixels[1u64].to_i32()
+    assert p00_r < 12i32 && p00_g < 12i32
+    let p6_off = 6u64 * 4u64
+    assert img_grad.pixels[p6_off].to_i32() > 205i32
+    assert img_grad.pixels[p6_off + 1u64].to_i32() > 205i32
+    assert img_grad.pixels[p6_off + 2u64].to_i32() > 205i32
+    let p14_off = 14u64 * 4u64
+    assert img_grad.pixels[p14_off].to_i32() > 240i32
+    assert img_grad.pixels[p14_off + 1u64].to_i32() > 240i32
+    assert img_grad.pixels[p14_off + 2u64].to_i32() > 240i32
+
+    // Embedded JPEG inside GLB round-trips mimeType="image/jpeg" and extracts decoded texture
+    let box_m = blender_blood.mesh.make_box(1.0, 1.0, 1.0)
+    let jpg_vec = Vec.with_capacity<u8>(jpg_420.len())
+    for jb in jpg_420 { jpg_vec.push(jb) }
+    let exts: Vec<blender_blood.fmt_gltf.GlbMaterialExt> = [
+        blender_blood.fmt_gltf.GlbMaterialExt {
+            coat_weight: 0.0, coat_roughness: 0.0, emissive_strength: 1.0,
+            alpha_mode: "", double_sided: false, png_bytes: jpg_vec,
+        },
+    ]
+    let glb = blender_blood.fmt_gltf.encode_glb_with_ext(box_m, exts, .None)
+    provide { std.sys.Host } {
+        let (mat_tex, imgs) = blender_blood.fmt_gltf.extract_glb_textures(glb.view_of())
+        assert imgs.len() == 1u64
+        assert imgs[0u64].width == 16u32
+        assert imgs[0u64].height == 16u32
+        assert mat_tex.len() == 1u64
+        assert mat_tex[0u64] == 0i64
+        assert imgs[0u64].pixels[0u64].to_i32() > 240i32
+    }
+}
+
+test "shoot reel skips redundant mobile-video post-encode when fast_mobile already satisfies 540p30" {
+    assert !blender_blood.shoot.should_run_mobile_post_encode(true, true, 540u32, 674u32, 30u32)
+    assert !blender_blood.shoot.should_run_mobile_post_encode(true, true, 960u32, 540u32, 30u32)
+    assert !blender_blood.shoot.should_run_mobile_post_encode(true, false, 540u32, 674u32, 30u32)
+    assert !blender_blood.shoot.should_run_mobile_post_encode(false, false, 1920u32, 1080u32, 60u32)
+    // Archival + mobile dual-output stays intact when fast_mobile is false
+    assert blender_blood.shoot.should_run_mobile_post_encode(false, true, 540u32, 674u32, 30u32)
+    // Oversized / high-fps stream with explicit run_mobile still transcodes
+    assert blender_blood.shoot.should_run_mobile_post_encode(true, true, 1080u32, 1920u32, 30u32)
+    assert blender_blood.shoot.should_run_mobile_post_encode(true, true, 540u32, 674u32, 60u32)
+}

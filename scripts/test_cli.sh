@@ -418,4 +418,87 @@ SPH_TRIS="$("$BIN" inspect "$TMP/sphere.glb" | grep '"triangles"' | sed 's/[^0-9
 [ "$MERGED_TRIS" -eq "$((BOX_TRIS + SPH_TRIS))" ] || fail "merged tris mismatch: $MERGED_TRIS != $BOX_TRIS + $SPH_TRIS"
 pass "native .blend<->.glb, .gltf, axis/rotate/translate, and merge"
 
+# 13. Procedural modifier stack CLI (`modify` across GLB/OBJ/STL/PLY/.blend) + declarative `build` modifiers
+"$BIN" modify "$TMP/box.glb" "$TMP/box_bev.glb" --bevel 0.1,35
+BEV_TRIS="$("$BIN" inspect "$TMP/box_bev.glb" | grep '"triangles"' | sed 's/[^0-9]//g')"
+[ "$BEV_TRIS" -eq 44 ] || fail "bevel tris mismatch: $BEV_TRIS != 44"
+"$BIN" modify "$TMP/box.glb" "$TMP/box_sub.obj" --subdivide 1
+SUB_TRIS="$("$BIN" inspect "$TMP/box_sub.obj" | grep '"triangles"' | sed 's/[^0-9]//g')"
+[ "$SUB_TRIS" -eq 48 ] || fail "subdivide tris mismatch: $SUB_TRIS != 48"
+"$BIN" modify "$TMP/box.glb" "$TMP/box_arr.blend" --array 3,2.0,0,0 --mirror x
+"$BIN" inspect "$TMP/box_arr.blend" | grep -q '"format": "blend"' || fail "modify -> .blend inspect"
+"$BIN" modify "$TMP/box.glb" "$TMP/box_rad.stl" --array-radial 4,y,90
+RAD_TRIS="$("$BIN" inspect "$TMP/box_rad.stl" | grep '"triangles"' | sed 's/[^0-9]//g')"
+[ "$RAD_TRIS" -eq 48 ] || fail "array-radial tris mismatch: $RAD_TRIS != 48"
+"$BIN" modify "$TMP/box.glb" "$TMP/box_sol.ply" --solidify 0.2
+SOL_TRIS="$("$BIN" inspect "$TMP/box_sol.ply" | grep '"triangles"' | sed 's/[^0-9]//g')"
+[ "$SOL_TRIS" -eq 24 ] || fail "solidify tris mismatch: $SOL_TRIS != 24"
+cat > "$TMP/mod_scene.json" << 'EOF'
+{
+  "name": "ModBuild",
+  "objects": [
+    {
+      "name": "ModBox",
+      "kind": "box",
+      "size": [1.0, 1.0, 1.0],
+      "modifiers": [
+        { "type": "bevel", "width": 0.1, "angle_deg": 35.0 },
+        { "type": "array_linear", "count": 2, "dx": 2.0, "dy": 0.0, "dz": 0.0 }
+      ]
+    }
+  ]
+}
+EOF
+"$BIN" build "$TMP/mod_scene.json" "$TMP/mod_built.glb" --summary | grep -q '"triangles": 88' || fail "author declarative modifiers tri count"
+pass "modify CLI (bevel/subdivide/array/mirror/radial/solidify) & author modifiers JSON"
+
+# 14. Pure-Blood baseline JPEG decode & JPEG-textured GLB render + reel --fast-mobile skips redundant mobile-video
+if command -v ffmpeg >/dev/null 2>&1; then
+    ffmpeg -loglevel error -y -f lavfi -i "color=c=0xe83820:s=16x16" -frames:v 1 -pix_fmt yuvj420p -q:v 2 "$TMP/tex.jpg"
+    "$BIN" inspect "$TMP/tex.jpg" | grep -q '"format": "jpeg"' || fail "jpeg inspect format"
+    cat > "$TMP/jpg_scene.json" << 'EOF'
+{
+  "name": "JpgScene",
+  "materials": [
+    {
+      "name": "JpgMat",
+      "base_color": [1.0, 1.0, 1.0, 1.0],
+      "metallic": 0.0,
+      "roughness": 0.6,
+      "texture_path": "tex.jpg"
+    }
+  ],
+  "objects": [
+    {
+      "name": "TexturedBox",
+      "kind": "box",
+      "size": [1.5, 1.5, 1.5],
+      "material_idx": 0,
+      "uv_project": "box"
+    }
+  ]
+}
+EOF
+    "$BIN" build "$TMP/jpg_scene.json" "$TMP/jpg_box.glb" --summary | grep -q '"packed_textures": 1' || fail "jpg build GLB packed texture"
+    "$BIN" render "$TMP/jpg_box.glb" "$TMP/jpg_render.png" --width 128 --height 128 --angle 35 --elevation 20
+    [ -s "$TMP/jpg_render.png" ] || fail "jpg_render.png empty"
+    "$BIN" inspect "$TMP/jpg_render.png" | grep -q '"format": "png"' || fail "jpg_render.png valid PNG"
+    "$BIN" build "$TMP/jpg_scene.json" "$TMP/jpg_box.blend" --summary | grep -q '"packed_textures": 1' || fail "jpg build .blend packed texture"
+    "$BIN" render "$TMP/jpg_box.blend" "$TMP/jpg_blend_render.png" --width 128 --height 128 --angle 35 --elevation 20
+    [ -s "$TMP/jpg_blend_render.png" ] || fail "jpg_blend_render.png empty"
+
+    # Verify --fast-mobile + --mobile at <=540p30 does NOT invoke redundant mobile-video
+    mkdir -p "$TMP/fakebin"
+    cat > "$TMP/fakebin/mobile-video" << EOF
+#!/usr/bin/env bash
+touch "$TMP/mobile_video_called"
+exit 0
+EOF
+    chmod +x "$TMP/fakebin/mobile-video"
+    PATH="$TMP/fakebin:$PATH" "$BIN" reel "$TMP/box.glb" "$TMP/reel_fm.mp4" --frames 8 --fps 24 --width 160 --height 160 --fast-mobile --mobile
+    [ -s "$TMP/reel_fm.mp4" ] || fail "reel_fm.mp4 empty"
+    [ ! -f "$TMP/mobile_video_called" ] || fail "mobile-video was called redundantly under --fast-mobile"
+    pass "JPEG inspect/GLB/.blend render & reel --fast-mobile skips redundant mobile-video"
+fi
+
 echo "==> ALL $PASS CLI E2E TESTS PASSED!"
