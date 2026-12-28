@@ -1912,3 +1912,83 @@ test "keyframe interpolation slerp shortest-path and posed LBS vertex displaceme
         assert std.f64.abs(gp7.positions[2u64].y - m7.positions[2u64].y) < 1.0e-3
     }
 }
+
+test "sys_native windows path helpers and arch_name" {
+    assert blender_blood.sys_native.path_list_sep(blender_blood.sys_native.Platform.Windows) == ";"
+    assert blender_blood.sys_native.path_list_sep(blender_blood.sys_native.Platform.MacOs) == ":"
+    assert blender_blood.sys_native.path_list_sep(blender_blood.sys_native.Platform.Linux) == ":"
+    assert blender_blood.sys_native.path_join(blender_blood.sys_native.Platform.Windows, "C:\\bin", "ffmpeg.exe") == "C:\\bin\\ffmpeg.exe"
+    assert blender_blood.sys_native.path_join(blender_blood.sys_native.Platform.Windows, "C:\\bin\\", "ffmpeg.exe") == "C:\\bin\\ffmpeg.exe"
+    assert blender_blood.sys_native.path_join(blender_blood.sys_native.Platform.MacOs, "/usr/bin", "ffmpeg") == "/usr/bin/ffmpeg"
+    provide { blender_blood.sys_native.NativeSys } {
+        let arch = blender_blood.sys_native.arch_name()
+        assert arch == "arm64" || arch == "x86_64" || arch == "other"
+    }
+}
+
+test "render_backend parsing, thread resolution, and GPU probe json" {
+    assert blender_blood.render_backend.parse_gpu_backend("auto") == .Some(blender_blood.render_backend.GpuBackend.Auto)
+    assert blender_blood.render_backend.parse_gpu_backend("CPU") == .Some(blender_blood.render_backend.GpuBackend.Cpu)
+    assert blender_blood.render_backend.parse_gpu_backend("cuda") == .Some(blender_blood.render_backend.GpuBackend.Cuda)
+    assert blender_blood.render_backend.parse_gpu_backend("ptx") == .Some(blender_blood.render_backend.GpuBackend.Cuda)
+    assert blender_blood.render_backend.parse_gpu_backend("vulkan") == .Some(blender_blood.render_backend.GpuBackend.Vulkan)
+    assert blender_blood.render_backend.parse_gpu_backend("bogus").is_none()
+
+    let p = blender_blood.render_backend.pack_pt_params(
+        blender_blood.math3d.Vec3.new(0.0, 1.0, 3.0),
+        blender_blood.math3d.VEC3_ZERO,
+        blender_blood.math3d.VEC3_Y,
+        40.0, 64u32, 48u32, 8u32, 3u32, 42u32,
+        1.0, 1.0, 0.0, -1.0, 0.25, 0.35,
+        blender_blood.render_backend.FLAG_FLOOR | blender_blood.render_backend.FLAG_DENOISE,
+        0u32, 0u32,
+    )
+    assert p.len() == blender_blood.render_backend.PARAM_FLOATS
+    assert p[16u64] == 64.0f32
+    assert p[17u64] == 48.0f32
+    assert std.f32.to_bits(p[21u64]) == (blender_blood.render_backend.FLAG_FLOOR | blender_blood.render_backend.FLAG_DENOISE)
+
+    provide { blender_blood.render_backend.NativeBackend } {
+        assert blender_blood.render_backend.cpu_threads() >= 1u32
+        assert blender_blood.render_backend.resolve_threads(0u32) >= 1u32
+        assert blender_blood.render_backend.resolve_threads(4u32) == 4u32
+        let mt = blender_blood.render_backend.thread_backend()
+        assert mt == "pthreads" || mt == "win32"
+        let json = blender_blood.render_backend.gpu_probe_json()
+        assert json.contains("\"cpu_threads\":")
+        assert json.contains("\"thread_backend\":")
+        assert json.contains("\"active_backend\":")
+        assert json.contains("\"cuda\":")
+        assert json.contains("\"vulkan\":")
+    }
+}
+
+test "render_backend multi-threaded BVH path trace determinism (1 thread vs 4 threads)" {
+    let sphere = blender_blood.mesh.make_uv_sphere(1.0, 12u32, 16u32)
+    provide { blender_blood.render_backend.NativeBackend } {
+        let (fb1, b1) = blender_blood.render_backend.render_mesh_pt_mt(
+            sphere, 64u32, 64u32, 35.0, 20.0, 38.0,
+            4u32, 3u32, blender_blood.render_backend.GpuBackend.Cpu, 1u32,
+            true, true, false,
+        )
+        let (fb4, b4) = blender_blood.render_backend.render_mesh_pt_mt(
+            sphere, 64u32, 64u32, 35.0, 20.0, 38.0,
+            4u32, 3u32, blender_blood.render_backend.GpuBackend.Cpu, 4u32,
+            true, true, false,
+        )
+        assert b1 == blender_blood.render_backend.GpuBackend.Cpu
+        assert b4 == blender_blood.render_backend.GpuBackend.Cpu
+        assert fb1.pixels.len() == 64u64 * 64u64 * 4u64
+        assert fb1.pixels.len() == fb4.pixels.len()
+        let i: u64 = 0u64
+        let non_zero = 0u64
+        while i < fb1.pixels.len() {
+            assert fb1.pixels[i] == fb4.pixels[i]
+            if i % 4u64 < 3u64 && fb1.pixels[i] > 0u8 {
+                non_zero = non_zero + 1u64
+            }
+            i = i + 1u64
+        }
+        assert non_zero > 500u64
+    }
+}

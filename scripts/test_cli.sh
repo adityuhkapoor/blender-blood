@@ -578,4 +578,17 @@ if "$BIN" build "$TMP/anim_scene.json" "$TMP/bad_anim.glb" --anim NoSuchClip --f
 if "$BIN" render "$TMP/anim.glb" "$TMP/bad_anim.png" --anim NoSuchClip --frame 5 >/dev/null 2>&1; then fail "render accepted nonexistent anim"; fi
 pass "keyframe animation export (glTF 2.0 animations[]), inspect, and --anim/--frame posed build/render/shots"
 
+# 16. Multi-threaded backend probe (gpu-info, info threads/gpu) & deterministic mt-render
+"$BIN" info | grep -q "threads=" || fail "info missing threads="
+"$BIN" info | grep -q "gpu=" || fail "info missing gpu="
+"$BIN" gpu-info --json | grep -q '"cpu_threads":' || fail "gpu-info --json missing cpu_threads"
+"$BIN" gpu-info --json | grep -q '"cuda":' || fail "gpu-info --json missing cuda"
+"$BIN" gpu-info --json | grep -q '"vulkan":' || fail "gpu-info --json missing vulkan"
+"$BIN" mt-render "$TMP/sphere.glb" "$TMP/mt1.png" --width 96 --height 96 --samples 4 --bounces 3 --threads 1 --gpu cpu --timing | grep -q '"backend":"cpu"'
+"$BIN" mt-render "$TMP/sphere.glb" "$TMP/mt4.png" --width 96 --height 96 --samples 4 --bounces 3 --threads 4 --gpu cpu --timing | grep -q '"threads":4'
+cmp -s "$TMP/mt1.png" "$TMP/mt4.png" || fail "mt-render 1-thread and 4-thread outputs differ"
+head -c 8 "$TMP/mt4.png" | xxd -p | grep -qi "89504e470d0a1a0a" || fail "mt4.png invalid PNG magic"
+if "$BIN" mt-render "$TMP/sphere.glb" "$TMP/mt_bad.png" --gpu invalid >/dev/null 2>&1; then fail "mt-render accepted invalid --gpu"; fi
+pass "gpu-info + info backend fields + deterministic multi-threaded mt-render (1 vs 4 threads)"
+
 echo "==> ALL $PASS CLI E2E TESTS PASSED!"

@@ -93,6 +93,8 @@ pub fn is_native_subcmd(arg: str) -> bool {
         || arg == "sweep"
         || arg == "lod"
         || arg == "render"
+        || arg == "mt-render"
+        || arg == "gpu-info"
         || arg == "turntable"
         || arg == "build"
         || arg == "shots"
@@ -379,6 +381,9 @@ pub fn help_text() -> str {
     s.push("                                                                Batch multi-LOD QEM generation\n")
     s.push("  blender-blood render    <in> <out.png> [options]              Headless PBR + shadow + SSAO/rim-light PNG render\n")
     s.push("                          [--width W] [--height H] [--angle DEG] [--elevation DEG] [--bg RRGGBB] [--anim NAME] [--frame F] [--no-shadows] [--no-ssao]\n")
+    s.push("  blender-blood mt-render <in> <out.png> [options]              Multi-threaded BVH path trace (pthreads/Win32 + optional CUDA)\n")
+    s.push("                          [--width W] [--height H] [--samples S] [--bounces B] [--threads N] [--gpu auto|cpu|cuda|vulkan] [--no-floor] [--no-denoise] [--transparent] [--timing]\n")
+    s.push("  blender-blood gpu-info  [--json]                              Probe CPU thread backend and CUDA/Vulkan GPU compute devices\n")
     s.push("  blender-blood turntable <in> <out.png> [options]              Multi-angle turnaround contact-sheet PNG\n")
     s.push("                          [--width W] [--height H] [--views N] [--angles 0,90,180,35] [--elevation DEG] [--bg RRGGBB] [--anim NAME] [--frame F]\n")
     s.push("  blender-blood build     <scene.json> <out> [options]          Author scene natively (GLB/OBJ+MTL/STL/PLY/.blend)\n")

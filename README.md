@@ -78,6 +78,16 @@ blood check && blood lint && blood test
 
 # Atomic install to ~/.local/bin/blender-blood (does NOT modify existing blender binaries)
 ./scripts/install.sh
+
+# Windows x86_64 native build (with optional RTX CUDA PTX / Vulkan SPIR-V kernels)
+pwsh -File ./scripts/build_windows.ps1 -CudaArch sm_86 -Install
+
+# Cross-compile-check Windows x86_64 C shims/backends from macOS/Linux (MinGW-w64)
+./scripts/check_windows.sh
+
+# Probe CPU thread backend & CUDA/Vulkan devices, and benchmark multi-core scaling
+blender-blood gpu-info --json
+./scripts/bench_mt.sh
 ```
 
 ## CLI Usage
@@ -115,7 +125,11 @@ blender-blood -b scene.blend -P custom_script.py   # fails loudly (exit 1); opt 
 ### Environment Controls
 
 - `BLENDER_BLOOD_REAL_BIN=/path/to/Blender` — explicit upstream Blender path for opted-in pre-run `execv` fallback.
-- `BLENDER_BLOOD_FALLBACK_LOG=<path|0|off|false>` — override or disable the sanitized JSONL fallback/gap ledger (default: `$XDG_CACHE_HOME/blender-blood/fallbacks.jsonl`, then `$HOME/.cache/blender-blood/fallbacks.jsonl`, then `/tmp/blender-blood-cache/fallbacks.jsonl`). Auto-rotates to `<path>.1` at ~1 MiB. Records only UTC unix timestamp, tool, mode (`unsupported`, `bpy-script`, `explicit-bypass`), reason, sanitized flag/extension summary, and elapsed microseconds — never full paths, script source, args after `--`, or secrets.
+- `BLENDER_BLOOD_THREADS=<N>` — override CPU worker thread count for `mt-render` (default: all logical cores via `pthreads` on macOS/Linux or Win32 threads on Windows).
+- `BLENDER_BLOOD_GPU=<auto|cpu|cuda|vulkan>` — select compute backend (default: `auto`, runtime-loads CUDA PTX via `nvcuda.dll`/`libcuda.so.1` when present, with automatic multi-threaded CPU fallback).
+- `BLENDER_BLOOD_PTX_PATH=<path/to/pt_bvh.ptx>` — optional path to compiled CUDA PTX kernel (e.g. `nvcc -ptx -O3 -arch=sm_86 c/kernels/pt_bvh.cu -o pt_bvh.ptx` for RTX 30xx GPUs).
+- `BLENDER_BLOOD_SPV_PATH=<path/to/pt_bvh.spv>` — optional path to compiled Vulkan SPIR-V kernel (`glslangValidator -V c/kernels/pt_bvh.comp -o pt_bvh.spv`).
+- `BLENDER_BLOOD_FALLBACK_LOG=<path|0|off|false>` — override or disable the sanitized JSONL fallback/gap ledger (default: `$XDG_CACHE_HOME/blender-blood/fallbacks.jsonl`, then `$HOME/.cache/blender-blood/fallbacks.jsonl`, then `%LOCALAPPDATA%\blender-blood\fallbacks.jsonl` on Windows, then `/tmp/blender-blood-cache/fallbacks.jsonl`). Auto-rotates to `<path>.1` at ~1 MiB. Records only UTC unix timestamp, tool, mode (`unsupported`, `bpy-script`, `explicit-bypass`), reason, sanitized flag/extension summary, and elapsed microseconds — never full paths, script source, args after `--`, or secrets.
 - Automatic silent fallback to upstream Blender is **disabled** by default: unrequested `-P`/`--python` or unsupported Blender CLI flags exit `1`, log to the fallback ledger, and direct callers to native subcommands (`build`, `shots`, `blend-audit`, `reel`, `render`, `compare`, `sheet`, `inspect`, `sweep`, `convert`, `merge`).
 - To explicitly opt into upstream Blender when unavoidable, pass `--allow-upstream` or set `BLOOD_ALLOW_UPSTREAM=1` (or `BLENDER_BLOOD_PASSTHROUGH=1`) **and** provide a nonblank `BLOOD_FALLBACK_REASON`. For example: `BLOOD_ALLOW_UPSTREAM=1 BLOOD_FALLBACK_REASON="compare renderer output" blender-blood --version`. Each opted-in handoff logs to both the fallback ledger and `~/.local/state/blood-usage.jsonl` (or `BLOOD_USAGE_LOG`). Keep reasons free of sensitive information. Logging failures warn on stderr and allow the opted-in handoff to proceed.
 
@@ -138,8 +152,12 @@ blender-blood -b scene.blend -P custom_script.py   # fails loudly (exit 1); opt 
 | `src/author.blood` | Declarative scene builder (bevel/loft/relief, UVs, weighted corner normals, PBR+PNG, FK/LBS pose) |
 | `src/blend_write.blood` | Compact 64-bit LE `.blend` SDNA writer with packed PNG image blocks |
 | `src/fallback_ledger.blood` | Sanitized JSONL fallback/gap ledger, rotation, and `fallback-stats`/`gaps` CLI |
+| `src/render_backend.blood` | Portable thread-pool/tile scheduler, `mt-render` BVH path trace, and `gpu-info` probe |
 | `src/cli.blood` | Subcommand handlers & side-effect-safe pre-run dispatch planner |
-| `c/sys_shim.c` | Minimal portable C shim for `execv`, CPU count, and executable probe |
+| `c/sys_shim.c` | Portable C shim for `execv`/`_spawnvp`, Win32/POSIX stdin pipes, CPU count, and executable probe |
+| `c/render_mt.c` | Work-stealing `pthreads`/Win32 tile scheduler, BVH builder, and CPU path-trace kernel |
+| `c/gpu_backend.c` | Zero-SDK runtime dynamic loader for CUDA PTX & Vulkan compute probe with CPU fallback |
+| `c/kernels/pt_bvh.{cu,comp}` | Optional RTX CUDA (`sm_86`) and Vulkan GLSL 450 BVH path-tracing kernels |
 
 ## License
 

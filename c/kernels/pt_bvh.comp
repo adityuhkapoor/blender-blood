@@ -1,0 +1,141 @@
+#version 450
+// Portable Vulkan compute shader for blender-blood BVH path tracing.
+// Compile to SPIR-V:
+//   glslangValidator -V c/kernels/pt_bvh.comp -o pt_bvh.spv
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BvhNodes { float nodes[]; };
+layout(std430, binding = 1) readonly buffer Tris { float tris[]; };
+layout(std430, binding = 2) readonly buffer TriMats { int tri_mats[]; };
+layout(std430, binding = 3) readonly buffer Mats { float mats[]; };
+layout(std430, binding = 4) readonly buffer Params { float params[]; };
+layout(std430, binding = 5) writeonly buffer OutPixels { uint out_rgba[]; };
+
+layout(push_constant) uniform Push {
+    uint node_count;
+    uint tri_count;
+    uint mat_count;
+    uint width;
+    uint height;
+    uint samples;
+    uint bounces;
+    uint seed;
+} pc;
+
+const float PI = 3.14159265359;
+const float TAU = 6.28318530718;
+
+uint hash_u32(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x;
+}
+
+float rng_f32(inout uint state) {
+    state = state * 747796405u + 2891336453u;
+    uint w = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    w = (w >> 22u) ^ w;
+    return float(w >> 8u) * (1.0 / 16777216.0);
+}
+
+bool ray_aabb(vec3 ro, vec3 inv_d, vec3 bmin, vec3 bmax, float tmax) {
+    vec3 t0 = (bmin - ro) * inv_d;
+    vec3 t1 = (bmax - ro) * inv_d;
+    vec3 tsm = min(t0, t1);
+    vec3 tbg = max(t0, t1);
+    float tmin = max(max(tsm.x, tsm.y), tsm.z);
+    float thit = min(min(tbg.x, tbg.y), tbg.z);
+    return thit >= max(tmin, 0.0) && tmin <= tmax;
+}
+
+bool ray_tri(vec3 ro, vec3 rd, uint base, float tmax, out float out_t, out float out_u, out float out_v) {
+    vec3 p0 = vec3(tris[base], tris[base + 1u], tris[base + 2u]);
+    vec3 e1 = vec3(tris[base + 3u], tris[base + 4u], tris[base + 5u]);
+    vec3 e2 = vec3(tris[base + 6u], tris[base + 7u], tris[base + 8u]);
+    vec3 h = cross(rd, e2);
+    float a = dot(e1, h);
+    if (abs(a) < 1e-7) return false;
+    float f = 1.0 / a;
+    vec3 s = ro - p0;
+    float u = f * dot(s, h);
+    if (u < 0.0 || u > 1.0) return false;
+    vec3 q = cross(s, e1);
+    float v = f * dot(rd, q);
+    if (v < 0.0 || u + v > 1.0) return false;
+    float t = f * dot(e2, q);
+    if (t > 1e-4 && t < tmax) { out_t = t; out_u = u; out_v = v; return true; }
+    return false;
+}
+
+uint pack_rgba8(vec3 c, float a) {
+    vec3 s = mix(c * 12.92, 1.055 * pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+    uvec3 u = uvec3(clamp(s * 255.0 + 0.5, 0.0, 255.0));
+    uint ua = uint(clamp(a * 255.0 + 0.5, 0.0, 255.0));
+    return u.r | (u.g << 8u) | (u.b << 16u) | (ua << 24u);
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.width || y >= pc.height) return;
+
+    vec3 eye = vec3(params[0], params[1], params[2]);
+    float fov = params[3] > 1.0 ? params[3] : 38.0;
+    vec3 target = vec3(params[4], params[5], params[6]);
+    vec3 up = vec3(params[8], params[9], params[10]);
+    if (dot(up, up) < 1e-6) up = vec3(0.0, 1.0, 0.0);
+
+    vec3 fwd = normalize(target - eye);
+    vec3 right = normalize(cross(fwd, up));
+    vec3 cup = cross(right, fwd);
+    float tan_half = tan(fov * PI / 360.0);
+    float aspect = float(pc.width) / float(pc.height);
+
+    uint rng = hash_u32(x * 1973u ^ y * 9277u ^ pc.seed * 26699u ^ 0x9e3779b9u);
+    vec2 ndc = vec2(((float(x) + rng_f32(rng)) / float(pc.width)) * 2.0 - 1.0,
+                    1.0 - ((float(y) + rng_f32(rng)) / float(pc.height)) * 2.0);
+    vec3 rd = normalize(fwd + right * (ndc.x * aspect * tan_half) + cup * (ndc.y * tan_half));
+    vec3 inv_d = 1.0 / mix(rd, vec3(1e-9), lessThan(abs(rd), vec3(1e-9)));
+
+    float hit_t = 1e20, hu = 0.0, hv = 0.0;
+    int hit_tri = -1;
+    int stack[64];
+    int sp = 0;
+    if (pc.node_count > 0u) stack[sp++] = 0;
+    while (sp > 0) {
+        int ni = stack[--sp];
+        if (ni < 0 || uint(ni) >= pc.node_count) continue;
+        uint nb = uint(ni) * 8u;
+        if (!ray_aabb(eye, inv_d, vec3(nodes[nb], nodes[nb+1u], nodes[nb+2u]),
+                      vec3(nodes[nb+4u], nodes[nb+5u], nodes[nb+6u]), hit_t)) continue;
+        int lf = floatBitsToInt(nodes[nb + 3u]);
+        int rc = floatBitsToInt(nodes[nb + 7u]);
+        if (rc > 0) {
+            for (int ti = lf; ti < lf + rc && uint(ti) < pc.tri_count; ++ti) {
+                float tt, uu, vv;
+                if (ray_tri(eye, rd, uint(ti) * 24u, hit_t, tt, uu, vv)) {
+                    hit_t = tt; hu = uu; hv = vv; hit_tri = ti;
+                }
+            }
+        } else if (sp + 2 < 64) {
+            stack[sp++] = -rc;
+            stack[sp++] = lf;
+        }
+    }
+
+    vec3 col = mix(vec3(0.08, 0.09, 0.12), vec3(0.28, 0.33, 0.42), clamp(rd.y * 0.5 + 0.5, 0.0, 1.0));
+    if (hit_tri >= 0) {
+        uint tb = uint(hit_tri) * 24u;
+        float w = 1.0 - hu - hv;
+        vec3 n = normalize(vec3(tris[tb+9u], tris[tb+10u], tris[tb+11u]) * w +
+                           vec3(tris[tb+12u], tris[tb+13u], tris[tb+14u]) * hu +
+                           vec3(tris[tb+15u], tris[tb+16u], tris[tb+17u]) * hv);
+        int mi = tri_mats[hit_tri];
+        vec3 base = (mi >= 0 && uint(mi) < pc.mat_count)
+            ? vec3(mats[uint(mi)*12u], mats[uint(mi)*12u+1u], mats[uint(mi)*12u+2u])
+            : vec3(0.76, 0.78, 0.82);
+        float ndl = max(0.0, dot(n, normalize(vec3(0.55, 0.78, 0.42))));
+        col = base * (0.22 + 0.95 * ndl);
+    }
+    col = clamp((col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14), 0.0, 1.0);
+    out_rgba[y * pc.width + x] = pack_rgba8(col, 1.0);
+}

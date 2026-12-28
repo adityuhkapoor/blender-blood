@@ -66,7 +66,10 @@ pub fn authorize(args: Vec<str>, explicit: bool) -> bool
         reason = "automatic pre-run fallback: "
         reason.push(summary(args))
     }
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = std.sys.Env.var("HOME")
+        ?? std.sys.Env.var("USERPROFILE")
+        ?? std.sys.Env.var("LOCALAPPDATA")
+        ?? ""
     let custom = std.sys.Env.var("BLOOD_USAGE_LOG") ?? ""
     let logged = (!home.is_empty() || !custom.is_empty()) && try {
         append_usage(home, custom, args, reason)?
