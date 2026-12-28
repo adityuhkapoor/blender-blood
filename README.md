@@ -16,7 +16,7 @@ Clean-room, hyper-optimized 3D asset pipeline and headless Blender CLI accelerat
   - `merge`: combine multiple 3D assets (including `.blend`) into a single GLB/glTF/OBJ/STL/PLY/`.blend`, remapping materials and submesh ranges.
   - `fallback-stats` / `gaps`: inspect or clear the sanitized JSONL ledger of unsupported features, blocked `bpy` scripts, and explicit upstream bypasses (`--json`, `--clear`).
   - `decimate` / `lod`: Garland-Heckbert **Quadric Error Metric (QEM)** edge-collapse mesh decimator with boundary preservation, normal-flip rejection, UV interpolation, `--ratio` / `--target-tris`, and multi-LOD batch generation (`--lods 0.5,0.25,0.1`).
-  - `render` / `turntable` / `shots`: pure-Blood headless **PBR (GGX) + 3×3 PCF shadow map + ground contact shadow + 8-tap SSAO + Fresnel rim-light + ACES tonemapping** software rasterizer producing RFC 2083 PNGs or multi-angle contact sheets in tens of milliseconds, with optional `--anim <name> --frame <f>` posed animation evaluation on `.glb`/`.gltf` and author scene `.json`.
+  - `render` / `turntable` / `shots` / `card`: pure-Blood headless **PBR (GGX + clearcoat) + 3×3/5×5 PCF shadow map + ground contact shadow + 8-tap SSAO + dual Fresnel rim-lights + Radiance `.hdr`/procedural studio IBL (SH9 diffuse + rough specular) + ACES tonemapping** software rasterizer producing RFC 2083 PNGs, atmospheric studio hero/shop cards, transparent RGBA cutouts, multi-size batch exports, or multi-angle contact sheets in tens of milliseconds, with optional `--anim <name> --frame <f>` posed animation evaluation on `.glb`/`.gltf` and author scene `.json`.
 - **Safe Blender CLI Drop-In Compatibility:**
   - Supports `--version`, `--help`, and `-b <scene.blend>` instant SDNA inspection.
   - Transparently performs side-effect-safe pre-run `execv` fallback to upstream Blender (`BLENDER_BLOOD_REAL_BIN` or standard install paths) whenever `-P`/`--python`/`--python-expr`/`-f`/`-a` or unsupported upstream flags are passed. Never re-runs after side effects.
@@ -115,7 +115,13 @@ blender-blood lod highpoly.glb out/asset --lods 0.5,0.25,0.1 --format glb
 
 # Headless PBR + shadow + SSAO single render & 4-view turnaround sheet
 blender-blood render model.glb preview.png --width 512 --height 512 --angle 35 --elevation 20
+blender-blood render model.glb studio.png --preset warm --width 512 --height 640
 blender-blood turntable model.glb turnaround.png --width 320 --height 320 --views 4
+
+# Studio card pipeline (HDRI/procedural IBL, 3-point + dual-rim rig, atmospheric backdrop, reflective floor, transparent cutout, multi-size batch)
+blender-blood card model.glb out_cards/ --preset dramatic --sizes hero,shop,square,icon
+blender-blood card model.glb hero.png --hdr studio.hdr --floor-reflect 0.5 --floor-roughness 0.18
+blender-blood card model.glb cutout.png --preset studio --transparent --no-floor --width 1024 --height 1280
 
 # Drop-in Blender CLI compatibility
 blender-blood -b scene.blend
@@ -148,7 +154,9 @@ blender-blood -b scene.blend -P custom_script.py   # fails loudly (exit 1); opt 
 | `src/decimate.blood` | Weighted QEM reduction and corner normal transfer |
 | `src/spatial.blood` | Component-aware BVH, fold checks and surface clearance |
 | `src/sweep.blood` | Orthographic winding and enclosed background tests |
-| `src/render.blood` | Pure-Blood PBR + PCF shadow map + SSAO + rim-light rasterizer & RFC 2083 PNG codec |
+| `src/render.blood` | Pure-Blood PBR + clearcoat GGX + IBL + PCF shadow map + SSAO + rim-light rasterizer & RFC 2083 PNG codec |
+| `src/ibl.blood` | Pure-Blood Radiance `.hdr` (RGBE) loader/writer, SH9 diffuse irradiance baker & procedural studio softbox IBL generator |
+| `src/card.blood` | Studio card pipeline (3pt+dual-rim rigs, atmospheric radial glow/fog backdrop, reflective floor, transparent RGBA cutout, batch sizes) |
 | `src/author.blood` | Declarative scene builder (bevel/loft/relief, UVs, weighted corner normals, PBR+PNG, FK/LBS pose) |
 | `src/blend_write.blood` | Compact 64-bit LE `.blend` SDNA writer with packed PNG image blocks |
 | `src/fallback_ledger.blood` | Sanitized JSONL fallback/gap ledger, rotation, and `fallback-stats`/`gaps` CLI |

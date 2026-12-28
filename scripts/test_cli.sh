@@ -591,4 +591,35 @@ head -c 8 "$TMP/mt4.png" | xxd -p | grep -qi "89504e470d0a1a0a" || fail "mt4.png
 if "$BIN" mt-render "$TMP/sphere.glb" "$TMP/mt_bad.png" --gpu invalid >/dev/null 2>&1; then fail "mt-render accepted invalid --gpu"; fi
 pass "gpu-info + info backend fields + deterministic multi-threaded mt-render (1 vs 4 threads)"
 
+# 17. Native studio card pipeline: IBL presets, atmospheric backdrop, reflective floor, transparent cutout & batch multi-size export
+"$BIN" card "$TMP/sphere.glb" "$TMP/card_single.png" --preset dramatic --width 320 --height 400 > "$TMP/card_single.json"
+[ -s "$TMP/card_single.png" ] || fail "card single PNG empty"
+grep -q '"preset":"dramatic"' "$TMP/card_single.json" || fail "card manifest missing dramatic preset"
+grep -q '"ibl":"procedural:dramatic"' "$TMP/card_single.json" || fail "card manifest missing procedural IBL"
+file "$TMP/card_single.png" | grep -q "320 x 400" || fail "card single PNG wrong dimensions"
+
+mkdir -p "$TMP/card_batch"
+"$BIN" card "$TMP/sphere.glb" "$TMP/card_batch" --preset cyber --sizes hero,shop,square,icon --floor-reflect 0.6 > "$TMP/card_batch.json"
+file "$TMP/card_batch/sphere-hero.png" | grep -q "1600 x 2000" || fail "card batch hero dims"
+file "$TMP/card_batch/sphere-shop.png" | grep -q "1024 x 1280" || fail "card batch shop dims"
+file "$TMP/card_batch/sphere-square.png" | grep -q "1024 x 1024" || fail "card batch square dims"
+file "$TMP/card_batch/sphere-icon.png" | grep -q "512 x 512" || fail "card batch icon dims"
+grep -q '"name":"hero"' "$TMP/card_batch.json" || fail "card batch manifest missing hero"
+pass "studio card single & multi-size batch export (hero 1600x2000, shop, square, icon)"
+
+"$BIN" card "$TMP/sphere.glb" "$TMP/card_trans.png" --preset studio --transparent --no-floor --width 192 --height 240 > "$TMP/card_trans.json"
+grep -q '"transparent":true' "$TMP/card_trans.json" || fail "card transparent flag missing"
+file "$TMP/card_trans.png" | grep -q "192 x 240" || fail "card trans dims"
+"$BIN" render "$TMP/sphere.glb" "$TMP/render_studio.png" --preset warm --width 192 --height 240
+file "$TMP/render_studio.png" | grep -q "192 x 240" || fail "render --preset warm dims"
+if "$BIN" card "$TMP/sphere.glb" "$TMP/card_bad_hdr.png" --hdr "$TMP/missing.hdr" --width 64 --height 64 >/dev/null 2>&1; then fail "card accepted missing .hdr"; fi
+
+# Round-trip procedural studio dome export (--save-hdr) -> reload (--hdr)
+"$BIN" card "$TMP/sphere.glb" "$TMP/card_hdr.png" --preset studio --save-hdr "$TMP/proc_studio.hdr" --width 160 --height 200 > "$TMP/card_hdr.json"
+[ -s "$TMP/proc_studio.hdr" ] || fail "save-hdr output empty"
+"$BIN" card "$TMP/sphere.glb" "$TMP/card_hdr2.png" --hdr "$TMP/proc_studio.hdr" --width 160 --height 200 > "$TMP/card_hdr2.json"
+grep -q '"ibl":' "$TMP/card_hdr2.json" || fail "card hdr manifest missing ibl"
+file "$TMP/card_hdr2.png" | grep -q "160 x 200" || fail "card hdr2 dims"
+pass "studio card transparent cutout, render --preset, --save-hdr, and custom Radiance .hdr IBL"
+
 echo "==> ALL $PASS CLI E2E TESTS PASSED!"
