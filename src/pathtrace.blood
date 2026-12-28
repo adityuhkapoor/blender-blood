@@ -1,0 +1,2469 @@
+namespace blender_blood.pathtrace
+
+// Pure-Blood Multi-Bounce BVH Path Tracer with:
+// - Binned-SAH flat BVH (iterative stack traversal, front-to-back child order)
+// - Two-sided Moller-Trumbore ray-triangle intersection + smooth authored normals
+// - UV-sampled albedo (sRGB->linear), metallic, roughness & tangent-space normal maps
+// - Cook-Torrance GGX (Heitz VNDF importance sampling) + cosine-weighted diffuse + clearcoat
+// - Next Event Estimation (NEE) for soft rectangular area & rim lights
+// - Equirectangular HDRI (Radiance .hdr RGBE) + procedural studio softbox dome IBL
+// - Reflective studio floor with soft contact shadows & smooth radial horizon fade
+// - Stratified PCG32 + R2 quasi-random subpixel sampling & Russian Roulette
+// - Linear HDR AOV buffer (color, alpha, albedo, normal, depth) + 3-pass A-Trous denoiser
+// - ACES filmic tone mapping & transparent RGBA cutout support
+// - Flat packed buffer helpers compatible with multi-threaded / GPU compute backends
+
+// ---------------------------------------------------------------------------
+// Options, Lights, Environment, Material Extensions
+// ---------------------------------------------------------------------------
+
+pub struct PtOptions {
+    pub samples: u32,
+    pub bounces: u32,
+    pub exposure: f64,
+    pub preset: str,
+    pub env_strength: f64,
+    pub env_rot_deg: f64,
+    pub denoise: bool,
+    pub denoise_strength: f64,
+    pub enable_floor: bool,
+    pub floor_roughness: f64,
+    pub floor_reflect: f64,
+    pub transparent_bg: bool,
+    pub bg_top: [u8; 3],
+    pub bg_bot: [u8; 3],
+    pub seed: u64,
+    pub threads: u32,
+    pub gpu_mode: str,
+    pub firefly_clamp: f64,
+}
+
+pub fn PtOptions.default() -> PtOptions {
+    PtOptions {
+        samples: 32u32,
+        bounces: 4u32,
+        exposure: 0.0,
+        preset: "studio",
+        env_strength: 1.0,
+        env_rot_deg: 0.0,
+        denoise: true,
+        denoise_strength: 1.0,
+        enable_floor: true,
+        floor_roughness: 0.22,
+        floor_reflect: 0.38,
+        transparent_bg: false,
+        bg_top: [26u8, 32u8, 44u8],
+        bg_bot: [11u8, 14u8, 20u8],
+        seed: 1337u64,
+        threads: 0u32,
+        gpu_mode: "auto",
+        firefly_clamp: 6.0,
+    }
+}
+
+@derive(Copy, Show)
+pub struct PtMatExt {
+    pub metallic_tex_idx: i64,  // index into PtSceneExtras.extra_textures, or -1
+    pub roughness_tex_idx: i64, // index into PtSceneExtras.extra_textures, or -1
+    pub normal_tex_idx: i64,    // index into PtSceneExtras.extra_textures, or -1
+    pub packed_mr: bool,        // true if glTF packed metallicRoughness (G=rough, B=metal)
+    pub coat_weight: f64,
+    pub coat_roughness: f64,
+}
+
+pub fn PtMatExt.default() -> PtMatExt {
+    PtMatExt {
+        metallic_tex_idx: -1i64,
+        roughness_tex_idx: -1i64,
+        normal_tex_idx: -1i64,
+        packed_mr: false,
+        coat_weight: 0.0,
+        coat_roughness: 0.08,
+    }
+}
+
+pub struct PtSceneExtras {
+    pub mat_exts: Vec<PtMatExt>,
+    pub extra_textures: Vec<blender_blood.png_decode.RgbaImage>,
+}
+
+pub fn PtSceneExtras.empty() -> PtSceneExtras {
+    PtSceneExtras {
+        mat_exts: Vec.new<PtMatExt>(),
+        extra_textures: Vec.new<blender_blood.png_decode.RgbaImage>(),
+    }
+}
+
+// Rectangular soft area light / studio softbox panel.
+@derive(Copy, Show)
+pub struct AreaLight {
+    pub pos: blender_blood.math3d.Vec3,
+    pub dir: blender_blood.math3d.Vec3, // emission direction (normalized)
+    pub u: blender_blood.math3d.Vec3,   // tangent axis (normalized)
+    pub v: blender_blood.math3d.Vec3,   // bitangent axis (normalized)
+    pub half_w: f64,
+    pub half_h: f64,
+    pub color: [f64; 3],
+    pub intensity: f64,
+}
+
+// Equirectangular linear RGB environment map.
+// Convention: u = atan2(d.z, d.x) / TAU + 0.5, v = acos(clamp(d.y, -1, 1)) / PI, row 0 = +Y zenith.
+pub struct PtEnv {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<f32>,
+    pub strength: f64,
+    pub rot_rad: f64,
+    pub valid: bool,
+}
+
+pub fn PtEnv.empty() -> PtEnv {
+    PtEnv {
+        width: 0u32,
+        height: 0u32,
+        rgb: Vec.new<f32>(),
+        strength: 1.0,
+        rot_rad: 0.0,
+        valid: false,
+    }
+}
+
+pub fn PtEnv.from_rgb_f32(width: u32, height: u32, move rgb: Vec<f32>, strength: f64, rot_rad: f64) -> PtEnv {
+    let expected = width.to_u64() * height.to_u64() * 3u64
+    let ok = width > 0u32 && height > 0u32 && rgb.len() >= expected
+    PtEnv { width, height, rgb: move rgb, strength, rot_rad, valid: ok }
+}
+
+// Linear HDR + AOV buffer for lock-free tile accumulation and edge-preserving denoising.
+pub struct PtBuffer {
+    pub width: u32,
+    pub height: u32,
+    pub hdr: Vec<f32>,     // 3 f32 per pixel (linear RGB)
+    pub alpha: Vec<f32>,   // 1 f32 per pixel
+    pub albedo: Vec<f32>,  // 3 f32 per pixel (primary-hit diffuse albedo)
+    pub normal: Vec<f32>,  // 3 f32 per pixel (primary-hit world normal)
+    pub depth: Vec<f32>,   // 1 f32 per pixel (primary-hit ray distance)
+}
+
+pub fn PtBuffer.new(width: u32, height: u32) -> PtBuffer {
+    let w = if width == 0u32 { 1u32 } else { width }
+    let h = if height == 0u32 { 1u32 } else { height }
+    let n = w.to_u64() * h.to_u64()
+    PtBuffer {
+        width: w,
+        height: h,
+        hdr: Vec.filled<f32>(n * 3u64, 0.0f32),
+        alpha: Vec.filled<f32>(n, 0.0f32),
+        albedo: Vec.filled<f32>(n * 3u64, 0.0f32),
+        normal: Vec.filled<f32>(n * 3u64, 0.0f32),
+        depth: Vec.filled<f32>(n, 1.0e20f32),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast Deterministic PCG32 PRNG + Low-Discrepancy R2 Jitter
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn pcg_hash(x: u32) -> u32 {
+    let state = x * 747796405u32 + 2891336453u32
+    let word = ((state >> ((state >> 28u32) + 4u32)) ^ state) * 277803737u32
+    (word >> 22u32) ^ word
+}
+
+@overflow(wrap)
+priv fn rng_next_u32(mut state: u64) -> u32 {
+    let old = state
+    state = old * 6364136223846793005u64 + 1442695040888963407u64
+    let xorshifted = (((old >> 18u64) ^ old) >> 27u64).to_u32()
+    let rot = (old >> 59u64).to_u32()
+    (xorshifted >> rot) | (xorshifted << ((0u32 - rot) & 31u32))
+}
+
+priv fn rng_f64(mut state: u64) -> f64 {
+    let u = rng_next_u32(mut state) >> 8u32
+    u.to_f64() * (1.0 / 16777216.0)
+}
+
+@overflow(wrap)
+priv fn seed_for_pixel_sample(base_seed: u64, x: u32, y: u32, s: u32) -> u64 {
+    let h0 = pcg_hash(x ^ (base_seed.to_u32() * 1973u32))
+    let h1 = pcg_hash(y ^ h0 ^ 0x9E3779B9u32)
+    let h2 = pcg_hash(s ^ h1 ^ 0x85EBCA6Bu32)
+    (h1.to_u64() << 32u64) | h2.to_u64() | 1u64
+}
+
+priv fn frac(x: f64) -> f64 {
+    x - std.f64.floor(x)
+}
+
+// ---------------------------------------------------------------------------
+// Radiance .hdr (RGBE) Loader & Procedural Studio Dome IBL Generator
+// ---------------------------------------------------------------------------
+
+priv fn rgbe_to_linear(r: u8, g: u8, b: u8, e: u8) -> (f64, f64, f64) {
+    if e == 0u8 {
+        return (0.0, 0.0, 0.0)
+    }
+    let scale = std.f64.pow(2.0, (e.to_i32() - 136i32).to_f64())
+    (r.to_f64() * scale, g.to_f64() * scale, b.to_f64() * scale)
+}
+
+priv fn parse_hdr_dim(line: str, tag: str) -> Option<u32> {
+    let parts = std.text.split_whitespace(line)
+    let i: u64 = 0u64
+    while i + 1u64 < parts.len() {
+        if parts[i] == tag {
+            let v: Option<u64> = try { Option.Some(std.num.parse_u64(parts[i + 1u64])?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+            if v is .Some(n) && n > 0u64 && n <= 16384u64 {
+                return .Some(n.to_u32())
+            }
+        }
+        i = i + 2u64
+    }
+    .None
+}
+
+// Decode a Radiance .hdr (RGBE) equirectangular environment map.
+pub fn decode_radiance_hdr(data: [u8]) -> PtEnv fails { std.Malformed } {
+    if data.len() < 16u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let pos: u64 = 0u64
+    let n = data.len()
+    let saw_blank = false
+    let res_line = ""
+    // Parse ASCII header lines until empty line followed by resolution line
+    while pos < n {
+        let start = pos
+        while pos < n && data[pos] != 10u8 {
+            pos = pos + 1u64
+        }
+        let end = if pos > start && data[pos - 1u64] == 13u8 { pos - 1u64 } else { pos }
+        if pos < n { pos = pos + 1u64 }
+        let lb = std.bytes.Bytes.with_capacity(end - start)
+        lb.push_bytes(data[start..end])
+        let line = try { lb.to_str()? } catch { std.Malformed { .. } => "" }
+        if !saw_blank {
+            if line.is_empty() {
+                saw_blank = true
+            }
+        } else {
+            res_line = line
+            break
+        }
+    }
+    if res_line.is_empty() {
+        fail std.Malformed { at: pos }
+    }
+    let h_opt = parse_hdr_dim(res_line, "-Y")
+    let flip_y = false
+    let h: u32 = 0u32
+    if h_opt is .Some(hv) {
+        h = hv
+    } else if parse_hdr_dim(res_line, "+Y") is .Some(hv2) {
+        h = hv2
+        flip_y = true
+    } else {
+        fail std.Malformed { at: pos }
+    }
+    let w_opt = parse_hdr_dim(res_line, "+X")
+    let flip_x = false
+    let w: u32 = 0u32
+    if w_opt is .Some(wv) {
+        w = wv
+    } else if parse_hdr_dim(res_line, "-X") is .Some(wv2) {
+        w = wv2
+        flip_x = true
+    } else {
+        fail std.Malformed { at: pos }
+    }
+
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let rgb = Vec.filled<f32>(wu * hu * 3u64, 0.0f32)
+    let scan = Vec.filled<u8>(wu * 4u64, 0u8)
+
+    let y: u64 = 0u64
+    while y < hu {
+        // Check for new-style Radiance RLE scanline
+        let is_rle = w >= 8u32 && w <= 0x7FFFu32
+            && pos + 4u64 <= n
+            && data[pos] == 2u8 && data[pos + 1u64] == 2u8
+            && ((data[pos + 2u64].to_u32() << 8u32) | data[pos + 3u64].to_u32()) == w
+        if is_rle {
+            pos = pos + 4u64
+            let ch: u64 = 0u64
+            while ch < 4u64 {
+                let x: u64 = 0u64
+                while x < wu {
+                    if pos >= n { fail std.Malformed { at: pos } }
+                    let code = data[pos].to_u64()
+                    pos = pos + 1u64
+                    if code > 128u64 {
+                        let count = code - 128u64
+                        if pos >= n || x + count > wu { fail std.Malformed { at: pos } }
+                        let val = data[pos]
+                        pos = pos + 1u64
+                        let k: u64 = 0u64
+                        while k < count {
+                            scan[(x + k) * 4u64 + ch] = val
+                            k = k + 1u64
+                        }
+                        x = x + count
+                    } else {
+                        let count = code
+                        if count == 0u64 || pos + count > n || x + count > wu { fail std.Malformed { at: pos } }
+                        let k: u64 = 0u64
+                        while k < count {
+                            scan[(x + k) * 4u64 + ch] = data[pos + k]
+                            k = k + 1u64
+                        }
+                        pos = pos + count
+                        x = x + count
+                    }
+                }
+                ch = ch + 1u64
+            }
+        } else {
+            let need = wu * 4u64
+            if pos + need > n { fail std.Malformed { at: pos } }
+            let k: u64 = 0u64
+            while k < need {
+                scan[k] = data[pos + k]
+                k = k + 1u64
+            }
+            pos = pos + need
+        }
+        let dst_y = if flip_y { hu - 1u64 - y } else { y }
+        let x: u64 = 0u64
+        while x < wu {
+            let dst_x = if flip_x { wu - 1u64 - x } else { x }
+            let sp = x * 4u64
+            let (rr, gg, bb) = rgbe_to_linear(scan[sp], scan[sp + 1u64], scan[sp + 2u64], scan[sp + 3u64])
+            let dp = (dst_y * wu + dst_x) * 3u64
+            rgb[dp] = rr.to_f32()
+            rgb[dp + 1u64] = gg.to_f32()
+            rgb[dp + 2u64] = bb.to_f32()
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+
+    PtEnv { width: w, height: h, rgb, strength: 1.0, rot_rad: 0.0, valid: true }
+}
+
+priv fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = blender_blood.math3d.clamp_f64((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn softbox_lobe(d: blender_blood.math3d.Vec3, center: blender_blood.math3d.Vec3, cos_inner: f64, cos_outer: f64) -> f64 {
+    smoothstep(cos_outer, cos_inner, d.dot(center))
+}
+
+// Generate a procedural equirectangular studio dome HDR environment with crisp softbox panels,
+// overhead scrim, rim strips, and subtle horizon bounce.
+pub fn generate_studio_env(preset: str, width: u32, height: u32) -> PtEnv {
+    let w = if width < 16u32 { 64u32 } else { width }
+    let h = if height < 8u32 { 32u32 } else { height }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let rgb = Vec.filled<f32>(wu * hu * 3u64, 0.0f32)
+
+    let p = blender_blood.cli.to_ascii_lower(preset)
+    let is_dramatic = p == "dramatic"
+    let is_product = p == "product" || p == "bright"
+    let is_rim = p == "rim"
+    let is_neutral = p == "neutral"
+
+    let key_dir = blender_blood.math3d.Vec3.new(0.60, 0.58, 0.55).normalize()
+    let fill_dir = blender_blood.math3d.Vec3.new(-0.78, 0.34, 0.52).normalize()
+    let rim_r_dir = blender_blood.math3d.Vec3.new(0.72, 0.38, -0.58).normalize()
+    let rim_l_dir = blender_blood.math3d.Vec3.new(-0.72, 0.42, -0.55).normalize()
+    let top_dir = blender_blood.math3d.Vec3.new(0.0, 1.0, 0.05).normalize()
+
+    let y: u64 = 0u64
+    while y < hu {
+        let v = (y.to_f64() + 0.5) / hu.to_f64()
+        let theta = v * blender_blood.math3d.PI
+        let sin_t = std.f64.sin(theta)
+        let cos_t = std.f64.cos(theta)
+        let x: u64 = 0u64
+        while x < wu {
+            let u = (x.to_f64() + 0.5) / wu.to_f64()
+            let phi = (u - 0.5) * blender_blood.math3d.TAU
+            let dx = sin_t * std.f64.cos(phi)
+            let dy = cos_t
+            let dz = sin_t * std.f64.sin(phi)
+            let dir = blender_blood.math3d.Vec3.new(dx, dy, dz)
+
+            let hemi = blender_blood.math3d.clamp_f64(dy * 0.5 + 0.5, 0.0, 1.0)
+            let horz = std.f64.pow(1.0 - std.f64.abs(dy), 4.0)
+
+            let br: f64 = 0.0
+            let bg: f64 = 0.0
+            let bb: f64 = 0.0
+
+            if is_neutral {
+                let amb = blender_blood.math3d.lerp_f64(0.08, 0.24, hemi)
+                br = amb; bg = amb; bb = amb
+            } else if is_product {
+                br = blender_blood.math3d.lerp_f64(0.10, 0.30, hemi) + horz * 0.05
+                bg = blender_blood.math3d.lerp_f64(0.11, 0.32, hemi) + horz * 0.06
+                bb = blender_blood.math3d.lerp_f64(0.13, 0.36, hemi) + horz * 0.07
+            } else if is_dramatic {
+                br = blender_blood.math3d.lerp_f64(0.010, 0.045, hemi) + horz * 0.012
+                bg = blender_blood.math3d.lerp_f64(0.012, 0.055, hemi) + horz * 0.016
+                bb = blender_blood.math3d.lerp_f64(0.018, 0.085, hemi) + horz * 0.025
+            } else if is_rim {
+                br = blender_blood.math3d.lerp_f64(0.012, 0.040, hemi)
+                bg = blender_blood.math3d.lerp_f64(0.015, 0.050, hemi)
+                bb = blender_blood.math3d.lerp_f64(0.022, 0.080, hemi)
+            } else {
+                // Balanced glossy studio dome
+                br = blender_blood.math3d.lerp_f64(0.032, 0.14, hemi) + horz * 0.035
+                bg = blender_blood.math3d.lerp_f64(0.036, 0.16, hemi) + horz * 0.042
+                bb = blender_blood.math3d.lerp_f64(0.046, 0.21, hemi) + horz * 0.055
+            }
+
+            // Key softbox panel (warm crisp studio highlight for glossy coat/metals)
+            let lk = softbox_lobe(dir, key_dir, 0.90, 0.72)
+            let k_str = if is_dramatic { 2.4 } else if is_product { 1.8 } else if is_rim { 0.8 } else { 1.6 }
+            br = br + lk * k_str * 1.05
+            bg = bg + lk * k_str * 0.99
+            bb = bb + lk * k_str * 0.91
+
+            // Cool fill reflection card
+            let lf = softbox_lobe(dir, fill_dir, 0.84, 0.56)
+            let f_str = if is_dramatic { 0.35 } else if is_product { 0.9 } else { 0.55 }
+            br = br + lf * f_str * 0.78
+            bg = bg + lf * f_str * 0.90
+            bb = bb + lf * f_str * 1.12
+
+            // Overhead strip scrim
+            let lt = softbox_lobe(dir, top_dir, 0.92, 0.76)
+            let t_str = if is_product { 1.2 } else if is_dramatic { 0.45 } else { 0.85 }
+            br = br + lt * t_str * 0.98
+            bg = bg + lt * t_str * 1.00
+            bb = bb + lt * t_str * 1.06
+
+            // Twin silhouette rim strips
+            let lr1 = softbox_lobe(dir, rim_r_dir, 0.94, 0.82)
+            let lr2 = softbox_lobe(dir, rim_l_dir, 0.94, 0.82)
+            let r_str = if is_rim { 2.8 } else if is_dramatic { 2.0 } else { 1.1 }
+            br = br + lr1 * r_str * 0.86 + lr2 * r_str * 1.06
+            bg = bg + lr1 * r_str * 0.95 + lr2 * r_str * 0.96
+            bb = bb + lr1 * r_str * 1.18 + lr2 * r_str * 0.90
+
+            let dp = (y * wu + x) * 3u64
+            rgb[dp] = br.to_f32()
+            rgb[dp + 1u64] = bg.to_f32()
+            rgb[dp + 2u64] = bb.to_f32()
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+
+    PtEnv { width: w, height: h, rgb, strength: 1.0, rot_rad: 0.0, valid: true }
+}
+
+priv fn rotate_y(v: blender_blood.math3d.Vec3, rad: f64) -> blender_blood.math3d.Vec3 {
+    let c = std.f64.cos(rad)
+    let s = std.f64.sin(rad)
+    blender_blood.math3d.Vec3.new(v.x * c + v.z * s, v.y, -v.x * s + v.z * c)
+}
+
+pub fn sample_env(env: PtEnv, dir_in: blender_blood.math3d.Vec3) -> blender_blood.math3d.Vec3 {
+    if !env.valid || env.width == 0u32 || env.height == 0u32 {
+        let h = blender_blood.math3d.clamp_f64(dir_in.y * 0.5 + 0.5, 0.0, 1.0)
+        return blender_blood.math3d.Vec3.new(
+            blender_blood.math3d.lerp_f64(0.06, 0.25, h) * env.strength,
+            blender_blood.math3d.lerp_f64(0.07, 0.28, h) * env.strength,
+            blender_blood.math3d.lerp_f64(0.09, 0.34, h) * env.strength,
+        )
+    }
+    let d = if std.f64.abs(env.rot_rad) > 1.0e-7 {
+        rotate_y(dir_in, env.rot_rad).normalize()
+    } else {
+        dir_in.normalize()
+    }
+    let u = frac(std.f64.atan2(d.z, d.x) / blender_blood.math3d.TAU + 0.5)
+    let v = std.f64.acos(blender_blood.math3d.clamp_f64(d.y, -1.0, 1.0)) / blender_blood.math3d.PI
+    let wu = env.width.to_u64()
+    let hu = env.height.to_u64()
+    let fx = u * wu.to_f64() - 0.5
+    let fy = v * hu.to_f64() - 0.5
+    let x0_i = std.f64.floor(fx).to_i64()
+    let y0_i = std.f64.floor(fy).to_i64()
+    let tx = fx - x0_i.to_f64()
+    let ty = fy - y0_i.to_f64()
+    let wi = wu.to_i64()
+    let hi = hu.to_i64()
+    let x0 = ((x0_i % wi) + wi) % wi
+    let x1 = (x0 + 1i64) % wi
+    let y0 = if y0_i < 0i64 { 0i64 } else if y0_i >= hi { hi - 1i64 } else { y0_i }
+    let y1 = if y0 + 1i64 >= hi { y0 } else { y0 + 1i64 }
+
+    let i00 = (y0.to_u64() * wu + x0.to_u64()) * 3u64
+    let i10 = (y0.to_u64() * wu + x1.to_u64()) * 3u64
+    let i01 = (y1.to_u64() * wu + x0.to_u64()) * 3u64
+    let i11 = (y1.to_u64() * wu + x1.to_u64()) * 3u64
+    let w00 = (1.0 - tx) * (1.0 - ty)
+    let w10 = tx * (1.0 - ty)
+    let w01 = (1.0 - tx) * ty
+    let w11 = tx * ty
+    let r = (env.rgb[i00].to_f64() * w00 + env.rgb[i10].to_f64() * w10 + env.rgb[i01].to_f64() * w01 + env.rgb[i11].to_f64() * w11) * env.strength
+    let g = (env.rgb[i00 + 1u64].to_f64() * w00 + env.rgb[i10 + 1u64].to_f64() * w10 + env.rgb[i01 + 1u64].to_f64() * w01 + env.rgb[i11 + 1u64].to_f64() * w11) * env.strength
+    let b = (env.rgb[i00 + 2u64].to_f64() * w00 + env.rgb[i10 + 2u64].to_f64() * w10 + env.rgb[i01 + 2u64].to_f64() * w01 + env.rgb[i11 + 2u64].to_f64() * w11) * env.strength
+    blender_blood.math3d.Vec3.new(r, g, b)
+}
+
+priv fn make_area_light(
+    pos: blender_blood.math3d.Vec3,
+    target: blender_blood.math3d.Vec3,
+    half_w: f64,
+    half_h: f64,
+    color: [f64; 3],
+    intensity: f64,
+) -> AreaLight {
+    let dir = target.sub(pos).normalize()
+    let up_ref = if std.f64.abs(dir.y) > 0.92 {
+        blender_blood.math3d.Vec3.new(0.0, 0.0, 1.0)
+    } else {
+        blender_blood.math3d.VEC3_Y
+    }
+    let u = dir.cross(up_ref).normalize()
+    let v = u.cross(dir).normalize()
+    AreaLight { pos, dir, u, v, half_w, half_h, color, intensity }
+}
+
+// Build a balanced 3-point + rim studio softbox light rig scaled to scene bounds.
+pub fn build_studio_lights(
+    bounds: blender_blood.math3d.Aabb,
+    cam: blender_blood.render.CameraSpec,
+    preset: str,
+) -> Vec<AreaLight> {
+    let center = bounds.center()
+    let r = std.f64.max(bounds.radius(), 0.25)
+    let yaw = if cam.follow_camera_lights {
+        blender_blood.math3d.deg_to_rad(cam.light_yaw_deg)
+    } else {
+        0.0
+    }
+    let p = blender_blood.cli.to_ascii_lower(preset)
+    let is_dramatic = p == "dramatic"
+    let is_product = p == "product" || p == "bright"
+    let is_rim = p == "rim"
+    let is_neutral = p == "neutral"
+
+    let lights = Vec.new<AreaLight>()
+    let k_off = rotate_y(blender_blood.math3d.Vec3.new(2.2, 2.5, 2.1), yaw).scale(r)
+    let f_off = rotate_y(blender_blood.math3d.Vec3.new(-2.8, 1.1, 2.0), yaw).scale(r)
+    let rr_off = rotate_y(blender_blood.math3d.Vec3.new(2.1, 1.6, -2.4), yaw).scale(r)
+    let rl_off = rotate_y(blender_blood.math3d.Vec3.new(-2.2, 1.9, -2.2), yaw).scale(r)
+    let t_off = rotate_y(blender_blood.math3d.Vec3.new(0.0, 3.4, 0.35), yaw).scale(r)
+
+    let dist_scale = 1.0
+    if is_neutral {
+        lights.push(make_area_light(center.add(k_off), center, r * 1.1, r * 1.1, [1.0, 0.99, 0.97], 1.35 * dist_scale))
+        lights.push(make_area_light(center.add(f_off), center, r * 1.4, r * 1.2, [0.95, 0.97, 1.0], 0.55 * dist_scale))
+        lights.push(make_area_light(center.add(t_off), center, r * 1.6, r * 0.9, [1.0, 1.0, 1.0], 0.65 * dist_scale))
+    } else if is_dramatic {
+        lights.push(make_area_light(center.add(k_off), center, r * 0.85, r * 0.95, [1.08, 0.95, 0.82], 2.40 * dist_scale))
+        lights.push(make_area_light(center.add(f_off), center, r * 1.3, r * 1.2, [0.62, 0.78, 1.15], 0.24 * dist_scale))
+        lights.push(make_area_light(center.add(rr_off), center, r * 0.65, r * 1.4, [0.74, 0.90, 1.28], 1.85 * dist_scale))
+        lights.push(make_area_light(center.add(rl_off), center, r * 0.55, r * 1.2, [1.18, 0.90, 0.74], 0.95 * dist_scale))
+    } else if is_rim {
+        lights.push(make_area_light(center.add(k_off), center, r * 1.2, r * 1.2, [1.0, 0.97, 0.94], 0.65 * dist_scale))
+        lights.push(make_area_light(center.add(rr_off), center, r * 0.7, r * 1.6, [0.74, 0.92, 1.30], 2.60 * dist_scale))
+        lights.push(make_area_light(center.add(rl_off), center, r * 0.7, r * 1.6, [1.20, 0.94, 0.80], 2.20 * dist_scale))
+        lights.push(make_area_light(center.add(t_off), center, r * 1.4, r * 0.7, [0.95, 0.98, 1.05], 0.75 * dist_scale))
+    } else if is_product {
+        lights.push(make_area_light(center.add(k_off), center, r * 1.25, r * 1.25, [1.04, 0.99, 0.94], 1.75 * dist_scale))
+        lights.push(make_area_light(center.add(f_off), center, r * 1.5, r * 1.3, [0.86, 0.93, 1.08], 0.80 * dist_scale))
+        lights.push(make_area_light(center.add(t_off), center, r * 1.8, r * 1.0, [1.0, 1.0, 1.04], 1.15 * dist_scale))
+        lights.push(make_area_light(center.add(rr_off), center, r * 0.8, r * 1.4, [0.88, 0.95, 1.14], 1.05 * dist_scale))
+    } else {
+        // Balanced hero studio rig: warm softbox key + cool fill + overhead scrim + twin rim panels
+        lights.push(make_area_light(center.add(k_off), center, r * 1.10, r * 1.15, [1.06, 0.97, 0.89], 1.95 * dist_scale))
+        lights.push(make_area_light(center.add(f_off), center, r * 1.45, r * 1.25, [0.72, 0.86, 1.14], 0.52 * dist_scale))
+        lights.push(make_area_light(center.add(t_off), center, r * 1.55, r * 0.85, [0.97, 0.99, 1.06], 0.85 * dist_scale))
+        lights.push(make_area_light(center.add(rr_off), center, r * 0.72, r * 1.45, [0.80, 0.92, 1.20], 1.45 * dist_scale))
+        lights.push(make_area_light(center.add(rl_off), center, r * 0.68, r * 1.35, [1.10, 0.94, 0.84], 0.85 * dist_scale))
+    }
+    lights
+}
+
+// ---------------------------------------------------------------------------
+// Binned-SAH Flat BVH Construction & Fast Stack Traversal
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Show)
+pub struct PtTri {
+    pub p0: blender_blood.math3d.Vec3,
+    pub e1: blender_blood.math3d.Vec3,
+    pub e2: blender_blood.math3d.Vec3,
+    pub geo_n: blender_blood.math3d.Vec3,
+    pub n0: blender_blood.math3d.Vec3,
+    pub n1: blender_blood.math3d.Vec3,
+    pub n2: blender_blood.math3d.Vec3,
+    pub uv0: blender_blood.math3d.Vec2,
+    pub uv1: blender_blood.math3d.Vec2,
+    pub uv2: blender_blood.math3d.Vec2,
+    pub centroid: blender_blood.math3d.Vec3,
+    pub bmin: blender_blood.math3d.Vec3,
+    pub bmax: blender_blood.math3d.Vec3,
+    pub mat_idx: i32,
+}
+
+@derive(Copy, Show)
+pub struct PtNode {
+    pub bmin: blender_blood.math3d.Vec3,
+    pub bmax: blender_blood.math3d.Vec3,
+    pub left: u32,
+    pub right: u32,
+    pub first: u32,
+    pub count: u32, // > 0 => leaf, == 0 => internal
+}
+
+pub struct PtBvh {
+    pub tris: Vec<PtTri>,
+    pub nodes: Vec<PtNode>,
+    pub bounds: blender_blood.math3d.Aabb,
+}
+
+priv fn aabb_surface_area(bmin: blender_blood.math3d.Vec3, bmax: blender_blood.math3d.Vec3) -> f64 {
+    let dx = std.f64.max(0.0, bmax.x - bmin.x)
+    let dy = std.f64.max(0.0, bmax.y - bmin.y)
+    let dz = std.f64.max(0.0, bmax.z - bmin.z)
+    2.0 * (dx * dy + dy * dz + dz * dx)
+}
+
+priv fn axis_val(v: blender_blood.math3d.Vec3, k: u32) -> f64 {
+    if k == 0u32 { v.x } else if k == 1u32 { v.y } else { v.z }
+}
+
+priv fn build_bvh_node(mut bvh: PtBvh, start: u64, end: u64, depth: u32) -> u32 {
+    let bmin = blender_blood.math3d.Vec3.new(1.0e30, 1.0e30, 1.0e30)
+    let bmax = blender_blood.math3d.Vec3.new(-1.0e30, -1.0e30, -1.0e30)
+    let cmin = blender_blood.math3d.Vec3.new(1.0e30, 1.0e30, 1.0e30)
+    let cmax = blender_blood.math3d.Vec3.new(-1.0e30, -1.0e30, -1.0e30)
+    let i = start
+    while i < end {
+        let tri = bvh.tris[i]
+        bmin = bmin.min(tri.bmin)
+        bmax = bmax.max(tri.bmax)
+        cmin = cmin.min(tri.centroid)
+        cmax = cmax.max(tri.centroid)
+        i = i + 1u64
+    }
+
+    let node_idx = bvh.nodes.len().to_u32()
+    bvh.nodes.push(PtNode { bmin, bmax, left: 0u32, right: 0u32, first: start.to_u32(), count: (end - start).to_u32() })
+
+    let count = end - start
+    if count <= 4u64 || depth >= 48u32 {
+        return node_idx
+    }
+
+    let cext = cmax.sub(cmin)
+    let axis: u32 = if cext.x >= cext.y && cext.x >= cext.z {
+        0u32
+    } else if cext.y >= cext.z {
+        1u32
+    } else {
+        2u32
+    }
+    let span = axis_val(cext, axis)
+    if span <= 1.0e-9 {
+        return node_idx
+    }
+
+    // 8-bin SAH split evaluation along longest centroid axis
+    let bins: u64 = 8u64
+    let lo = axis_val(cmin, axis)
+    let inv_span = bins.to_f64() / span
+
+    let bin_min: [blender_blood.math3d.Vec3; 8] = [blender_blood.math3d.Vec3.new(1.0e30, 1.0e30, 1.0e30); 8]
+    let bin_max: [blender_blood.math3d.Vec3; 8] = [blender_blood.math3d.Vec3.new(-1.0e30, -1.0e30, -1.0e30); 8]
+    let bin_cnt: [u64; 8] = [0u64; 8]
+
+    i = start
+    while i < end {
+        let tri = bvh.tris[i]
+        let bf = (axis_val(tri.centroid, axis) - lo) * inv_span
+        let bi_i = std.f64.floor(bf).to_i64()
+        let bi = if bi_i < 0i64 { 0u64 } else if bi_i >= 8i64 { 7u64 } else { bi_i.to_u64() }
+        bin_cnt[bi] = bin_cnt[bi] + 1u64
+        bin_min[bi] = bin_min[bi].min(tri.bmin)
+        bin_max[bi] = bin_max[bi].max(tri.bmax)
+        i = i + 1u64
+    }
+
+    let best_cost = 1.0e30
+    let best_bin: u64 = 4u64
+    let s: u64 = 1u64
+    while s < bins {
+        let lmin = blender_blood.math3d.Vec3.new(1.0e30, 1.0e30, 1.0e30)
+        let lmax = blender_blood.math3d.Vec3.new(-1.0e30, -1.0e30, -1.0e30)
+        let lcnt: u64 = 0u64
+        let k: u64 = 0u64
+        while k < s {
+            if bin_cnt[k] > 0u64 {
+                lmin = lmin.min(bin_min[k])
+                lmax = lmax.max(bin_max[k])
+                lcnt = lcnt + bin_cnt[k]
+            }
+            k = k + 1u64
+        }
+        let rmin = blender_blood.math3d.Vec3.new(1.0e30, 1.0e30, 1.0e30)
+        let rmax = blender_blood.math3d.Vec3.new(-1.0e30, -1.0e30, -1.0e30)
+        let rcnt: u64 = 0u64
+        k = s
+        while k < bins {
+            if bin_cnt[k] > 0u64 {
+                rmin = rmin.min(bin_min[k])
+                rmax = rmax.max(bin_max[k])
+                rcnt = rcnt + bin_cnt[k]
+            }
+            k = k + 1u64
+        }
+        if lcnt > 0u64 && rcnt > 0u64 {
+            let cost = lcnt.to_f64() * aabb_surface_area(lmin, lmax)
+                + rcnt.to_f64() * aabb_surface_area(rmin, rmax)
+            if cost < best_cost {
+                best_cost = cost
+                best_bin = s
+            }
+        }
+        s = s + 1u64
+    }
+
+    let split_pos = lo + (best_bin.to_f64() / bins.to_f64()) * span
+    let mid = start
+    i = start
+    while i < end {
+        if axis_val(bvh.tris[i].centroid, axis) < split_pos {
+            bvh.tris.swap(mid, i)
+            mid = mid + 1u64
+        }
+        i = i + 1u64
+    }
+
+    if mid == start || mid == end {
+        mid = (start + end) / 2u64
+    }
+
+    let left_id = build_bvh_node(mut bvh, start, mid, depth + 1u32)
+    let right_id = build_bvh_node(mut bvh, mid, end, depth + 1u32)
+    let nu = node_idx.to_u64()
+    bvh.nodes[nu].left = left_id
+    bvh.nodes[nu].right = right_id
+    bvh.nodes[nu].count = 0u32
+    node_idx
+}
+
+// Build a flat binned-SAH BVH from a RenderScene.
+pub fn build_pt_bvh(sc: blender_blood.render.RenderScene) -> PtBvh {
+    let tris = sc.indices.len() / 3u64
+    let vcount = sc.positions.len()
+    let has_cn = sc.corner_normals.len() == sc.indices.len()
+    let has_vn = sc.vertex_normals.len() == vcount
+    let has_cuv = sc.corner_uvs.len() == sc.indices.len()
+    let has_vuv = sc.vertex_uvs.len() == vcount
+
+    let bvh = PtBvh {
+        tris: Vec.with_capacity<PtTri>(tris),
+        nodes: Vec.with_capacity<PtNode>(tris * 2u64 + 1u64),
+        bounds: blender_blood.math3d.Aabb.empty(),
+    }
+
+    let t: u64 = 0u64
+    while t < tris {
+        let base = t * 3u64
+        let i0 = sc.indices[base].to_u64()
+        let i1 = sc.indices[base + 1u64].to_u64()
+        let i2 = sc.indices[base + 2u64].to_u64()
+        if i0 >= vcount || i1 >= vcount || i2 >= vcount {
+            t = t + 1u64
+            continue
+        }
+        let p0 = sc.positions[i0]
+        let p1 = sc.positions[i1]
+        let p2 = sc.positions[i2]
+        let e1 = p1.sub(p0)
+        let e2 = p2.sub(p0)
+        let cross = e1.cross(e2)
+        let len2 = cross.length_sq()
+        if len2 <= 1.0e-22 || !std.f64.is_finite(len2) {
+            t = t + 1u64
+            continue
+        }
+        let geo_n = cross.scale(1.0 / std.f64.sqrt(len2))
+        let n0_raw = if has_cn { sc.corner_normals[base] } else if has_vn { sc.vertex_normals[i0] } else { geo_n }
+        let n1_raw = if has_cn { sc.corner_normals[base + 1u64] } else if has_vn { sc.vertex_normals[i1] } else { geo_n }
+        let n2_raw = if has_cn { sc.corner_normals[base + 2u64] } else if has_vn { sc.vertex_normals[i2] } else { geo_n }
+        let n0 = if n0_raw.length_sq() > 1.0e-10 { n0_raw.normalize() } else { geo_n }
+        let n1 = if n1_raw.length_sq() > 1.0e-10 { n1_raw.normalize() } else { geo_n }
+        let n2 = if n2_raw.length_sq() > 1.0e-10 { n2_raw.normalize() } else { geo_n }
+
+        let uv0 = if has_cuv { sc.corner_uvs[base] } else if has_vuv { sc.vertex_uvs[i0] } else { blender_blood.math3d.VEC2_ZERO }
+        let uv1 = if has_cuv { sc.corner_uvs[base + 1u64] } else if has_vuv { sc.vertex_uvs[i1] } else { blender_blood.math3d.VEC2_ZERO }
+        let uv2 = if has_cuv { sc.corner_uvs[base + 2u64] } else if has_vuv { sc.vertex_uvs[i2] } else { blender_blood.math3d.VEC2_ZERO }
+
+        let bmin = p0.min(p1).min(p2)
+        let bmax = p0.max(p1).max(p2)
+        let centroid = p0.add(p1).add(p2).scale(1.0 / 3.0)
+        let mat_idx = if t < sc.tri_materials.len() { sc.tri_materials[t] } else { 0i32 }
+
+        bvh.bounds = bvh.bounds.expand(p0).expand(p1).expand(p2)
+        bvh.tris.push(PtTri { p0, e1, e2, geo_n, n0, n1, n2, uv0, uv1, uv2, centroid, bmin, bmax, mat_idx })
+        t = t + 1u64
+    }
+
+    if !bvh.tris.is_empty() {
+        let _ = build_bvh_node(mut bvh, 0u64, bvh.tris.len(), 0u32)
+    }
+    bvh
+}
+
+// ---------------------------------------------------------------------------
+// Flat Packed Buffers for Multi-Threaded / GPU Compute Backend Interop
+// ---------------------------------------------------------------------------
+
+// Pack BVH nodes as 8 f32/node: min.xyz, left_or_first_bits, max.xyz, right_or_count_bits.
+// High bit (0x80000000) in slot 7 indicates internal node; low 31 bits = right child index.
+pub fn pack_bvh_nodes_f32(bvh: PtBvh) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(bvh.nodes.len() * 8u64)
+    for node in bvh.nodes {
+        out.push(node.bmin.x.to_f32())
+        out.push(node.bmin.y.to_f32())
+        out.push(node.bmin.z.to_f32())
+        if node.count > 0u32 {
+            out.push(std.f32.from_bits(node.first))
+            out.push(node.bmax.x.to_f32())
+            out.push(node.bmax.y.to_f32())
+            out.push(node.bmax.z.to_f32())
+            out.push(std.f32.from_bits(node.count & 0x7FFFFFFFu32))
+        } else {
+            out.push(std.f32.from_bits(node.left))
+            out.push(node.bmax.x.to_f32())
+            out.push(node.bmax.y.to_f32())
+            out.push(node.bmax.z.to_f32())
+            out.push(std.f32.from_bits(0x80000000u32 | (node.right & 0x7FFFFFFFu32)))
+        }
+    }
+    out
+}
+
+// Pack BVH triangles as 24 f32/tri + i32 material indices.
+pub fn pack_bvh_tris_f32(bvh: PtBvh) -> (Vec<f32>, Vec<i32>) {
+    let tf = Vec.with_capacity<f32>(bvh.tris.len() * 24u64)
+    let tm = Vec.with_capacity<i32>(bvh.tris.len())
+    for tri in bvh.tris {
+        tf.push(tri.p0.x.to_f32()); tf.push(tri.p0.y.to_f32()); tf.push(tri.p0.z.to_f32())
+        tf.push(tri.e1.x.to_f32()); tf.push(tri.e1.y.to_f32()); tf.push(tri.e1.z.to_f32())
+        tf.push(tri.e2.x.to_f32()); tf.push(tri.e2.y.to_f32()); tf.push(tri.e2.z.to_f32())
+        tf.push(tri.n0.x.to_f32()); tf.push(tri.n0.y.to_f32()); tf.push(tri.n0.z.to_f32())
+        tf.push(tri.n1.x.to_f32()); tf.push(tri.n1.y.to_f32()); tf.push(tri.n1.z.to_f32())
+        tf.push(tri.n2.x.to_f32()); tf.push(tri.n2.y.to_f32()); tf.push(tri.n2.z.to_f32())
+        tf.push(tri.uv0.x.to_f32()); tf.push(tri.uv0.y.to_f32())
+        tf.push(tri.uv1.x.to_f32()); tf.push(tri.uv1.y.to_f32())
+        tf.push(tri.uv2.x.to_f32()); tf.push(tri.uv2.y.to_f32())
+        tm.push(tri.mat_idx)
+    }
+    (tf, tm)
+}
+
+// Pack materials as 12 f32/mat: base.rgba, metallic, roughness, coat_w, coat_r, emissive.rgb, tex_idx.
+pub fn pack_materials_f32(sc: blender_blood.render.RenderScene, extras: PtSceneExtras) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(sc.materials.len() * 12u64)
+    let i: u64 = 0u64
+    while i < sc.materials.len() {
+        let m = sc.materials[i]
+        let cw = if i < extras.mat_exts.len() { extras.mat_exts[i].coat_weight } else { 0.0 }
+        let cr = if i < extras.mat_exts.len() { extras.mat_exts[i].coat_roughness } else { 0.08 }
+        out.push(m.base_color[0u64].to_f32())
+        out.push(m.base_color[1u64].to_f32())
+        out.push(m.base_color[2u64].to_f32())
+        out.push(m.base_color[3u64].to_f32())
+        out.push(m.metallic.to_f32())
+        out.push(m.roughness.to_f32())
+        out.push(cw.to_f32())
+        out.push(cr.to_f32())
+        out.push(m.emissive[0u64].to_f32())
+        out.push(m.emissive[1u64].to_f32())
+        out.push(m.emissive[2u64].to_f32())
+        out.push(m.tex_idx.to_f32())
+        i = i + 1u64
+    }
+    out
+}
+
+// Pack area lights as 20 f32/light: pos.xyz, half_w, dir.xyz, half_h, u.xyz, intensity, v.xyz, 0, color.rgb, 0.
+pub fn pack_lights_f32(lights: [AreaLight]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(lights.len() * 20u64)
+    for l in lights {
+        out.push(l.pos.x.to_f32()); out.push(l.pos.y.to_f32()); out.push(l.pos.z.to_f32()); out.push(l.half_w.to_f32())
+        out.push(l.dir.x.to_f32()); out.push(l.dir.y.to_f32()); out.push(l.dir.z.to_f32()); out.push(l.half_h.to_f32())
+        out.push(l.u.x.to_f32()); out.push(l.u.y.to_f32()); out.push(l.u.z.to_f32()); out.push(l.intensity.to_f32())
+        out.push(l.v.x.to_f32()); out.push(l.v.y.to_f32()); out.push(l.v.z.to_f32()); out.push(0.0f32)
+        out.push(l.color[0u64].to_f32()); out.push(l.color[1u64].to_f32()); out.push(l.color[2u64].to_f32()); out.push(0.0f32)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Ray-AABB / Ray-Triangle / Shadow Traversal
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Hit {
+    t: f64,
+    u: f64,
+    v: f64,
+    tri_idx: i64, // >= 0 mesh triangle, -2 studio floor, -1 miss
+}
+
+priv fn safe_inv(d: f64) -> f64 {
+    if std.f64.abs(d) > 1.0e-12 {
+        1.0 / d
+    } else if d >= 0.0 {
+        1.0e12
+    } else {
+        -1.0e12
+    }
+}
+
+priv fn ray_aabb_t(
+    ox: f64, oy: f64, oz: f64,
+    ix: f64, iy: f64, iz: f64,
+    bmin: blender_blood.math3d.Vec3,
+    bmax: blender_blood.math3d.Vec3,
+    max_t: f64,
+) -> f64 {
+    let tx1 = (bmin.x - ox) * ix
+    let tx2 = (bmax.x - ox) * ix
+    let tmin = std.f64.min(tx1, tx2)
+    let tmax = std.f64.max(tx1, tx2)
+
+    let ty1 = (bmin.y - oy) * iy
+    let ty2 = (bmax.y - oy) * iy
+    tmin = std.f64.max(tmin, std.f64.min(ty1, ty2))
+    tmax = std.f64.min(tmax, std.f64.max(ty1, ty2))
+
+    let tz1 = (bmin.z - oz) * iz
+    let tz2 = (bmax.z - oz) * iz
+    tmin = std.f64.max(tmin, std.f64.min(tz1, tz2))
+    tmax = std.f64.min(tmax, std.f64.max(tz1, tz2))
+
+    if tmax >= std.f64.max(tmin, 0.0) && tmin < max_t {
+        std.f64.max(tmin, 0.0)
+    } else {
+        1.0e30
+    }
+}
+
+priv fn trace_bvh_closest(
+    nodes: [PtNode],
+    tris: [PtTri],
+    origin: blender_blood.math3d.Vec3,
+    dir: blender_blood.math3d.Vec3,
+    min_t: f64,
+    max_t_in: f64,
+) -> Hit {
+    let best = Hit { t: max_t_in, u: 0.0, v: 0.0, tri_idx: -1i64 }
+    if nodes.is_empty() {
+        return best
+    }
+    let ox = origin.x; let oy = origin.y; let oz = origin.z
+    let ix = safe_inv(dir.x); let iy = safe_inv(dir.y); let iz = safe_inv(dir.z)
+
+    if ray_aabb_t(ox, oy, oz, ix, iy, iz, nodes[0u64].bmin, nodes[0u64].bmax, best.t) >= best.t {
+        return best
+    }
+
+    let stack: [u32; 64] = [0u32; 64]
+    let sp: u64 = 1u64
+    stack[0u64] = 0u32
+
+    while sp > 0u64 {
+        sp = sp - 1u64
+        let n = nodes[stack[sp].to_u64()]
+        if n.count > 0u32 {
+            let ti = n.first.to_u64()
+            let tend = ti + n.count.to_u64()
+            while ti < tend {
+                let tri = tris[ti]
+                let pvec = dir.cross(tri.e2)
+                let det = tri.e1.dot(pvec)
+                if std.f64.abs(det) > 1.0e-12 {
+                    let inv_det = 1.0 / det
+                    let tvec = origin.sub(tri.p0)
+                    let u = tvec.dot(pvec) * inv_det
+                    if u >= 0.0 && u <= 1.0 {
+                        let qvec = tvec.cross(tri.e1)
+                        let v = dir.dot(qvec) * inv_det
+                        if v >= 0.0 && u + v <= 1.0 {
+                            let tt = tri.e2.dot(qvec) * inv_det
+                            if tt > min_t && tt < best.t {
+                                best = Hit { t: tt, u, v, tri_idx: ti.to_i64() }
+                            }
+                        }
+                    }
+                }
+                ti = ti + 1u64
+            }
+        } else {
+            let lc = n.left.to_u64()
+            let rc = n.right.to_u64()
+            let tl = ray_aabb_t(ox, oy, oz, ix, iy, iz, nodes[lc].bmin, nodes[lc].bmax, best.t)
+            let tr = ray_aabb_t(ox, oy, oz, ix, iy, iz, nodes[rc].bmin, nodes[rc].bmax, best.t)
+            if tl < tr {
+                if tr < best.t && sp < 64u64 { stack[sp] = n.right; sp = sp + 1u64 }
+                if tl < best.t && sp < 64u64 { stack[sp] = n.left; sp = sp + 1u64 }
+            } else {
+                if tl < best.t && sp < 64u64 { stack[sp] = n.left; sp = sp + 1u64 }
+                if tr < best.t && sp < 64u64 { stack[sp] = n.right; sp = sp + 1u64 }
+            }
+        }
+    }
+    best
+}
+
+priv fn trace_bvh_any(
+    nodes: [PtNode],
+    tris: [PtTri],
+    origin: blender_blood.math3d.Vec3,
+    dir: blender_blood.math3d.Vec3,
+    min_t: f64,
+    max_t: f64,
+) -> bool {
+    if nodes.is_empty() {
+        return false
+    }
+    let ox = origin.x; let oy = origin.y; let oz = origin.z
+    let ix = safe_inv(dir.x); let iy = safe_inv(dir.y); let iz = safe_inv(dir.z)
+
+    if ray_aabb_t(ox, oy, oz, ix, iy, iz, nodes[0u64].bmin, nodes[0u64].bmax, max_t) >= max_t {
+        return false
+    }
+
+    let stack: [u32; 64] = [0u32; 64]
+    let sp: u64 = 1u64
+    stack[0u64] = 0u32
+
+    while sp > 0u64 {
+        sp = sp - 1u64
+        let n = nodes[stack[sp].to_u64()]
+        if n.count > 0u32 {
+            let ti = n.first.to_u64()
+            let tend = ti + n.count.to_u64()
+            while ti < tend {
+                let tri = tris[ti]
+                let pvec = dir.cross(tri.e2)
+                let det = tri.e1.dot(pvec)
+                if std.f64.abs(det) > 1.0e-12 {
+                    let inv_det = 1.0 / det
+                    let tvec = origin.sub(tri.p0)
+                    let u = tvec.dot(pvec) * inv_det
+                    if u >= 0.0 && u <= 1.0 {
+                        let qvec = tvec.cross(tri.e1)
+                        let v = dir.dot(qvec) * inv_det
+                        if v >= 0.0 && u + v <= 1.0 {
+                            let tt = tri.e2.dot(qvec) * inv_det
+                            if tt > min_t && tt < max_t {
+                                return true
+                            }
+                        }
+                    }
+                }
+                ti = ti + 1u64
+            }
+        } else {
+            let lc = n.left.to_u64()
+            let rc = n.right.to_u64()
+            if ray_aabb_t(ox, oy, oz, ix, iy, iz, nodes[rc].bmin, nodes[rc].bmax, max_t) < max_t && sp < 64u64 {
+                stack[sp] = n.right; sp = sp + 1u64
+            }
+            if ray_aabb_t(ox, oy, oz, ix, iy, iz, nodes[lc].bmin, nodes[lc].bmax, max_t) < max_t && sp < 64u64 {
+                stack[sp] = n.left; sp = sp + 1u64
+            }
+        }
+    }
+    false
+}
+
+priv fn trace_scene_closest(
+    nodes: [PtNode],
+    tris: [PtTri],
+    origin: blender_blood.math3d.Vec3,
+    dir: blender_blood.math3d.Vec3,
+    enable_floor: bool,
+    floor_y: f64,
+    floor_cx: f64,
+    floor_cz: f64,
+    floor_radius: f64,
+    min_t: f64,
+) -> Hit {
+    let hit = trace_bvh_closest(nodes, tris, origin, dir, min_t, 1.0e20)
+    if enable_floor && std.f64.abs(dir.y) > 1.0e-7 {
+        let tf = (floor_y - origin.y) / dir.y
+        if tf > min_t && tf < hit.t {
+            let hx = origin.x + dir.x * tf - floor_cx
+            let hz = origin.z + dir.z * tf - floor_cz
+            if hx * hx + hz * hz <= floor_radius * floor_radius {
+                hit = Hit { t: tf, u: hx, v: hz, tri_idx: -2i64 }
+            }
+        }
+    }
+    hit
+}
+
+// ---------------------------------------------------------------------------
+// Texture Sampling (sRGB Albedo, Linear Metal/Rough, Tangent-Space Normal)
+// ---------------------------------------------------------------------------
+
+priv fn make_srgb_lut() -> Vec<f64> {
+    let lut = Vec.with_capacity<f64>(256u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        lut.push(blender_blood.math3d.srgb_u8_to_linear(i.to_u8()))
+        i = i + 1u64
+    }
+    lut
+}
+
+priv fn sample_rgba_bilinear_raw(
+    img: blender_blood.png_decode.RgbaImage,
+    u: f64,
+    v: f64,
+    flip_v: bool,
+) -> (f64, f64, f64) {
+    let wf = img.width.to_f64()
+    let hf = img.height.to_f64()
+    let w_u = img.width.to_u64()
+    let wi = img.width.to_i64()
+    let hi = img.height.to_i64()
+    let uu = frac(u)
+    let vv_raw = frac(v)
+    let vv = if flip_v { 1.0 - vv_raw } else { vv_raw }
+    let fx = uu * wf - 0.5
+    let fy = vv * hf - 0.5
+    let x0_i = std.f64.floor(fx).to_i64()
+    let y0_i = std.f64.floor(fy).to_i64()
+    let tx = fx - x0_i.to_f64()
+    let ty = fy - y0_i.to_f64()
+    let x0 = if x0_i < 0i64 { 0i64 } else if x0_i >= wi { wi - 1i64 } else { x0_i }
+    let y0 = if y0_i < 0i64 { 0i64 } else if y0_i >= hi { hi - 1i64 } else { y0_i }
+    let x1 = if x0 + 1i64 >= wi { x0 } else { x0 + 1i64 }
+    let y1 = if y0 + 1i64 >= hi { y0 } else { y0 + 1i64 }
+    let i00 = (y0.to_u64() * w_u + x0.to_u64()) * 4u64
+    let i10 = (y0.to_u64() * w_u + x1.to_u64()) * 4u64
+    let i01 = (y1.to_u64() * w_u + x0.to_u64()) * 4u64
+    let i11 = (y1.to_u64() * w_u + x1.to_u64()) * 4u64
+    let w00 = (1.0 - tx) * (1.0 - ty)
+    let w10 = tx * (1.0 - ty)
+    let w01 = (1.0 - tx) * ty
+    let w11 = tx * ty
+    let inv255 = 1.0 / 255.0
+    let r = (img.pixels[i00].to_f64() * w00 + img.pixels[i10].to_f64() * w10 + img.pixels[i01].to_f64() * w01 + img.pixels[i11].to_f64() * w11) * inv255
+    let g = (img.pixels[i00 + 1u64].to_f64() * w00 + img.pixels[i10 + 1u64].to_f64() * w10 + img.pixels[i01 + 1u64].to_f64() * w01 + img.pixels[i11 + 1u64].to_f64() * w11) * inv255
+    let b = (img.pixels[i00 + 2u64].to_f64() * w00 + img.pixels[i10 + 2u64].to_f64() * w10 + img.pixels[i01 + 2u64].to_f64() * w01 + img.pixels[i11 + 2u64].to_f64() * w11) * inv255
+    (r, g, b)
+}
+
+priv fn sample_srgb_bilinear(
+    img: blender_blood.png_decode.RgbaImage,
+    lut: [f64],
+    u: f64,
+    v: f64,
+    flip_v: bool,
+) -> (f64, f64, f64) {
+    let wf = img.width.to_f64()
+    let hf = img.height.to_f64()
+    let w_u = img.width.to_u64()
+    let wi = img.width.to_i64()
+    let hi = img.height.to_i64()
+    let uu = frac(u)
+    let vv_raw = frac(v)
+    let vv = if flip_v { 1.0 - vv_raw } else { vv_raw }
+    let fx = uu * wf - 0.5
+    let fy = vv * hf - 0.5
+    let x0_i = std.f64.floor(fx).to_i64()
+    let y0_i = std.f64.floor(fy).to_i64()
+    let tx = fx - x0_i.to_f64()
+    let ty = fy - y0_i.to_f64()
+    let x0 = if x0_i < 0i64 { 0i64 } else if x0_i >= wi { wi - 1i64 } else { x0_i }
+    let y0 = if y0_i < 0i64 { 0i64 } else if y0_i >= hi { hi - 1i64 } else { y0_i }
+    let x1 = if x0 + 1i64 >= wi { x0 } else { x0 + 1i64 }
+    let y1 = if y0 + 1i64 >= hi { y0 } else { y0 + 1i64 }
+    let i00 = (y0.to_u64() * w_u + x0.to_u64()) * 4u64
+    let i10 = (y0.to_u64() * w_u + x1.to_u64()) * 4u64
+    let i01 = (y1.to_u64() * w_u + x0.to_u64()) * 4u64
+    let i11 = (y1.to_u64() * w_u + x1.to_u64()) * 4u64
+    let w00 = (1.0 - tx) * (1.0 - ty)
+    let w10 = tx * (1.0 - ty)
+    let w01 = (1.0 - tx) * ty
+    let w11 = tx * ty
+    let r = lut[img.pixels[i00].to_u64()] * w00 + lut[img.pixels[i10].to_u64()] * w10 + lut[img.pixels[i01].to_u64()] * w01 + lut[img.pixels[i11].to_u64()] * w11
+    let g = lut[img.pixels[i00 + 1u64].to_u64()] * w00 + lut[img.pixels[i10 + 1u64].to_u64()] * w10 + lut[img.pixels[i01 + 1u64].to_u64()] * w01 + lut[img.pixels[i11 + 1u64].to_u64()] * w11
+    let b = lut[img.pixels[i00 + 2u64].to_u64()] * w00 + lut[img.pixels[i10 + 2u64].to_u64()] * w10 + lut[img.pixels[i01 + 2u64].to_u64()] * w01 + lut[img.pixels[i11 + 2u64].to_u64()] * w11
+    (r, g, b)
+}
+
+priv fn apply_normal_map(
+    tri: PtTri,
+    smooth_n: blender_blood.math3d.Vec3,
+    tn: (f64, f64, f64),
+) -> blender_blood.math3d.Vec3 {
+    let (nr, ng, nb) = tn
+    let nx = nr * 2.0 - 1.0
+    let ny = ng * 2.0 - 1.0
+    let nz = nb * 2.0 - 1.0
+    let du1 = tri.uv1.x - tri.uv0.x
+    let dv1 = tri.uv1.y - tri.uv0.y
+    let du2 = tri.uv2.x - tri.uv0.x
+    let dv2 = tri.uv2.y - tri.uv0.y
+    let det = du1 * dv2 - du2 * dv1
+    if std.f64.abs(det) < 1.0e-9 {
+        return smooth_n
+    }
+    let inv_det = 1.0 / det
+    let t_raw = tri.e1.scale(dv2).sub(tri.e2.scale(dv1)).scale(inv_det)
+    let b_raw = tri.e2.scale(du1).sub(tri.e1.scale(du2)).scale(inv_det)
+    // Gram-Schmidt orthonormalize T against smooth normal
+    let t_proj = t_raw.sub(smooth_n.scale(smooth_n.dot(t_raw)))
+    if t_proj.length_sq() < 1.0e-10 {
+        return smooth_n
+    }
+    let tang = t_proj.normalize()
+    let hand = if smooth_n.cross(tang).dot(b_raw) < 0.0 { -1.0 } else { 1.0 }
+    let bitang = smooth_n.cross(tang).scale(hand)
+    let world_n = tang.scale(nx).add(bitang.scale(ny)).add(smooth_n.scale(std.f64.max(nz, 0.01)))
+    if world_n.length_sq() > 1.0e-10 { world_n.normalize() } else { smooth_n }
+}
+
+// ---------------------------------------------------------------------------
+// Orthonormal Basis, Cosine Hemisphere, Heitz GGX VNDF, Cook-Torrance BRDF
+// ---------------------------------------------------------------------------
+
+// Branchless Duff et al. 2017 orthonormal basis around unit vector n.
+priv fn make_onb(n: blender_blood.math3d.Vec3) -> (blender_blood.math3d.Vec3, blender_blood.math3d.Vec3) {
+    let sign = if n.z >= 0.0 { 1.0 } else { -1.0 }
+    let a = -1.0 / (sign + n.z)
+    let b = n.x * n.y * a
+    let b1 = blender_blood.math3d.Vec3.new(1.0 + sign * n.x * n.x * a, sign * b, -sign * n.x)
+    let b2 = blender_blood.math3d.Vec3.new(b, sign + n.y * n.y * a, -n.y)
+    (b1, b2)
+}
+
+priv fn sample_cosine_hemisphere(n: blender_blood.math3d.Vec3, u1: f64, u2: f64) -> blender_blood.math3d.Vec3 {
+    let r = std.f64.sqrt(u1)
+    let phi = blender_blood.math3d.TAU * u2
+    let x = r * std.f64.cos(phi)
+    let y = r * std.f64.sin(phi)
+    let z = std.f64.sqrt(std.f64.max(0.0, 1.0 - u1))
+    let (t, b) = make_onb(n)
+    t.scale(x).add(b.scale(y)).add(n.scale(z)).normalize()
+}
+
+// Heitz (2018) GGX Visible Normal Distribution Function (VNDF) importance sampling.
+priv fn sample_ggx_vndf(
+    n: blender_blood.math3d.Vec3,
+    wo: blender_blood.math3d.Vec3,
+    alpha: f64,
+    u1: f64,
+    u2: f64,
+) -> blender_blood.math3d.Vec3 {
+    let (t, b) = make_onb(n)
+    let v_loc = blender_blood.math3d.Vec3.new(wo.dot(t), wo.dot(b), std.f64.max(wo.dot(n), 0.001))
+    let vh = blender_blood.math3d.Vec3.new(alpha * v_loc.x, alpha * v_loc.y, v_loc.z).normalize()
+    let lensq = vh.x * vh.x + vh.y * vh.y
+    let t1 = if lensq > 1.0e-10 {
+        let il = 1.0 / std.f64.sqrt(lensq)
+        blender_blood.math3d.Vec3.new(-vh.y * il, vh.x * il, 0.0)
+    } else {
+        blender_blood.math3d.Vec3.new(1.0, 0.0, 0.0)
+    }
+    let t2 = vh.cross(t1)
+    let r = std.f64.sqrt(u1)
+    let phi = blender_blood.math3d.TAU * u2
+    let px = r * std.f64.cos(phi)
+    let py = r * std.f64.sin(phi)
+    let s = 0.5 * (1.0 + vh.z)
+    py = (1.0 - s) * std.f64.sqrt(std.f64.max(0.0, 1.0 - px * px)) + s * py
+    let pz = std.f64.sqrt(std.f64.max(0.0, 1.0 - px * px - py * py))
+    let nh = t1.scale(px).add(t2.scale(py)).add(vh.scale(pz))
+    let ne = blender_blood.math3d.Vec3.new(alpha * nh.x, alpha * nh.y, std.f64.max(0.0, nh.z)).normalize()
+    t.scale(ne.x).add(b.scale(ne.y)).add(n.scale(ne.z)).normalize()
+}
+
+priv fn fresnel_schlick(cos_t: f64, f0: blender_blood.math3d.Vec3) -> blender_blood.math3d.Vec3 {
+    let m = std.f64.pow(blender_blood.math3d.clamp_f64(1.0 - cos_t, 0.0, 1.0), 5.0)
+    blender_blood.math3d.Vec3.new(
+        f0.x + (1.0 - f0.x) * m,
+        f0.y + (1.0 - f0.y) * m,
+        f0.z + (1.0 - f0.z) * m,
+    )
+}
+
+priv fn smith_g1(ndotx: f64, a2: f64) -> f64 {
+    let c = std.f64.max(ndotx, 0.0001)
+    (2.0 * c) / (c + std.f64.sqrt(a2 + (1.0 - a2) * c * c))
+}
+
+priv fn eval_cook_torrance(
+    n: blender_blood.math3d.Vec3,
+    wo: blender_blood.math3d.Vec3,
+    wi: blender_blood.math3d.Vec3,
+    albedo: blender_blood.math3d.Vec3,
+    metallic: f64,
+    roughness: f64,
+    coat_w: f64,
+    coat_r: f64,
+) -> blender_blood.math3d.Vec3 {
+    let ndotl = n.dot(wi)
+    let ndotv = n.dot(wo)
+    if ndotl <= 0.0 || ndotv <= 0.0 {
+        return blender_blood.math3d.VEC3_ZERO
+    }
+    let h = wo.add(wi).normalize()
+    let ndoth = blender_blood.math3d.clamp_f64(n.dot(h), 0.0, 1.0)
+    let vdoth = blender_blood.math3d.clamp_f64(wo.dot(h), 0.0, 1.0)
+
+    let r = blender_blood.math3d.clamp_f64(roughness, 0.04, 1.0)
+    let alpha = r * r
+    let a2 = alpha * alpha
+    let denom = ndoth * ndoth * (a2 - 1.0) + 1.0
+    let d_ggx = a2 / (blender_blood.math3d.PI * denom * denom + 1.0e-8)
+    let g_ggx = smith_g1(ndotv, a2) * smith_g1(ndotl, a2)
+
+    let f0 = blender_blood.math3d.Vec3.new(
+        blender_blood.math3d.lerp_f64(0.04, albedo.x, metallic),
+        blender_blood.math3d.lerp_f64(0.04, albedo.y, metallic),
+        blender_blood.math3d.lerp_f64(0.04, albedo.z, metallic),
+    )
+    let f = fresnel_schlick(vdoth, f0)
+    let spec_scale = (d_ggx * g_ggx) / (4.0 * ndotv * ndotl + 1.0e-6)
+    let spec = f.scale(spec_scale)
+
+    let kd = blender_blood.math3d.Vec3.new(1.0 - f.x, 1.0 - f.y, 1.0 - f.z).scale((1.0 - metallic) / blender_blood.math3d.PI)
+    let out = albedo.mul_comp(kd).add(spec)
+
+    if coat_w > 0.001 {
+        let cr = blender_blood.math3d.clamp_f64(coat_r, 0.03, 0.8)
+        let ca = cr * cr
+        let ca2 = ca * ca
+        let cdenom = ndoth * ndoth * (ca2 - 1.0) + 1.0
+        let cd = ca2 / (blender_blood.math3d.PI * cdenom * cdenom + 1.0e-8)
+        let cg = smith_g1(ndotv, ca2) * smith_g1(ndotl, ca2)
+        let cf = (0.04 + 0.96 * std.f64.pow(1.0 - vdoth, 5.0)) * coat_w
+        let cspec = (cd * cg * cf) / (4.0 * ndotv * ndotl + 1.0e-6)
+        out = out.scale(1.0 - cf).add(blender_blood.math3d.Vec3.new(cspec, cspec, cspec))
+    }
+    out
+}
+
+priv fn eval_backdrop(dir: blender_blood.math3d.Vec3, opts: PtOptions) -> blender_blood.math3d.Vec3 {
+    let t = blender_blood.math3d.clamp_f64(0.5 - dir.y * 0.95, 0.0, 1.0)
+    let r = blender_blood.math3d.lerp_f64(opts.bg_top[0u64].to_f64(), opts.bg_bot[0u64].to_f64(), t) / 255.0
+    let g = blender_blood.math3d.lerp_f64(opts.bg_top[1u64].to_f64(), opts.bg_bot[1u64].to_f64(), t) / 255.0
+    let b = blender_blood.math3d.lerp_f64(opts.bg_top[2u64].to_f64(), opts.bg_bot[2u64].to_f64(), t) / 255.0
+    // Approximate inverse-ACES + sRGB->linear so studio backdrop tone stays faithful
+    let lr = std.f64.pow(r, 2.2) * 1.55
+    let lg = std.f64.pow(g, 2.2) * 1.55
+    let lb = std.f64.pow(b, 2.2) * 1.55
+    blender_blood.math3d.Vec3.new(lr, lg, lb)
+}
+
+priv fn clamp_radiance(v: blender_blood.math3d.Vec3, max_lum: f64) -> blender_blood.math3d.Vec3 {
+    if !std.f64.is_finite(v.x) || !std.f64.is_finite(v.y) || !std.f64.is_finite(v.z) {
+        return blender_blood.math3d.VEC3_ZERO
+    }
+    let rx = if v.x < 0.0 { 0.0 } else { v.x }
+    let ry = if v.y < 0.0 { 0.0 } else { v.y }
+    let rz = if v.z < 0.0 { 0.0 } else { v.z }
+    let lum = 0.2126 * rx + 0.7152 * ry + 0.0722 * rz
+    if lum > max_lum && lum > 1.0e-6 {
+        let s = max_lum / lum
+        blender_blood.math3d.Vec3.new(rx * s, ry * s, rz * s)
+    } else {
+        blender_blood.math3d.Vec3.new(rx, ry, rz)
+    }
+}
+
+// Evaluate direct lighting from all rectangular area lights via Next Event Estimation (NEE).
+priv fn eval_direct_lights(
+    nodes: [PtNode],
+    tris: [PtTri],
+    lights: [AreaLight],
+    hit_p: blender_blood.math3d.Vec3,
+    n: blender_blood.math3d.Vec3,
+    wo: blender_blood.math3d.Vec3,
+    albedo: blender_blood.math3d.Vec3,
+    metallic: f64,
+    roughness: f64,
+    coat_w: f64,
+    coat_r: f64,
+    mut rng: u64,
+    bias: f64,
+) -> blender_blood.math3d.Vec3 {
+    let sum = blender_blood.math3d.VEC3_ZERO
+    let shadow_origin = hit_p.add(n.scale(bias))
+    for l in lights {
+        let su = (rng_f64(mut rng) * 2.0 - 1.0) * l.half_w
+        let sv = (rng_f64(mut rng) * 2.0 - 1.0) * l.half_h
+        let lpos = l.pos.add(l.u.scale(su)).add(l.v.scale(sv))
+        let to_l = lpos.sub(shadow_origin)
+        let dist2 = to_l.length_sq()
+        if dist2 <= 1.0e-6 { continue }
+        let dist = std.f64.sqrt(dist2)
+        let wi = to_l.scale(1.0 / dist)
+        let ndotl = n.dot(wi)
+        if ndotl <= 0.0 { continue }
+        let cos_l = l.dir.dot(wi.neg())
+        if cos_l <= 0.01 { continue }
+        if trace_bvh_any(nodes, tris, shadow_origin, wi, bias, dist - bias * 2.0) {
+            continue
+        }
+        let area = 4.0 * l.half_w * l.half_h
+        // Scale-invariant softbox falloff so scene radius does not blow out or darken irradiance
+        let solid_angle = (area * cos_l) / (dist2 + area * 0.35)
+        let brdf = eval_cook_torrance(n, wo, wi, albedo, metallic, roughness, coat_w, coat_r)
+        let irrad = std.f64.min(l.intensity * solid_angle, 8.0)
+        let lc = blender_blood.math3d.Vec3.new(l.color[0u64], l.color[1u64], l.color[2u64]).scale(irrad * ndotl)
+        sum = sum.add(brdf.mul_comp(lc))
+    }
+    sum
+}
+
+// Trace a single path-traced radiance sample and populate optional primary-hit AOVs.
+priv fn trace_path(
+    nodes: [PtNode],
+    tris: [PtTri],
+    sc: blender_blood.render.RenderScene,
+    extras: PtSceneExtras,
+    srgb_lut: [f64],
+    env: PtEnv,
+    lights: [AreaLight],
+    opts: PtOptions,
+    floor_y: f64,
+    floor_cx: f64,
+    floor_cz: f64,
+    floor_radius: f64,
+    bias: f64,
+    ro_in: blender_blood.math3d.Vec3,
+    rd_in: blender_blood.math3d.Vec3,
+    mut rng: u64,
+) -> (blender_blood.math3d.Vec3, f64, blender_blood.math3d.Vec3, blender_blood.math3d.Vec3, f64) {
+    let ro = ro_in
+    let rd = rd_in
+    let throughput = blender_blood.math3d.VEC3_ONE
+    let radiance = blender_blood.math3d.VEC3_ZERO
+    let alpha: f64 = 0.0
+    let aov_albedo = blender_blood.math3d.VEC3_ZERO
+    let aov_normal = blender_blood.math3d.VEC3_ZERO
+    let aov_depth: f64 = 1.0e20
+    let max_bounces = opts.bounces
+    let bounce: u32 = 0u32
+
+    while bounce <= max_bounces {
+        let hit = trace_scene_closest(
+            nodes, tris, ro, rd,
+            opts.enable_floor, floor_y, floor_cx, floor_cz, floor_radius, bias,
+        )
+        if hit.tri_idx == -1i64 {
+            if bounce == 0u32 {
+                if opts.transparent_bg {
+                    alpha = 0.0
+                } else {
+                    alpha = 1.0
+                    radiance = radiance.add(eval_backdrop(rd, opts))
+                }
+            } else {
+                radiance = radiance.add(throughput.mul_comp(sample_env(env, rd)))
+            }
+            break
+        }
+
+        let hit_p = ro.add(rd.scale(hit.t))
+        let wo = rd.neg()
+        let is_floor = hit.tri_idx == -2i64
+
+        let n = blender_blood.math3d.VEC3_Y
+        let albedo = blender_blood.math3d.Vec3.new(0.76, 0.78, 0.82)
+        let metallic: f64 = 0.0
+        let roughness: f64 = 0.48
+        let coat_w: f64 = 0.0
+        let coat_r: f64 = 0.08
+        let emissive = blender_blood.math3d.VEC3_ZERO
+        let floor_fade: f64 = 1.0
+
+        if is_floor {
+            n = blender_blood.math3d.VEC3_Y
+            let r2 = (hit.u * hit.u + hit.v * hit.v) / (floor_radius * floor_radius)
+            floor_fade = 1.0 - smoothstep(0.06, 0.88, r2)
+            albedo = blender_blood.math3d.Vec3.new(0.032, 0.038, 0.052)
+            metallic = 0.0
+            roughness = blender_blood.math3d.clamp_f64(opts.floor_roughness, 0.04, 0.95)
+            coat_w = blender_blood.math3d.clamp_f64(opts.floor_reflect, 0.0, 1.0)
+            coat_r = blender_blood.math3d.clamp_f64(opts.floor_roughness * 0.55, 0.03, 0.6)
+        } else {
+            let tri = tris[hit.tri_idx.to_u64()]
+            let w0 = 1.0 - hit.u - hit.v
+            let smooth_n = tri.n0.scale(w0).add(tri.n1.scale(hit.u)).add(tri.n2.scale(hit.v))
+            n = if smooth_n.length_sq() > 1.0e-10 { smooth_n.normalize() } else { tri.geo_n }
+            if sc.two_sided && n.dot(wo) < 0.0 {
+                n = n.neg()
+            }
+            let uv_u = tri.uv0.x * w0 + tri.uv1.x * hit.u + tri.uv2.x * hit.v
+            let uv_v = tri.uv0.y * w0 + tri.uv1.y * hit.u + tri.uv2.y * hit.v
+
+            let mat_idx = tri.mat_idx
+            if mat_idx >= 0i32 && mat_idx.to_u64() < sc.materials.len() {
+                let mu = mat_idx.to_u64()
+                let m = sc.materials[mu]
+                albedo = blender_blood.math3d.Vec3.new(m.base_color[0u64], m.base_color[1u64], m.base_color[2u64])
+                metallic = m.metallic
+                roughness = m.roughness
+                emissive = blender_blood.math3d.Vec3.new(m.emissive[0u64], m.emissive[1u64], m.emissive[2u64])
+                if m.tex_idx >= 0i64 && m.tex_idx.to_u64() < sc.textures.len() {
+                    let timg = sc.textures[m.tex_idx.to_u64()]
+                    if !timg.is_empty() {
+                        let (tr, tg, tb) = sample_srgb_bilinear(timg, srgb_lut, uv_u, uv_v, sc.flip_v)
+                        albedo = albedo.mul_comp(blender_blood.math3d.Vec3.new(tr, tg, tb))
+                    }
+                }
+                if mu < extras.mat_exts.len() {
+                    let ext = extras.mat_exts[mu]
+                    coat_w = ext.coat_weight
+                    coat_r = ext.coat_roughness
+                    if ext.roughness_tex_idx >= 0i64 && ext.roughness_tex_idx.to_u64() < extras.extra_textures.len() {
+                        let rimg = extras.extra_textures[ext.roughness_tex_idx.to_u64()]
+                        if !rimg.is_empty() {
+                            let (rr, rg, rb) = sample_rgba_bilinear_raw(rimg, uv_u, uv_v, sc.flip_v)
+                            roughness = if ext.packed_mr { rg * roughness } else { rr * roughness }
+                            if ext.packed_mr && ext.metallic_tex_idx == ext.roughness_tex_idx {
+                                metallic = rb * (if metallic > 0.0 { metallic } else { 1.0 })
+                            }
+                        }
+                    }
+                    if ext.metallic_tex_idx >= 0i64 && ext.metallic_tex_idx.to_u64() < extras.extra_textures.len() && !(ext.packed_mr && ext.metallic_tex_idx == ext.roughness_tex_idx) {
+                        let mimg = extras.extra_textures[ext.metallic_tex_idx.to_u64()]
+                        if !mimg.is_empty() {
+                            let (mr, _, mb) = sample_rgba_bilinear_raw(mimg, uv_u, uv_v, sc.flip_v)
+                            metallic = if ext.packed_mr { mb } else { mr }
+                        }
+                    }
+                    if ext.normal_tex_idx >= 0i64 && ext.normal_tex_idx.to_u64() < extras.extra_textures.len() {
+                        let nimg = extras.extra_textures[ext.normal_tex_idx.to_u64()]
+                        if !nimg.is_empty() {
+                            let tn = sample_rgba_bilinear_raw(nimg, uv_u, uv_v, sc.flip_v)
+                            n = apply_normal_map(tri, n, tn)
+                            if sc.two_sided && n.dot(wo) < 0.0 {
+                                n = n.neg()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        roughness = blender_blood.math3d.clamp_f64(roughness, 0.04, 1.0)
+        metallic = blender_blood.math3d.clamp_f64(metallic, 0.0, 1.0)
+
+        if bounce == 0u32 {
+            aov_albedo = albedo
+            aov_normal = n
+            aov_depth = hit.t
+            if is_floor && opts.transparent_bg {
+                // Shadow catcher mode on transparent cutouts: softly darken alpha inside contact shadows
+                let shadow_hits: f64 = 0.0
+                let total_l: f64 = 0.0
+                let so = hit_p.add(n.scale(bias))
+                for l in lights {
+                    let su = (rng_f64(mut rng) * 2.0 - 1.0) * l.half_w
+                    let sv = (rng_f64(mut rng) * 2.0 - 1.0) * l.half_h
+                    let lp = l.pos.add(l.u.scale(su)).add(l.v.scale(sv))
+                    let tl = lp.sub(so)
+                    let d2 = tl.length_sq()
+                    if d2 <= 1.0e-6 { continue }
+                    let dist = std.f64.sqrt(d2)
+                    let wi = tl.scale(1.0 / dist)
+                    if n.dot(wi) <= 0.0 { continue }
+                    total_l = total_l + 1.0
+                    if trace_bvh_any(nodes, tris, so, wi, bias, dist - bias * 2.0) {
+                        shadow_hits = shadow_hits + 1.0
+                    }
+                }
+                let sh = if total_l > 0.0 { (shadow_hits / total_l) * 0.55 * floor_fade } else { 0.0 }
+                alpha = sh
+                radiance = blender_blood.math3d.VEC3_ZERO
+                break
+            } else {
+                alpha = 1.0
+            }
+        }
+
+        // Emissive contribution
+        if emissive.length_sq() > 1.0e-8 {
+            radiance = radiance.add(throughput.mul_comp(emissive))
+        }
+
+        // Next Event Estimation (direct soft area lights + soft contact shadows)
+        let direct = eval_direct_lights(
+            nodes, tris, lights, hit_p, n, wo, albedo, metallic, roughness, coat_w, coat_r, mut rng, bias,
+        )
+        if is_floor && bounce == 0u32 {
+            // Smoothly blend the studio floor into the backdrop with zero hard disc seam
+            let bg = eval_backdrop(rd, opts)
+            radiance = bg.scale(1.0 - floor_fade).add(direct.scale(floor_fade))
+            throughput = throughput.scale(floor_fade)
+            if floor_fade <= 0.002 {
+                break
+            }
+        } else {
+            radiance = radiance.add(throughput.mul_comp(direct))
+        }
+
+        if bounce >= max_bounces {
+            break
+        }
+
+        // Choose BSDF lobe (clearcoat / GGX specular / cosine diffuse)
+        let ndotv = blender_blood.math3d.clamp_f64(n.dot(wo), 0.001, 1.0)
+        let f0 = blender_blood.math3d.Vec3.new(
+            blender_blood.math3d.lerp_f64(0.04, albedo.x, metallic),
+            blender_blood.math3d.lerp_f64(0.04, albedo.y, metallic),
+            blender_blood.math3d.lerp_f64(0.04, albedo.z, metallic),
+        )
+        let f_est = fresnel_schlick(ndotv, f0)
+        let p_coat = if coat_w > 0.001 {
+            blender_blood.math3d.clamp_f64(coat_w * (0.04 + 0.96 * std.f64.pow(1.0 - ndotv, 5.0)) * 2.0, 0.0, 0.65)
+        } else {
+            0.0
+        }
+        let spec_lum = 0.2126 * f_est.x + 0.7152 * f_est.y + 0.0722 * f_est.z
+        let diff_lum = (0.2126 * albedo.x + 0.7152 * albedo.y + 0.0722 * albedo.z) * (1.0 - metallic)
+        let rem = 1.0 - p_coat
+        let p_spec = rem * blender_blood.math3d.clamp_f64(spec_lum / (spec_lum + diff_lum + 1.0e-5), 0.12, 0.95)
+        let p_diff = std.f64.max(0.0, rem - p_spec)
+
+        let sel = rng_f64(mut rng)
+        let u1 = rng_f64(mut rng)
+        let u2 = rng_f64(mut rng)
+        let next_dir = blender_blood.math3d.VEC3_Y
+        let weight = blender_blood.math3d.VEC3_ONE
+
+        if sel < p_coat && p_coat > 1.0e-5 {
+            let cr = blender_blood.math3d.clamp_f64(coat_r, 0.03, 0.8)
+            let ca = cr * cr
+            let h = sample_ggx_vndf(n, wo, ca, u1, u2)
+            next_dir = wo.neg().sub(h.scale(2.0 * wo.neg().dot(h))).normalize()
+            let ndotl = n.dot(next_dir)
+            if ndotl <= 0.0 { break }
+            let vdoth = blender_blood.math3d.clamp_f64(wo.dot(h), 0.0, 1.0)
+            let cf = (0.04 + 0.96 * std.f64.pow(1.0 - vdoth, 5.0)) * coat_w
+            let g_ratio = smith_g1(ndotl, ca * ca)
+            let w = (cf * g_ratio) / p_coat
+            weight = blender_blood.math3d.Vec3.new(w, w, w)
+        } else if sel < p_coat + p_spec && p_spec > 1.0e-5 {
+            let alpha_r = roughness * roughness
+            let h = sample_ggx_vndf(n, wo, alpha_r, u1, u2)
+            next_dir = wo.neg().sub(h.scale(2.0 * wo.neg().dot(h))).normalize()
+            let ndotl = n.dot(next_dir)
+            if ndotl <= 0.0 { break }
+            let vdoth = blender_blood.math3d.clamp_f64(wo.dot(h), 0.0, 1.0)
+            let f = fresnel_schlick(vdoth, f0)
+            let g_ratio = smith_g1(ndotl, alpha_r * alpha_r)
+            weight = f.scale(g_ratio / p_spec)
+        } else if p_diff > 1.0e-5 {
+            next_dir = sample_cosine_hemisphere(n, u1, u2)
+            let kd = (1.0 - metallic) / p_diff
+            weight = albedo.mul_comp(blender_blood.math3d.Vec3.new(1.0 - f_est.x, 1.0 - f_est.y, 1.0 - f_est.z)).scale(kd)
+        } else {
+            break
+        }
+
+        throughput = throughput.mul_comp(weight)
+        // Russian Roulette after bounce 1
+        if bounce >= 1u32 {
+            let max_c = std.f64.max(throughput.x, std.f64.max(throughput.y, throughput.z))
+            let survive = blender_blood.math3d.clamp_f64(max_c, 0.08, 0.96)
+            if rng_f64(mut rng) > survive {
+                break
+            }
+            throughput = throughput.scale(1.0 / survive)
+        }
+        ro = hit_p.add(n.scale(bias))
+        rd = next_dir
+        bounce = bounce + 1u32
+    }
+
+    (clamp_radiance(radiance, opts.firefly_clamp), alpha, aov_albedo, aov_normal, aov_depth)
+}
+
+// ---------------------------------------------------------------------------
+// Lock-Free Tile Rendering Entrypoint (CPU Serial Today, Ready for MT/GPU)
+// ---------------------------------------------------------------------------
+
+pub fn pathtrace_tile(
+    bvh: PtBvh,
+    sc: blender_blood.render.RenderScene,
+    extras: PtSceneExtras,
+    cam: blender_blood.render.CameraSpec,
+    width: u32,
+    height: u32,
+    opts: PtOptions,
+    env: PtEnv,
+    lights: Vec<AreaLight>,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    mut buf: PtBuffer,
+) {
+    let nodes = bvh.nodes.view_of()
+    let tris = bvh.tris.view_of()
+    let light_view = lights.view_of()
+    let srgb_lut = make_srgb_lut()
+    let lut_view = srgb_lut.view_of()
+
+    let bounds = bvh.bounds
+    let center = bounds.center()
+    let radius = std.f64.max(bounds.radius(), 0.1)
+    let floor_y = bounds.min.y - radius * 0.002
+    let floor_radius = radius * 4.5
+    let bias = std.f64.max(radius * 0.00025, 1.0e-5)
+
+    let fwd = cam.target.sub(cam.eye).normalize()
+    let right = fwd.cross(cam.up).normalize()
+    let up_v = right.cross(fwd).normalize()
+    let aspect = width.to_f64() / std.f64.max(height.to_f64(), 1.0)
+    let half_h = if cam.is_ortho {
+        cam.ortho_scale * 0.5
+    } else {
+        std.f64.tan(blender_blood.math3d.deg_to_rad(cam.fov_deg) * 0.5)
+    }
+    let half_w = half_h * aspect
+
+    let spp = if opts.samples == 0u32 { 1u32 } else { opts.samples }
+    let inv_spp = 1.0 / spp.to_f64()
+    let wu = width.to_u64()
+    let wf = width.to_f64()
+    let hf = height.to_f64()
+
+    let py = y0
+    while py < y1 && py < height {
+        let px = x0
+        while px < x1 && px < width {
+            let acc_r = 0.0
+            let acc_g = 0.0
+            let acc_b = 0.0
+            let acc_a = 0.0
+            let aov_alb = blender_blood.math3d.VEC3_ZERO
+            let aov_nrm = blender_blood.math3d.VEC3_ZERO
+            let aov_dep = 0.0
+
+            let s: u32 = 0u32
+            while s < spp {
+                let rng = seed_for_pixel_sample(opts.seed, px, py, s)
+                // Low-discrepancy R2 subpixel jitter for fast low-spp AA convergence
+                let sf = s.to_f64() + 0.5
+                let jx = if spp > 1u32 { frac(sf * 0.7548776662466927 + rng_f64(mut rng) * 0.08) } else { 0.5 }
+                let jy = if spp > 1u32 { frac(sf * 0.5698402909980532 + rng_f64(mut rng) * 0.08) } else { 0.5 }
+
+                let ndc_x = ((px.to_f64() + jx) / wf) * 2.0 - 1.0
+                let ndc_y = 1.0 - ((py.to_f64() + jy) / hf) * 2.0
+
+                let ro = if cam.is_ortho {
+                    cam.eye.add(right.scale(ndc_x * half_w)).add(up_v.scale(ndc_y * half_h))
+                } else {
+                    cam.eye
+                }
+                let rd = if cam.is_ortho {
+                    fwd
+                } else {
+                    fwd.add(right.scale(ndc_x * half_w)).add(up_v.scale(ndc_y * half_h)).normalize()
+                }
+
+                let (rad, a, alb, nrm, dep) = trace_path(
+                    nodes, tris, sc, extras, lut_view, env, light_view, opts,
+                    floor_y, center.x, center.z, floor_radius, bias, ro, rd, mut rng,
+                )
+                acc_r = acc_r + rad.x
+                acc_g = acc_g + rad.y
+                acc_b = acc_b + rad.z
+                acc_a = acc_a + a
+                aov_alb = aov_alb.add(alb)
+                aov_nrm = aov_nrm.add(nrm)
+                if dep < 1.0e19 {
+                    aov_dep = aov_dep + dep
+                }
+                s = s + 1u32
+            }
+
+            let idx = py.to_u64() * wu + px.to_u64()
+            let i3 = idx * 3u64
+            buf.hdr[i3] = (acc_r * inv_spp).to_f32()
+            buf.hdr[i3 + 1u64] = (acc_g * inv_spp).to_f32()
+            buf.hdr[i3 + 2u64] = (acc_b * inv_spp).to_f32()
+            buf.alpha[idx] = (acc_a * inv_spp).to_f32()
+            buf.albedo[i3] = (aov_alb.x * inv_spp).to_f32()
+            buf.albedo[i3 + 1u64] = (aov_alb.y * inv_spp).to_f32()
+            buf.albedo[i3 + 2u64] = (aov_alb.z * inv_spp).to_f32()
+            let an = aov_nrm.scale(inv_spp)
+            let ann = if an.length_sq() > 1.0e-8 { an.normalize() } else { blender_blood.math3d.VEC3_ZERO }
+            buf.normal[i3] = ann.x.to_f32()
+            buf.normal[i3 + 1u64] = ann.y.to_f32()
+            buf.normal[i3 + 2u64] = ann.z.to_f32()
+            buf.depth[idx] = (aov_dep * inv_spp).to_f32()
+
+            px = px + 1u32
+        }
+        py = py + 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast 3-Pass Edge-Preserving A-Trous Joint-Bilateral Denoiser
+// ---------------------------------------------------------------------------
+
+priv fn gauss_exp(x: f64) -> f64 {
+    // Fast bounded approximation for exp(-x) where x >= 0
+    if x >= 16.0 { return 0.0 }
+    std.f64.pow(2.718281828459045, -x)
+}
+
+pub fn denoise_hdr(mut buf: PtBuffer, strength: f64) {
+    let str_c = blender_blood.math3d.clamp_f64(strength, 0.0, 3.0)
+    if str_c <= 0.01 || buf.width < 4u32 || buf.height < 4u32 {
+        return
+    }
+    let w = buf.width.to_i64()
+    let h = buf.height.to_i64()
+    let wu = buf.width.to_u64()
+    let total = wu * buf.height.to_u64() * 3u64
+    let scratch = Vec.filled<f32>(total, 0.0f32)
+
+    let k_weights: [f64; 5] = [1.0, 4.0, 6.0, 4.0, 1.0]
+    let steps: [i64; 3] = [1i64, 2i64, 4i64]
+    let c_phi_base = 0.72 * str_c
+    let n_phi = 0.22
+    let a_phi = 0.14
+
+    let pass: u64 = 0u64
+    while pass < 3u64 {
+        let step = steps[pass]
+        let c_phi = c_phi_base * (1.0 / (pass + 1u64).to_f64())
+        let inv_c = 1.0 / (c_phi * c_phi + 1.0e-6)
+        let inv_n = 1.0 / (n_phi * n_phi + 1.0e-6)
+        let inv_a = 1.0 / (a_phi * a_phi + 1.0e-6)
+
+        let y: i64 = 0i64
+        while y < h {
+            let x: i64 = 0i64
+            while x < w {
+                let ci = y.to_u64() * wu + x.to_u64()
+                let ci3 = ci * 3u64
+                let cr = buf.hdr[ci3].to_f64()
+                let cg = buf.hdr[ci3 + 1u64].to_f64()
+                let cb = buf.hdr[ci3 + 2u64].to_f64()
+                let nr = buf.normal[ci3].to_f64()
+                let ng = buf.normal[ci3 + 1u64].to_f64()
+                let nb = buf.normal[ci3 + 2u64].to_f64()
+                let ar = buf.albedo[ci3].to_f64()
+                let ag = buf.albedo[ci3 + 1u64].to_f64()
+                let ab = buf.albedo[ci3 + 2u64].to_f64()
+                let ca = buf.alpha[ci].to_f64()
+                let is_bg = (nr * nr + ng * ng + nb * nb) < 0.01
+
+                if is_bg {
+                    scratch[ci3] = cr.to_f32()
+                    scratch[ci3 + 1u64] = cg.to_f32()
+                    scratch[ci3 + 2u64] = cb.to_f32()
+                } else {
+                    let sr = 0.0
+                    let sg = 0.0
+                    let sb = 0.0
+                    let wsum = 0.0
+                    let ky: i64 = -2i64
+                    while ky <= 2i64 {
+                        let ny = y + ky * step
+                        if ny < 0i64 { ny = 0i64 } else if ny >= h { ny = h - 1i64 }
+                        let wy = k_weights[(ky + 2i64).to_u64()]
+                        let kx: i64 = -2i64
+                        while kx <= 2i64 {
+                            let nx = x + kx * step
+                            if nx < 0i64 { nx = 0i64 } else if nx >= w { nx = w - 1i64 }
+                            let ni = ny.to_u64() * wu + nx.to_u64()
+                            let ni3 = ni * 3u64
+                            let qnr = buf.normal[ni3].to_f64()
+                            let qng = buf.normal[ni3 + 1u64].to_f64()
+                            let qnb = buf.normal[ni3 + 2u64].to_f64()
+                            if (qnr * qnr + qng * qng + qnb * qnb) < 0.01 {
+                                kx = kx + 1i64
+                                continue
+                            }
+                            let qcr = buf.hdr[ni3].to_f64()
+                            let qcg = buf.hdr[ni3 + 1u64].to_f64()
+                            let qcb = buf.hdr[ni3 + 2u64].to_f64()
+                            let qar = buf.albedo[ni3].to_f64()
+                            let qag = buf.albedo[ni3 + 1u64].to_f64()
+                            let qab = buf.albedo[ni3 + 2u64].to_f64()
+                            let qa = buf.alpha[ni].to_f64()
+
+                            let dr = cr - qcr; let dg = cg - qcg; let db = cb - qcb
+                            let cdist = (dr * dr + dg * dg + db * db) * inv_c
+                            let dnr = nr - qnr; let dng = ng - qng; let dnb = nb - qnb
+                            let ndist = (dnr * dnr + dng * dng + dnb * dnb) * inv_n
+                            let dar = ar - qar; let dag = ag - qag; let dab = ab - qab
+                            let adist = (dar * dar + dag * dag + dab * dab) * inv_a
+                            let adiff = (ca - qa) * 8.0
+
+                            let wk = wy * k_weights[(kx + 2i64).to_u64()]
+                                * gauss_exp(cdist * 0.5 + ndist * 1.4 + adist * 1.2 + adiff * adiff)
+                            sr = sr + qcr * wk
+                            sg = sg + qcg * wk
+                            sb = sb + qcb * wk
+                            wsum = wsum + wk
+                            kx = kx + 1i64
+                        }
+                        ky = ky + 1i64
+                    }
+                    if wsum > 1.0e-8 {
+                        scratch[ci3] = (sr / wsum).to_f32()
+                        scratch[ci3 + 1u64] = (sg / wsum).to_f32()
+                        scratch[ci3 + 2u64] = (sb / wsum).to_f32()
+                    } else {
+                        scratch[ci3] = cr.to_f32()
+                        scratch[ci3 + 1u64] = cg.to_f32()
+                        scratch[ci3 + 2u64] = cb.to_f32()
+                    }
+                }
+                x = x + 1i64
+            }
+            y = y + 1i64
+        }
+        let k: u64 = 0u64
+        while k < total {
+            buf.hdr[k] = scratch[k]
+            k = k + 1u64
+        }
+        pass = pass + 1u64
+    }
+}
+
+// Tone-map linear HDR buffer with exposure + ACES filmic curve into RGBA8 Framebuffer.
+pub fn tonemap_to_framebuffer(buf: PtBuffer, exposure_ev: f64, transparent_bg: bool) -> blender_blood.render.Framebuffer {
+    let fb = blender_blood.render.Framebuffer.new(buf.width, buf.height)
+    let gain = std.f64.pow(2.0, exposure_ev)
+    let n = buf.width.to_u64() * buf.height.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let i3 = i * 3u64
+        let i4 = i * 4u64
+        let a = if transparent_bg {
+            blender_blood.math3d.clamp_f64(buf.alpha[i].to_f64() * 255.0 + 0.5, 0.0, 255.0).to_u8()
+        } else {
+            255u8
+        }
+        let r = blender_blood.math3d.linear_to_srgb_u8(blender_blood.math3d.aces_tonemap(buf.hdr[i3].to_f64() * gain))
+        let g = blender_blood.math3d.linear_to_srgb_u8(blender_blood.math3d.aces_tonemap(buf.hdr[i3 + 1u64].to_f64() * gain))
+        let b = blender_blood.math3d.linear_to_srgb_u8(blender_blood.math3d.aces_tonemap(buf.hdr[i3 + 2u64].to_f64() * gain))
+        fb.pixels[i4] = r
+        fb.pixels[i4 + 1u64] = g
+        fb.pixels[i4 + 2u64] = b
+        fb.pixels[i4 + 3u64] = a
+        i = i + 1u64
+    }
+    fb
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Public Entrypoints
+// ---------------------------------------------------------------------------
+
+pub fn pathtrace_scene_hdr(
+    sc: blender_blood.render.RenderScene,
+    extras: PtSceneExtras,
+    cam: blender_blood.render.CameraSpec,
+    width: u32,
+    height: u32,
+    opts: PtOptions,
+    env: PtEnv,
+    lights: Vec<AreaLight>,
+) -> PtBuffer {
+    let buf = PtBuffer.new(width, height)
+    let bvh = build_pt_bvh(sc)
+    // Single tile dispatch point — ready to swap to multi-threaded/GPU backend post-merge.
+    pathtrace_tile(bvh, sc, extras, cam, width, height, opts, env, lights, 0u32, 0u32, width, height, mut buf)
+    if opts.denoise {
+        denoise_hdr(mut buf, opts.denoise_strength)
+    }
+    buf
+}
+
+pub fn pathtrace_scene_with_env(
+    sc: blender_blood.render.RenderScene,
+    cam: blender_blood.render.CameraSpec,
+    width: u32,
+    height: u32,
+    opts: PtOptions,
+    env: PtEnv,
+    lights: Vec<AreaLight>,
+) -> blender_blood.render.Framebuffer {
+    let buf = pathtrace_scene_hdr(sc, PtSceneExtras.empty(), cam, width, height, opts, env, lights)
+    tonemap_to_framebuffer(buf, opts.exposure, opts.transparent_bg)
+}
+
+pub fn pathtrace_scene_with_extras(
+    sc: blender_blood.render.RenderScene,
+    extras: PtSceneExtras,
+    cam: blender_blood.render.CameraSpec,
+    width: u32,
+    height: u32,
+    opts: PtOptions,
+    hdri_path: str,
+) -> blender_blood.render.Framebuffer needs { std.sys.Fs } {
+    let env = if !hdri_path.is_empty() {
+        let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(hdri_path)?) } catch { std.sys.IoError { .. } => Option.None }
+        if raw_opt is .Some(raw) {
+            let hdr_opt: Option<PtEnv> = try { Option.Some(decode_radiance_hdr(raw.view_of())?) } catch { std.Malformed { .. } => Option.None }
+            if hdr_opt is .Some(e) {
+                e
+            } else {
+                generate_studio_env(opts.preset, 128u32, 64u32)
+            }
+        } else {
+            generate_studio_env(opts.preset, 128u32, 64u32)
+        }
+    } else {
+        generate_studio_env(opts.preset, 128u32, 64u32)
+    }
+    env.strength = opts.env_strength
+    env.rot_rad = blender_blood.math3d.deg_to_rad(opts.env_rot_deg)
+    let bounds = sc.compute_aabb()
+    let lights = build_studio_lights(bounds, cam, opts.preset)
+    let buf = pathtrace_scene_hdr(sc, extras, cam, width, height, opts, env, lights)
+    tonemap_to_framebuffer(buf, opts.exposure, opts.transparent_bg)
+}
+
+pub fn pathtrace_scene(
+    sc: blender_blood.render.RenderScene,
+    cam: blender_blood.render.CameraSpec,
+    width: u32,
+    height: u32,
+    opts: PtOptions,
+) -> blender_blood.render.Framebuffer {
+    let env = generate_studio_env(opts.preset, 128u32, 64u32)
+    env.strength = opts.env_strength
+    env.rot_rad = blender_blood.math3d.deg_to_rad(opts.env_rot_deg)
+    let bounds = sc.compute_aabb()
+    let lights = build_studio_lights(bounds, cam, opts.preset)
+    let buf = pathtrace_scene_hdr(sc, PtSceneExtras.empty(), cam, width, height, opts, env, lights)
+    tonemap_to_framebuffer(buf, opts.exposure, opts.transparent_bg)
+}
+
+// ---------------------------------------------------------------------------
+// Extra PBR Map Extraction (Metallic / Roughness / Normal / Clearcoat)
+// ---------------------------------------------------------------------------
+
+// Extract linked Metallic/Roughness/Normal maps & Clearcoat values from a BlendScene.
+pub fn extract_blend_extras(
+    bscene: blender_blood.fmt_blend.BlendScene,
+    sc: blender_blood.render.RenderScene,
+) -> PtSceneExtras {
+    let extras = PtSceneExtras.empty()
+    let img_cache = Map.new<str, i64>()
+    let mi: u64 = 0u64
+    while mi < sc.materials.len() {
+        let rmat = sc.materials[mi]
+        let ext = PtMatExt.default()
+        if bscene.find_material(rmat.name) is .Some(bi) && bi < bscene.materials.len() {
+            let bm = bscene.materials[bi]
+            ext.coat_weight = bm.coat_weight
+            ext.coat_roughness = if bm.coat_roughness > 0.0 { bm.coat_roughness } else { 0.08 }
+
+            if !bm.metallic_image_name.is_empty() {
+                ext.metallic_tex_idx = load_cached_blend_tex(bscene, bm.metallic_image_name, mut img_cache, mut extras.extra_textures)
+            }
+            if !bm.roughness_image_name.is_empty() {
+                ext.roughness_tex_idx = load_cached_blend_tex(bscene, bm.roughness_image_name, mut img_cache, mut extras.extra_textures)
+            }
+            if !bm.normal_image_name.is_empty() {
+                ext.normal_tex_idx = load_cached_blend_tex(bscene, bm.normal_image_name, mut img_cache, mut extras.extra_textures)
+            }
+        }
+        extras.mat_exts.push(ext)
+        mi = mi + 1u64
+    }
+    extras
+}
+
+priv fn load_cached_blend_tex(
+    bscene: blender_blood.fmt_blend.BlendScene,
+    iname: str,
+    mut cache: Map<str, i64>,
+    mut out_tex: Vec<blender_blood.png_decode.RgbaImage>,
+) -> i64 {
+    if cache.lookup(iname) is .Some(idx) {
+        return idx
+    }
+    if bscene.find_image(iname) is .Some(ii) && ii < bscene.images.len() {
+        let bimg = bscene.images[ii]
+        if !bimg.packed_bytes.is_empty() {
+            let dec: Option<blender_blood.png_decode.RgbaImage> = try {
+                Option.Some(blender_blood.png_decode.decode_image(bimg.packed_bytes.view_of())?)
+            } catch {
+                std.Malformed { .. } => Option.None
+            }
+            if dec is .Some(rgba) {
+                let ti = out_tex.len().to_i64()
+                out_tex.push(rgba)
+                cache.insert(iname.clone(), ti)
+                return ti
+            }
+        }
+    }
+    cache.insert(iname.clone(), -1i64)
+    -1i64
+}
+
+// Extract glTF metallicRoughness / normal / clearcoat maps directly from a GLB binary.
+pub fn extract_glb_extras(
+    path: str,
+    sc: blender_blood.render.RenderScene,
+) -> PtSceneExtras needs { std.sys.Fs } {
+    let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(raw) = raw_opt else { return PtSceneExtras.empty() }
+    let data = raw.view_of()
+    if data.len() < 20u64 { return PtSceneExtras.empty() }
+    let magic = blender_blood.math3d.read_u32_le(data, 0u64)
+    if magic != 0x46546C67u32 { return PtSceneExtras.empty() }
+    let total_len = blender_blood.math3d.read_u32_le(data, 8u64).to_u64()
+    if total_len > data.len() || total_len < 20u64 { return PtSceneExtras.empty() }
+
+    let pos: u64 = 12u64
+    let json_start: u64 = 0u64
+    let json_end: u64 = 0u64
+    let has_json = false
+    let bin_start: u64 = 0u64
+    let bin_end: u64 = 0u64
+    let has_bin = false
+    while pos + 8u64 <= total_len {
+        let clen = blender_blood.math3d.read_u32_le(data, pos).to_u64()
+        let ctype = blender_blood.math3d.read_u32_le(data, pos + 4u64)
+        let cstart = pos + 8u64
+        if cstart + clen > total_len { break }
+        if ctype == 0x4E4F534Au32 && !has_json {
+            json_start = cstart; json_end = cstart + clen; has_json = true
+        } else if ctype == 0x004E4942u32 && !has_bin {
+            bin_start = cstart; bin_end = cstart + clen; has_bin = true
+        }
+        pos = cstart + clen
+    }
+    if !has_json || !has_bin { return PtSceneExtras.empty() }
+
+    let root = std.json.Cursor.new(data[json_start..json_end])
+
+    // bufferViews -> (byteOffset, byteLength)
+    let bv_off = Vec.new<u64>()
+    let bv_len = Vec.new<u64>()
+    let bv_cur_opt: Option<std.json.Cursor> = try { root.opt_field("bufferViews")? } catch { std.json.Bad { .. } => Option.None }
+    if bv_cur_opt is .Some(bv_in) {
+        let bv_cur = bv_in
+        while true {
+            let e = try { bv_cur.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(o) = e else { break }
+            bv_off.push(try { o.u64_or("byteOffset", 0u64)? } catch { std.json.Bad { .. } => 0u64 })
+            bv_len.push(try { o.u64_or("byteLength", 0u64)? } catch { std.json.Bad { .. } => 0u64 })
+        }
+    }
+
+    // images -> decoded extra_textures index
+    let img_to_tex = Vec.new<i64>()
+    let extras = PtSceneExtras.empty()
+    let icur_opt: Option<std.json.Cursor> = try { root.opt_field("images")? } catch { std.json.Bad { .. } => Option.None }
+    if icur_opt is .Some(ic_in) {
+        let icur = ic_in
+        while true {
+            let e = try { icur.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(o) = e else { break }
+            let bvi = try { o.i64_or("bufferView", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
+            if bvi >= 0i64 && bvi.to_u64() < bv_off.len() {
+                let s = bin_start + bv_off[bvi.to_u64()]
+                let l = bv_len[bvi.to_u64()]
+                if s + l <= bin_end {
+                    let dec: Option<blender_blood.png_decode.RgbaImage> = try {
+                        Option.Some(blender_blood.png_decode.decode_image(data[s..(s + l)])?)
+                    } catch {
+                        std.Malformed { .. } => Option.None
+                    }
+                    if dec is .Some(rgba) {
+                        img_to_tex.push(extras.extra_textures.len().to_i64())
+                        extras.extra_textures.push(rgba)
+                        continue
+                    }
+                }
+            }
+            img_to_tex.push(-1i64)
+        }
+    }
+
+    // textures -> image index
+    let tex_to_img = Vec.new<i64>()
+    let tcur_opt: Option<std.json.Cursor> = try { root.opt_field("textures")? } catch { std.json.Bad { .. } => Option.None }
+    if tcur_opt is .Some(tc_in) {
+        let tcur = tc_in
+        while true {
+            let e = try { tcur.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(o) = e else { break }
+            let src = try { o.i64_or("source", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
+            if src >= 0i64 && src.to_u64() < img_to_tex.len() {
+                tex_to_img.push(img_to_tex[src.to_u64()])
+            } else {
+                tex_to_img.push(-1i64)
+            }
+        }
+    }
+
+    // materials[] -> PtMatExt
+    let mcur_opt: Option<std.json.Cursor> = try { root.opt_field("materials")? } catch { std.json.Bad { .. } => Option.None }
+    if mcur_opt is .Some(mc_in) {
+        let mcur = mc_in
+        while true {
+            let e = try { mcur.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(mo) = e else { break }
+            let ext = PtMatExt.default()
+            let pbr_opt: Option<std.json.Cursor> = try { mo.opt_field("pbrMetallicRoughness")? } catch { std.json.Bad { .. } => Option.None }
+            if pbr_opt is .Some(pbr) {
+                let mrt_opt: Option<std.json.Cursor> = try { pbr.opt_field("metallicRoughnessTexture")? } catch { std.json.Bad { .. } => Option.None }
+                if mrt_opt is .Some(mrt) {
+                    let tid = try { mrt.i64_or("index", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
+                    if tid >= 0i64 && tid.to_u64() < tex_to_img.len() {
+                        let di = tex_to_img[tid.to_u64()]
+                        ext.roughness_tex_idx = di
+                        ext.metallic_tex_idx = di
+                        ext.packed_mr = true
+                    }
+                }
+            }
+            let nt_opt: Option<std.json.Cursor> = try { mo.opt_field("normalTexture")? } catch { std.json.Bad { .. } => Option.None }
+            if nt_opt is .Some(nt) {
+                let tid = try { nt.i64_or("index", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
+                if tid >= 0i64 && tid.to_u64() < tex_to_img.len() {
+                    ext.normal_tex_idx = tex_to_img[tid.to_u64()]
+                }
+            }
+            let exts_opt: Option<std.json.Cursor> = try { mo.opt_field("extensions")? } catch { std.json.Bad { .. } => Option.None }
+            if exts_opt is .Some(exts) {
+                let cc_opt: Option<std.json.Cursor> = try { exts.opt_field("KHR_materials_clearcoat")? } catch { std.json.Bad { .. } => Option.None }
+                if cc_opt is .Some(cc) {
+                    ext.coat_weight = try { cc.f64_or("clearcoatFactor", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+                    ext.coat_roughness = try { cc.f64_or("clearcoatRoughnessFactor", 0.08)? } catch { std.json.Bad { .. } => 0.08 }
+                }
+            }
+            extras.mat_exts.push(ext)
+        }
+    }
+    while extras.mat_exts.len() < sc.materials.len() {
+        extras.mat_exts.push(PtMatExt.default())
+    }
+    extras
+}
+
+pub fn load_scene_extras(
+    path: str,
+    sc: blender_blood.render.RenderScene,
+) -> PtSceneExtras needs { std.sys.Fs } {
+    let ext = blender_blood.cli.detect_format_by_path(path)
+    if ext == blender_blood.cli.AssetFormat.Blend {
+        let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Option.None }
+        if raw_opt is .Some(raw) {
+            let bs_opt: Option<blender_blood.fmt_blend.BlendScene> = try {
+                Option.Some(blender_blood.fmt_blend.load_blend_scene_bytes(raw.view_of())?)
+            } catch {
+                std.Malformed { .. } => Option.None
+            }
+            if bs_opt is .Some(bs) {
+                return extract_blend_extras(bs, sc)
+            }
+        }
+    } else if ext == blender_blood.cli.AssetFormat.Glb {
+        return extract_glb_extras(path, sc)
+    }
+    PtSceneExtras.empty()
+}
+
+// ---------------------------------------------------------------------------
+// CLI: blender-blood pathtrace <in> <out.png> [options]
+// ---------------------------------------------------------------------------
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try { Option.Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    try { Option.Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+pub fn run_pathtrace(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let in_path = ""
+    let out_path = ""
+    let hdri_path = ""
+    let prop_filter = ""
+    let include_prefix = ""
+    let exclude_csv = ""
+    let anim_name = ""
+    let has_frame = false
+    let frame_val = 0.0
+    let width: u32 = 512u32
+    let height: u32 = 512u32
+    let azimuth_deg: f64 = 35.0
+    let elevation_deg: f64 = 16.0
+    let fov_deg: f64 = 36.0
+    let bg_opt: Option<[u8; 3]> = .None
+    let opts = PtOptions.default()
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--width" || a == "-w") && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v > 0u64 { width = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if (a == "--height" || a == "-h") && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v > 0u64 { height = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--angle" && i + 1u64 < args.len() {
+            if parse_f64_opt(args[i + 1u64]) is .Some(v) { azimuth_deg = v }
+            i = i + 2u64; continue
+        }
+        if a == "--elevation" && i + 1u64 < args.len() {
+            if parse_f64_opt(args[i + 1u64]) is .Some(v) { elevation_deg = v }
+            i = i + 2u64; continue
+        }
+        if a == "--fov" && i + 1u64 < args.len() {
+            if parse_f64_opt(args[i + 1u64]) is .Some(v) { fov_deg = v }
+            i = i + 2u64; continue
+        }
+        if a == "--samples" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v > 0u64 { opts.samples = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--bounces" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { opts.bounces = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--exposure" && i + 1u64 < args.len() {
+            if parse_f64_opt(args[i + 1u64]) is .Some(v) { opts.exposure = v }
+            i = i + 2u64; continue
+        }
+        if a == "--preset" && i + 1u64 < args.len() {
+            opts.preset = blender_blood.cli.to_ascii_lower(args[i + 1u64])
+            i = i + 2u64; continue
+        }
+        if (a == "--hdri" || a == "--hdr") && i + 1u64 < args.len() {
+            hdri_path = args[i + 1u64].clone()
+            i = i + 2u64; continue
+        }
+        if a == "--env-strength" && i + 1u64 < args.len() {
+            if parse_f64_opt(args[i + 1u64]) is .Some(v) { opts.env_strength = v }
+            i = i + 2u64; continue
+        }
+        if a == "--env-rot" && i + 1u64 < args.len() {
+            if parse_f64_opt(args[i + 1u64]) is .Some(v) { opts.env_rot_deg = v }
+            i = i + 2u64; continue
+        }
+        if a == "--denoise-strength" && i + 1u64 < args.len() {
+            if parse_f64_opt(args[i + 1u64]) is .Some(v) { opts.denoise_strength = v }
+            i = i + 2u64; continue
+        }
+        if a == "--floor-roughness" && i + 1u64 < args.len() {
+            if parse_f64_opt(args[i + 1u64]) is .Some(v) { opts.floor_roughness = v }
+            i = i + 2u64; continue
+        }
+        if a == "--floor-reflect" && i + 1u64 < args.len() {
+            if parse_f64_opt(args[i + 1u64]) is .Some(v) { opts.floor_reflect = v }
+            i = i + 2u64; continue
+        }
+        if a == "--seed" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { opts.seed = v }
+            i = i + 2u64; continue
+        }
+        if a == "--threads" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { opts.threads = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--gpu" && i + 1u64 < args.len() {
+            opts.gpu_mode = blender_blood.cli.to_ascii_lower(args[i + 1u64])
+            i = i + 2u64; continue
+        }
+        if a == "--bg" && i + 1u64 < args.len() {
+            bg_opt = blender_blood.render.parse_hex_rgb(args[i + 1u64])
+            i = i + 2u64; continue
+        }
+        if a == "--prop-filter" && i + 1u64 < args.len() { prop_filter = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--include" && i + 1u64 < args.len() { include_prefix = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--exclude" && i + 1u64 < args.len() { exclude_csv = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--anim" && i + 1u64 < args.len() { anim_name = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--frame" && i + 1u64 < args.len() {
+            let .Some(fv) = parse_f64_opt(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("blender-blood pathtrace: invalid --frame value")
+                return 2i32
+            }
+            has_frame = true; frame_val = fv
+            i = i + 2u64; continue
+        }
+        if a == "--denoise" { opts.denoise = true; i = i + 1u64; continue }
+        if a == "--no-denoise" { opts.denoise = false; i = i + 1u64; continue }
+        if a == "--floor" { opts.enable_floor = true; i = i + 1u64; continue }
+        if a == "--no-floor" { opts.enable_floor = false; i = i + 1u64; continue }
+        if a == "--transparent" { opts.transparent_bg = true; i = i + 1u64; continue }
+        if a.starts_with("-") { return blender_blood.cli.unknown_flag(a) }
+        if in_path.is_empty() { in_path = a.clone() }
+        else if out_path.is_empty() { out_path = a.clone() }
+        i = i + 1u64
+    }
+
+    if in_path.is_empty() || out_path.is_empty() {
+        std.sys.Stdio.eprintln("blender-blood pathtrace: usage: blender-blood pathtrace <in> <out.png> [--width W] [--height H] [--samples N] [--bounces N] [--angle DEG] [--elevation DEG] [--preset studio|product|dramatic|rim|neutral] [--hdri file.hdr] [--denoise|--no-denoise] [--transparent] [--exposure EV]")
+        return 2i32
+    }
+
+    if bg_opt is .Some(rgb) {
+        opts.bg_top = rgb
+        opts.bg_bot = rgb
+    }
+
+    let .Some(scene) = blender_blood.shoot.load_render_scene_posed(
+        in_path, prop_filter, include_prefix, exclude_csv, anim_name, has_frame, frame_val,
+    ) else {
+        std.sys.Stdio.eprintln("blender-blood pathtrace: failed to load input: $in_path")
+        return 1i32
+    }
+    let extras = load_scene_extras(in_path, scene)
+    let bounds = scene.compute_aabb()
+    let cam = blender_blood.render.CameraSpec.orbit(bounds, azimuth_deg, elevation_deg, fov_deg, 1.18)
+    cam.bg_top = opts.bg_top
+    cam.bg_bot = opts.bg_bot
+
+    let fb = pathtrace_scene_with_extras(scene, extras, cam, width, height, opts, hdri_path)
+    let png_bytes = blender_blood.render.encode_png(fb)
+    let ok = try {
+        std.sys.Fs.write(out_path, png_bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("blender-blood pathtrace: failed to write PNG: $out_path")
+        return 1i32
+    }
+    0i32
+}

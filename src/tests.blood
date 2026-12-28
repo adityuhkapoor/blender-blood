@@ -890,6 +890,8 @@ test "blend scene zup conversion and blend_audit catches bad normals winding and
     let ma = blender_blood.fmt_blend.BlendMaterial {
         name: "Mat", base_color: [0.8, 0.8, 0.8, 1.0], metallic: 0.0, roughness: 0.5,
         emissive: [0.0, 0.0, 0.0], emission_strength: 0.0, base_color_image_name: "plate.png",
+        metallic_image_name: "", roughness_image_name: "", normal_image_name: "",
+        coat_weight: 0.0, coat_roughness: 0.08,
     }
     let im = blender_blood.fmt_blend.BlendImage { name: "plate.png", packed_bytes: raw_png }
     let obj_slots = Vec.new<str>(); obj_slots.push("Mat")
@@ -1171,6 +1173,8 @@ test "blend_scene_to_mesh_with_exts exports packed PNG and transforms cleanly to
     let ma = blender_blood.fmt_blend.BlendMaterial {
         name: "PackedMat", base_color: [1.0, 1.0, 1.0, 1.0], metallic: 0.4, roughness: 0.3,
         emissive: [0.0, 0.0, 0.0], emission_strength: 0.0, base_color_image_name: "tex.png",
+        metallic_image_name: "", roughness_image_name: "", normal_image_name: "",
+        coat_weight: 0.0, coat_roughness: 0.08,
     }
     let im = blender_blood.fmt_blend.BlendImage { name: "tex.png", packed_bytes: raw_png }
     let obj = blender_blood.fmt_blend.BlendObject {
@@ -2143,4 +2147,180 @@ test "card pipeline modes clearcoat and inverse-transpose normal matrix" {
     assert fb_tr.pixels[3u64] == 0u8
     let center_p = (80u64 * 128u64 + 64u64) * 4u64
     assert fb_tr.pixels[center_p + 3u64] == 255u8
+}
+
+test "pathtrace bvh build and packed buffer layout" {
+    let sphere = blender_blood.mesh.make_uv_sphere(1.0, 8u32, 12u32)
+    let sc = blender_blood.render.RenderScene.from_mesh(sphere)
+    let bvh = blender_blood.pathtrace.build_pt_bvh(sc)
+    assert !bvh.tris.is_empty()
+    assert !bvh.nodes.is_empty()
+    assert bvh.nodes[0u64].count == 0u32
+    assert bvh.bounds.valid
+
+    let packed_nodes = blender_blood.pathtrace.pack_bvh_nodes_f32(bvh)
+    assert packed_nodes.len() == bvh.nodes.len() * 8u64
+    let root_right_bits = std.f32.to_bits(packed_nodes[7u64])
+    assert (root_right_bits & 0x80000000u32) != 0u32
+
+    let (packed_tris, tri_mats) = blender_blood.pathtrace.pack_bvh_tris_f32(bvh)
+    assert packed_tris.len() == bvh.tris.len() * 24u64
+    assert tri_mats.len() == bvh.tris.len()
+
+    let extras = blender_blood.pathtrace.PtSceneExtras.empty()
+    let packed_mats = blender_blood.pathtrace.pack_materials_f32(sc, extras)
+    assert packed_mats.len() == sc.materials.len() * 12u64
+
+    let cam = blender_blood.render.CameraSpec.orbit(bvh.bounds, 35.0, 16.0, 36.0, 1.2)
+    let lights = blender_blood.pathtrace.build_studio_lights(bvh.bounds, cam, "studio")
+    assert lights.len() >= 4u64
+    let packed_lights = blender_blood.pathtrace.pack_lights_f32(lights.view_of())
+    assert packed_lights.len() == lights.len() * 20u64
+}
+
+test "pathtrace studio env presets and radiance hdr decode" {
+    let env = blender_blood.pathtrace.generate_studio_env("studio", 64u32, 32u32)
+    assert env.valid
+    assert env.rgb.len() == 64u64 * 32u64 * 3u64
+    let zenith = blender_blood.pathtrace.sample_env(env, blender_blood.math3d.VEC3_Y)
+    assert std.f64.is_finite(zenith.x) && zenith.x > 0.0
+    let nadir = blender_blood.pathtrace.sample_env(env, blender_blood.math3d.VEC3_Y.neg())
+    assert zenith.y > nadir.y
+
+    // Minimal uncompressed 2x2 Radiance .hdr file (RGBE: [128,128,128,128] = 0.5 linear)
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 2\n")
+    let px: u64 = 0u64
+    while px < 4u64 {
+        hdr.push_byte(128u8)
+        hdr.push_byte(64u8)
+        hdr.push_byte(32u8)
+        hdr.push_byte(129u8)
+        px = px + 1u64
+    }
+    let decoded = blender_blood.pathtrace.decode_radiance_hdr(hdr.view_of())?
+    assert decoded.valid && decoded.width == 2u32 && decoded.height == 2u32
+    assert std.f64.abs(decoded.rgb[0u64].to_f64() - 1.0) < 0.02
+    assert std.f64.abs(decoded.rgb[1u64].to_f64() - 0.5) < 0.02
+    assert std.f64.abs(decoded.rgb[2u64].to_f64() - 0.25) < 0.02
+
+    // RLE scanline Radiance .hdr (8x1 solid [128, 128, 128, 128] -> ~0.5)
+    let rle = std.bytes.Bytes.new()
+    rle.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 8\n")
+    rle.push_byte(2u8); rle.push_byte(2u8); rle.push_byte(0u8); rle.push_byte(8u8)
+    let ch: u64 = 0u64
+    while ch < 4u64 {
+        rle.push_byte(136u8) // 128 + 8 run
+        rle.push_byte(128u8)
+        ch = ch + 1u64
+    }
+    let dec_rle = blender_blood.pathtrace.decode_radiance_hdr(rle.view_of())?
+    assert dec_rle.valid && dec_rle.width == 8u32 && dec_rle.height == 1u32
+    assert std.f64.abs(dec_rle.rgb[0u64].to_f64() - 0.5) < 0.02
+}
+
+test "pathtrace sphere floor gi transparent cutout and denoiser" {
+    let sphere = blender_blood.mesh.make_uv_sphere(1.0, 12u32, 16u32)
+    sphere.materials[0u64].base_color = [0.85, 0.22, 0.16, 1.0]
+    sphere.materials[0u64].metallic = 0.25
+    sphere.materials[0u64].roughness = 0.32
+    let sc = blender_blood.render.RenderScene.from_mesh(sphere)
+    let bounds = sc.compute_aabb()
+    let cam = blender_blood.render.CameraSpec.orbit(bounds, 35.0, 16.0, 36.0, 1.25)
+
+    let opts = blender_blood.pathtrace.PtOptions.default()
+    opts.samples = 8u32
+    opts.bounces = 3u32
+    opts.denoise = true
+    opts.enable_floor = true
+
+    let fb = blender_blood.pathtrace.pathtrace_scene(sc, cam, 64u32, 64u32, opts)
+    let png = blender_blood.render.encode_png(fb)
+    let info = blender_blood.render.validate_png(png.view_of())?
+    assert info.width == 64u32 && info.height == 64u32 && info.color_type == 6u8
+
+    // Center pixel hits sphere and must differ clearly from top-left background corner
+    let ci = (32u64 * 64u64 + 32u64) * 4u64
+    let diff = std.f64.abs(fb.pixels[ci].to_f64() - fb.pixels[0u64].to_f64())
+        + std.f64.abs(fb.pixels[ci + 1u64].to_f64() - fb.pixels[1u64].to_f64())
+        + std.f64.abs(fb.pixels[ci + 2u64].to_f64() - fb.pixels[2u64].to_f64())
+    assert diff > 40.0
+
+    // Transparent cutout mode: corner alpha == 0, sphere center alpha == 255
+    opts.transparent_bg = true
+    opts.enable_floor = false
+    opts.samples = 4u32
+    let fb_t = blender_blood.pathtrace.pathtrace_scene(sc, cam, 48u32, 48u32, opts)
+    assert fb_t.pixels[3u64] == 0u8
+    let mid_a = (24u64 * 48u64 + 24u64) * 4u64 + 3u64
+    assert fb_t.pixels[mid_a] == 255u8
+
+    // Denoiser reduces checkerboard variance on flat normal region while preserving hard edge
+    let buf = blender_blood.pathtrace.PtBuffer.new(16u32, 16u32)
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let x: u64 = 0u64
+        while x < 16u64 {
+            let i = y * 16u64 + x
+            let i3 = i * 3u64
+            let is_left = x < 8u64
+            let base: f64 = if is_left { 0.5 } else { 0.9 }
+            let noise: f64 = if (x + y) % 2u64 == 0u64 { 0.15 } else { -0.15 }
+            buf.hdr[i3] = (base + noise).to_f32()
+            buf.hdr[i3 + 1u64] = (base + noise).to_f32()
+            buf.hdr[i3 + 2u64] = (base + noise).to_f32()
+            buf.albedo[i3] = if is_left { 0.5f32 } else { 0.9f32 }
+            buf.albedo[i3 + 1u64] = buf.albedo[i3]
+            buf.albedo[i3 + 2u64] = buf.albedo[i3]
+            buf.normal[i3] = if is_left { 0.0f32 } else { 1.0f32 }
+            buf.normal[i3 + 1u64] = if is_left { 1.0f32 } else { 0.0f32 }
+            buf.normal[i3 + 2u64] = 0.0f32
+            buf.alpha[i] = 1.0f32
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    blender_blood.pathtrace.denoise_hdr(mut buf, 1.0)
+    let p_l0 = (8u64 * 16u64 + 3u64) * 3u64
+    let p_l1 = (8u64 * 16u64 + 4u64) * 3u64
+    let p_r0 = (8u64 * 16u64 + 12u64) * 3u64
+    // Noise on flat left side smoothed well below original 0.30 swing
+    assert std.f64.abs(buf.hdr[p_l0].to_f64() - buf.hdr[p_l1].to_f64()) < 0.08
+    // Edge between left (0.5) and right (0.9) preserved cleanly
+    assert (buf.hdr[p_r0].to_f64() - buf.hdr[p_l0].to_f64()) > 0.30
+}
+
+test "pathtrace normal roughness metallic texture sampling" {
+    let sphere = blender_blood.mesh.make_uv_sphere(1.0, 8u32, 12u32)
+    let sc = blender_blood.render.RenderScene.from_mesh(sphere)
+    let extras = blender_blood.pathtrace.PtSceneExtras.empty()
+    let albedo_tex = blender_blood.png_decode.RgbaImage.solid(4u32, 4u32, 200u8, 60u8, 40u8, 255u8)
+    let mr_tex = blender_blood.png_decode.RgbaImage.solid(4u32, 4u32, 255u8, 90u8, 220u8, 255u8)
+    let nrm_tex = blender_blood.png_decode.RgbaImage.solid(4u32, 4u32, 148u8, 128u8, 250u8, 255u8)
+    sc.materials[0u64].tex_idx = 0i64
+    sc.textures.push(albedo_tex)
+    extras.extra_textures.push(mr_tex)
+    extras.extra_textures.push(nrm_tex)
+    extras.mat_exts.push(blender_blood.pathtrace.PtMatExt {
+        metallic_tex_idx: 0i64,
+        roughness_tex_idx: 0i64,
+        normal_tex_idx: 1i64,
+        packed_mr: true,
+        coat_weight: 0.6,
+        coat_roughness: 0.08,
+    })
+
+    let bounds = sc.compute_aabb()
+    let cam = blender_blood.render.CameraSpec.orbit(bounds, 25.0, 14.0, 36.0, 1.2)
+    let opts = blender_blood.pathtrace.PtOptions.default()
+    opts.samples = 4u32
+    opts.bounces = 2u32
+    let env = blender_blood.pathtrace.generate_studio_env("product", 32u32, 16u32)
+    let lights = blender_blood.pathtrace.build_studio_lights(bounds, cam, "product")
+    let buf = blender_blood.pathtrace.pathtrace_scene_hdr(sc, extras, cam, 32u32, 32u32, opts, env, lights)
+    let mid = (16u64 * 32u64 + 16u64) * 3u64
+    assert std.f64.is_finite(buf.hdr[mid].to_f64())
+    assert buf.hdr[mid].to_f64() > 0.0
+    let fb = blender_blood.pathtrace.tonemap_to_framebuffer(buf, 0.0, false)
+    assert fb.width == 32u32 && fb.height == 32u32
 }

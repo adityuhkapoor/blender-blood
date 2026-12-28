@@ -655,6 +655,11 @@ pub struct BlendMaterial {
     pub emissive: [f64; 3],
     pub emission_strength: f64,
     pub base_color_image_name: str,
+    pub metallic_image_name: str,
+    pub roughness_image_name: str,
+    pub normal_image_name: str,
+    pub coat_weight: f64,
+    pub coat_roughness: f64,
 }
 
 @derive(Show)
@@ -1004,6 +1009,11 @@ priv fn extract_material(
     let emission_strength = 0.0
     let base_color: [f64; 4] = [r, g, b, 1.0]
     let base_color_image_name = ""
+    let metallic_image_name = ""
+    let roughness_image_name = ""
+    let normal_image_name = ""
+    let coat_weight = 0.0
+    let coat_roughness = 0.08
 
     let nt_off_opt = find_sdna_field_offset(sdna, "Material", "nodetree")
     if nt_off_opt is .Some(nt_off) {
@@ -1071,6 +1081,10 @@ priv fn extract_material(
                                                 ]
                                             } else if sn == "Emission Strength" && dvblk.payload_len >= 8u64 {
                                                 emission_strength = read_f32_e(data, dvblk.payload_start + 4u64, be)
+                                            } else if (sn == "Coat Weight" || sn == "Clearcoat") && dvblk.payload_len >= 8u64 {
+                                                coat_weight = read_f32_e(data, dvblk.payload_start + 4u64, be)
+                                            } else if (sn == "Coat Roughness" || sn == "Clearcoat Roughness") && dvblk.payload_len >= 8u64 {
+                                                coat_roughness = read_f32_e(data, dvblk.payload_start + 4u64, be)
                                             }
                                         }
                                     }
@@ -1102,11 +1116,45 @@ priv fn extract_material(
                                 let fn_id = read_cstr_at(data, bt.blocks[fni].payload_start + n_idname_off, 64u64)
                                 let tn_id = read_cstr_at(data, bt.blocks[tni].payload_start + n_idname_off, 64u64)
                                 let ts_name = read_cstr_at(data, bt.blocks[tsi].payload_start + s_name_off, 64u64)
-                                if fn_id == "ShaderNodeTexImage" && tn_id == "ShaderNodeBsdfPrincipled" && ts_name == "Base Color" {
+                                if fn_id == "ShaderNodeTexImage" && tn_id == "ShaderNodeBsdfPrincipled" {
                                     let im_ptr = read_ptr_e(data, bt.blocks[fni].payload_start + n_id_off, ptr_size, be)
                                     if lookup_id(bt, im_ptr) is .Some(im_idx) {
-                                        base_color_image_name = read_block_id_name(data, bt.blocks[im_idx], id_name_off)
-                                        break
+                                        let im_name = read_block_id_name(data, bt.blocks[im_idx], id_name_off)
+                                        if ts_name == "Base Color" && base_color_image_name.is_empty() {
+                                            base_color_image_name = im_name
+                                        } else if ts_name == "Metallic" && metallic_image_name.is_empty() {
+                                            metallic_image_name = im_name
+                                        } else if ts_name == "Roughness" && roughness_image_name.is_empty() {
+                                            roughness_image_name = im_name
+                                        } else if ts_name == "Normal" && normal_image_name.is_empty() {
+                                            normal_image_name = im_name
+                                        }
+                                    }
+                                } else if fn_id == "ShaderNodeNormalMap" && tn_id == "ShaderNodeBsdfPrincipled" && ts_name == "Normal" && normal_image_name.is_empty() {
+                                    // Follow one hop back from NormalMap node to TexImage node
+                                    let nlink_ptr = read_ptr_e(data, nt_blk.payload_start + links_off, ptr_size, be)
+                                    let nguard: u64 = 0u64
+                                    while nlink_ptr != 0u64 && nguard < 256u64 {
+                                        let .Some(nlidx) = lookup_local(local_map, nlink_ptr) else { break }
+                                        let nlblk = bt.blocks[nlidx]
+                                        if l_tosock_off + ptr_size <= nlblk.payload_len {
+                                            let nfrom = read_ptr_e(data, nlblk.payload_start + l_from_off, ptr_size, be)
+                                            let nto = read_ptr_e(data, nlblk.payload_start + l_to_off, ptr_size, be)
+                                            if nto == fnptr {
+                                                if lookup_local(local_map, nfrom) is .Some(nfni) {
+                                                    let nf_id = read_cstr_at(data, bt.blocks[nfni].payload_start + n_idname_off, 64u64)
+                                                    if nf_id == "ShaderNodeTexImage" {
+                                                        let nim_ptr = read_ptr_e(data, bt.blocks[nfni].payload_start + n_id_off, ptr_size, be)
+                                                        if lookup_id(bt, nim_ptr) is .Some(nim_idx) {
+                                                            normal_image_name = read_block_id_name(data, bt.blocks[nim_idx], id_name_off)
+                                                            break
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        nlink_ptr = read_ptr_e(data, nlblk.payload_start, ptr_size, be)
+                                        nguard = nguard + 1u64
                                     }
                                 }
                             }
@@ -1130,6 +1178,11 @@ priv fn extract_material(
         emissive,
         emission_strength,
         base_color_image_name,
+        metallic_image_name,
+        roughness_image_name,
+        normal_image_name,
+        coat_weight,
+        coat_roughness,
     }
 }
 
@@ -2023,6 +2076,11 @@ priv fn load_compact_blend_scene(
                 emissive: [er, eg, eb],
                 emission_strength: em_str,
                 base_color_image_name: img_name,
+                metallic_image_name: "",
+                roughness_image_name: "",
+                normal_image_name: "",
+                coat_weight: 0.0,
+                coat_roughness: 0.08,
             })
         }
         i = i + 1u64

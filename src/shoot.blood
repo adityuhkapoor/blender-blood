@@ -821,6 +821,9 @@ pub fn run_shots(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys
     let enable_shadows = true
     let enable_ssao = true
     let bg_opt: Option<[u8; 3]> = .None
+    let engine = "raster"
+    let hdri_path = ""
+    let pt_opts = blender_blood.pathtrace.PtOptions.default()
 
     let i: u64 = 1u64
     while i < args.len() {
@@ -853,6 +856,30 @@ pub fn run_shots(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys
         if a == "--bg" && i + 1u64 < args.len() { bg_opt = blender_blood.render.parse_hex_rgb(args[i + 1u64]); i = i + 2u64; continue }
         if a == "--no-shadows" { enable_shadows = false; i = i + 1u64; continue }
         if a == "--no-ssao" { enable_ssao = false; i = i + 1u64; continue }
+        if a == "--engine" && i + 1u64 < args.len() { engine = blender_blood.cli.to_ascii_lower(args[i + 1u64]); i = i + 2u64; continue }
+        if a == "--samples" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v > 0u64 { pt_opts.samples = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--bounces" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { pt_opts.bounces = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--exposure" && i + 1u64 < args.len() {
+            if parse_f64_opt(args[i + 1u64]) is .Some(v) { pt_opts.exposure = v }
+            i = i + 2u64; continue
+        }
+        if a == "--lighting" && i + 1u64 < args.len() { pt_opts.preset = blender_blood.cli.to_ascii_lower(args[i + 1u64]); i = i + 2u64; continue }
+        if (a == "--hdri" || a == "--hdr") && i + 1u64 < args.len() { hdri_path = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--denoise" { pt_opts.denoise = true; i = i + 1u64; continue }
+        if a == "--no-denoise" { pt_opts.denoise = false; i = i + 1u64; continue }
+        if a == "--no-floor" { pt_opts.enable_floor = false; i = i + 1u64; continue }
+        if a == "--transparent" { pt_opts.transparent_bg = true; i = i + 1u64; continue }
+        if a == "--threads" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { pt_opts.threads = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--gpu" && i + 1u64 < args.len() { pt_opts.gpu_mode = blender_blood.cli.to_ascii_lower(args[i + 1u64]); i = i + 2u64; continue }
         if a.starts_with("-") { return blender_blood.cli.unknown_flag(a) }
         if in_path.is_empty() { in_path = a.clone() }
         else if out_dir.is_empty() { out_dir = a.clone() }
@@ -872,11 +899,23 @@ pub fn run_shots(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys
     let shots = preset_six_shots(bounds, width, height, preset, enable_shadows, enable_ssao, bg_opt)
     let tiles = Vec.new<blender_blood.render.Framebuffer>()
     let labels = Vec.new<str>()
+    let use_pt = engine == "pathtrace" || engine == "pt" || engine == "cycles"
+    let pt_extras = if use_pt {
+        blender_blood.pathtrace.load_scene_extras(in_path, scene)
+    } else {
+        blender_blood.pathtrace.PtSceneExtras.empty()
+    }
 
     let si: u64 = 0u64
     while si < shots.len() {
         let s = shots[si]
-        let fb = blender_blood.render.render_scene(scene, s.cam, s.width, s.height)
+        let fb = if use_pt {
+            pt_opts.bg_top = s.cam.bg_top
+            pt_opts.bg_bot = s.cam.bg_bot
+            blender_blood.pathtrace.pathtrace_scene_with_extras(scene, pt_extras, s.cam, s.width, s.height, pt_opts, hdri_path)
+        } else {
+            blender_blood.render.render_scene(scene, s.cam, s.width, s.height)
+        }
         let sname = s.name
         let fpath = "${out_dir}/${sname}.png"
         if !save_png_fb(fpath, fb) {
