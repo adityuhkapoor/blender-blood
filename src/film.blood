@@ -1,0 +1,3132 @@
+namespace blender_blood.film
+
+// Pure-Blood declarative multi-shot cinematic film sequencer & renderer.
+// Eliminates Python/bpy scripts for animated multi-shot films, shorts, and cutscenes.
+
+// ---------------------------------------------------------------------------
+// Keyframe Interpolation & Tracks
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Interp {
+    Linear,
+    Ease,
+    Step,
+}
+
+pub fn parse_interp(raw: str) -> Interp {
+    let low = blender_blood.cli.to_ascii_lower(raw.trim())
+    if low == "ease" || low == "smooth" || low == "ease_in_out" || low == "smoothstep" {
+        return Interp.Ease
+    }
+    if low == "step" || low == "hold" || low == "constant" {
+        return Interp.Step
+    }
+    Interp.Linear
+}
+
+pub fn apply_interp_t(u: f64, mode: Interp) -> f64 {
+    let t = blender_blood.math3d.clamp_f64(u, 0.0, 1.0)
+    match mode {
+        Interp.Linear => t,
+        Interp.Ease => t * t * (3.0 - 2.0 * t),
+        Interp.Step => if u >= 1.0 { 1.0 } else { 0.0 },
+    }
+}
+
+@derive(Copy, Show)
+pub struct FloatKey {
+    pub frame: f64,
+    pub value: f64,
+    pub interp: Interp,
+}
+
+@derive(Copy, Show)
+pub struct Vec3Key {
+    pub frame: f64,
+    pub value: blender_blood.math3d.Vec3,
+    pub interp: Interp,
+}
+
+@derive(Copy, Show)
+pub struct BoolKey {
+    pub frame: f64,
+    pub value: bool,
+}
+
+pub struct StrKey {
+    pub frame: f64,
+    pub value: str,
+}
+
+priv fn sort_float_keys(mut keys: Vec<FloatKey>) {
+    let n = keys.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = keys[i]
+        let j = i
+        while j > 0u64 && keys[j - 1u64].frame > cur.frame {
+            keys[j] = keys[j - 1u64]
+            j = j - 1u64
+        }
+        keys[j] = cur
+        i = i + 1u64
+    }
+}
+
+priv fn sort_vec3_keys(mut keys: Vec<Vec3Key>) {
+    let n = keys.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = keys[i]
+        let j = i
+        while j > 0u64 && keys[j - 1u64].frame > cur.frame {
+            keys[j] = keys[j - 1u64]
+            j = j - 1u64
+        }
+        keys[j] = cur
+        i = i + 1u64
+    }
+}
+
+priv fn sort_bool_keys(mut keys: Vec<BoolKey>) {
+    let n = keys.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = keys[i]
+        let j = i
+        while j > 0u64 && keys[j - 1u64].frame > cur.frame {
+            keys[j] = keys[j - 1u64]
+            j = j - 1u64
+        }
+        keys[j] = cur
+        i = i + 1u64
+    }
+}
+
+priv fn sort_str_keys(mut keys: Vec<StrKey>) {
+    let n = keys.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = StrKey { frame: keys[i].frame, value: keys[i].value.clone() }
+        let j = i
+        while j > 0u64 && keys[j - 1u64].frame > cur.frame {
+            keys[j] = StrKey { frame: keys[j - 1u64].frame, value: keys[j - 1u64].value.clone() }
+            j = j - 1u64
+        }
+        keys[j] = cur
+        i = i + 1u64
+    }
+}
+
+pub fn sample_float_keys(keys: Vec<FloatKey>, frame: f64, fallback: f64) -> f64 {
+    let n = keys.len()
+    if n == 0u64 { return fallback }
+    if n == 1u64 || frame <= keys[0u64].frame { return keys[0u64].value }
+    if frame >= keys[n - 1u64].frame { return keys[n - 1u64].value }
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        let k0 = keys[i]
+        let k1 = keys[i + 1u64]
+        if frame <= k1.frame {
+            let span = k1.frame - k0.frame
+            let u = if span > 1.0e-9 { (frame - k0.frame) / span } else { 1.0 }
+            let t = apply_interp_t(u, k0.interp)
+            return blender_blood.math3d.lerp_f64(k0.value, k1.value, t)
+        }
+        i = i + 1u64
+    }
+    keys[n - 1u64].value
+}
+
+pub fn sample_vec3_keys(keys: Vec<Vec3Key>, frame: f64, fallback: blender_blood.math3d.Vec3) -> blender_blood.math3d.Vec3 {
+    let n = keys.len()
+    if n == 0u64 { return fallback }
+    if n == 1u64 || frame <= keys[0u64].frame { return keys[0u64].value }
+    if frame >= keys[n - 1u64].frame { return keys[n - 1u64].value }
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        let k0 = keys[i]
+        let k1 = keys[i + 1u64]
+        if frame <= k1.frame {
+            let span = k1.frame - k0.frame
+            let u = if span > 1.0e-9 { (frame - k0.frame) / span } else { 1.0 }
+            let t = apply_interp_t(u, k0.interp)
+            return blender_blood.math3d.Vec3.lerp(k0.value, k1.value, t)
+        }
+        i = i + 1u64
+    }
+    keys[n - 1u64].value
+}
+
+pub fn sample_euler_quat_keys(keys: Vec<Vec3Key>, frame: f64, fallback_deg: blender_blood.math3d.Vec3) -> blender_blood.math3d.Quat {
+    let n = keys.len()
+    if n == 0u64 {
+        return blender_blood.author.quat_from_euler_deg(fallback_deg.x, fallback_deg.y, fallback_deg.z)
+    }
+    if n == 1u64 || frame <= keys[0u64].frame {
+        let v = keys[0u64].value
+        return blender_blood.author.quat_from_euler_deg(v.x, v.y, v.z)
+    }
+    if frame >= keys[n - 1u64].frame {
+        let v = keys[n - 1u64].value
+        return blender_blood.author.quat_from_euler_deg(v.x, v.y, v.z)
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        let k0 = keys[i]
+        let k1 = keys[i + 1u64]
+        if frame <= k1.frame {
+            let span = k1.frame - k0.frame
+            let u = if span > 1.0e-9 { (frame - k0.frame) / span } else { 1.0 }
+            let t = apply_interp_t(u, k0.interp)
+            let q0 = blender_blood.author.quat_from_euler_deg(k0.value.x, k0.value.y, k0.value.z)
+            let q1 = blender_blood.author.quat_from_euler_deg(k1.value.x, k1.value.y, k1.value.z)
+            return blender_blood.math3d.Quat.slerp(q0, q1, t)
+        }
+        i = i + 1u64
+    }
+    let v = keys[n - 1u64].value
+    blender_blood.author.quat_from_euler_deg(v.x, v.y, v.z)
+}
+
+pub fn sample_bool_keys(keys: Vec<BoolKey>, frame: f64, fallback: bool) -> bool {
+    let n = keys.len()
+    if n == 0u64 { return fallback }
+    let val = keys[0u64].value
+    if frame < keys[0u64].frame { return val }
+    let i: u64 = 0u64
+    while i < n {
+        if keys[i].frame <= frame {
+            val = keys[i].value
+        } else {
+            break
+        }
+        i = i + 1u64
+    }
+    val
+}
+
+pub fn sample_str_keys(keys: Vec<StrKey>, frame: f64, fallback: str) -> str {
+    let n = keys.len()
+    if n == 0u64 { return fallback.clone() }
+    if frame < keys[0u64].frame { return keys[0u64].value.clone() }
+    let idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if keys[i].frame <= frame {
+            idx = i
+        } else {
+            break
+        }
+        i = i + 1u64
+    }
+    keys[idx].value.clone()
+}
+
+pub fn lens_mm_to_fov_deg(lens_mm: f64) -> f64 {
+    let l = std.f64.max(lens_mm, 1.0)
+    // 36x24mm full-frame vertical FOV (24mm sensor height)
+    2.0 * blender_blood.ibl.atan2_f64(12.0, l) * (180.0 / blender_blood.math3d.PI)
+}
+
+// ---------------------------------------------------------------------------
+// Declarative Film Schema Structs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum FilmLightKind {
+    Area,
+    Point,
+    Spot,
+    BulbGrid,
+}
+
+pub struct FilmAsset {
+    pub name: str,
+    pub path: str,
+    pub kind: str,          // optional inline shorthand: box, sphere, torus, cylinder, plane
+    pub size: blender_blood.math3d.Vec3,
+    pub radius: f64,
+    pub height: f64,
+    pub color: [f64; 4],
+    pub metallic: f64,
+    pub roughness: f64,
+    pub emissive: [f64; 3],
+    pub inline_scene_json: Vec<u8>,
+}
+
+pub struct BoneTrack {
+    pub bone: str,
+    pub pos: blender_blood.math3d.Vec3,
+    pub has_pos: bool,
+    pub pos_keys: Vec<Vec3Key>,
+    pub rot_deg: blender_blood.math3d.Vec3,
+    pub has_rot: bool,
+    pub rot_keys: Vec<Vec3Key>,
+}
+
+pub struct FilmInstance {
+    pub name: str,
+    pub asset: str,
+    pub pos: blender_blood.math3d.Vec3,
+    pub pos_keys: Vec<Vec3Key>,
+    pub rot_deg: blender_blood.math3d.Vec3,
+    pub rot_keys: Vec<Vec3Key>,
+    pub scale: blender_blood.math3d.Vec3,
+    pub scale_keys: Vec<Vec3Key>,
+    pub visible: bool,
+    pub visible_keys: Vec<BoolKey>,
+    pub emissive_scale: f64,
+    pub emissive_scale_keys: Vec<FloatKey>,
+    pub anim_clip: str,
+    pub anim_clip_keys: Vec<StrKey>,
+    pub anim_frame_keys: Vec<FloatKey>,
+    pub has_anim_frame: bool,
+    pub anim_frame: f64,
+    pub bone_tracks: Vec<BoneTrack>,
+}
+
+pub struct FilmLight {
+    pub name: str,
+    pub kind: FilmLightKind,
+    pub pos: blender_blood.math3d.Vec3,
+    pub pos_keys: Vec<Vec3Key>,
+    pub target: blender_blood.math3d.Vec3,
+    pub target_keys: Vec<Vec3Key>,
+    pub color: blender_blood.math3d.Vec3,
+    pub color_keys: Vec<Vec3Key>,
+    pub intensity: f64,
+    pub intensity_keys: Vec<FloatKey>,
+    pub width: f64,
+    pub height: f64,
+    pub radius: f64,
+    pub cone_deg: f64,
+    pub spot_softness: f64,
+    pub haze: f64,
+    pub rows: u32,
+    pub cols: u32,
+    pub bulb_radius: f64,
+    pub ignition: f64,
+    pub ignition_keys: Vec<FloatKey>,
+    pub flicker: f64,
+    pub flicker_keys: Vec<FloatKey>,
+    pub pattern: str,
+}
+
+pub struct FilmCamera {
+    pub eye: blender_blood.math3d.Vec3,
+    pub eye_keys: Vec<Vec3Key>,
+    pub target: blender_blood.math3d.Vec3,
+    pub target_keys: Vec<Vec3Key>,
+    pub fov_deg: f64,
+    pub fov_keys: Vec<FloatKey>,
+    pub use_lens: bool,
+    pub lens_mm: f64,
+    pub lens_keys: Vec<FloatKey>,
+    pub roll_deg: f64,
+    pub roll_keys: Vec<FloatKey>,
+    pub shake: f64,
+    pub shake_keys: Vec<FloatKey>,
+    pub shake_freq: f64,
+}
+
+pub struct PostFx {
+    pub exposure: f64,
+    pub exposure_keys: Vec<FloatKey>,
+    pub bw_contrast: f64,
+    pub bw_contrast_keys: Vec<FloatKey>,
+    pub flash_frames: u32,
+    pub flash_intensity: f64,
+    pub has_freeze_frame: bool,
+    pub freeze_frame: u64,
+    pub vignette: f64,
+    pub bloom_strength: f64,
+    pub bloom_threshold: f64,
+    pub fade_in_frames: u32,
+    pub fade_out_frames: u32,
+}
+
+pub fn PostFx.default() -> PostFx {
+    PostFx {
+        exposure: 0.0,
+        exposure_keys: Vec.new<FloatKey>(),
+        bw_contrast: 0.0,
+        bw_contrast_keys: Vec.new<FloatKey>(),
+        flash_frames: 0u32,
+        flash_intensity: 0.9,
+        has_freeze_frame: false,
+        freeze_frame: 0u64,
+        vignette: 0.0,
+        bloom_strength: 0.0,
+        bloom_threshold: 0.78,
+        fade_in_frames: 0u32,
+        fade_out_frames: 0u32,
+    }
+}
+
+pub struct FilmShot {
+    pub id: str,
+    pub start_frame: u64,
+    pub end_frame: u64, // exclusive
+    pub camera: FilmCamera,
+    pub has_active_instances: bool,
+    pub active_instances: Vec<str>,
+    pub has_active_lights: bool,
+    pub active_lights: Vec<str>,
+    pub post_fx: PostFx,
+}
+
+pub struct FilmSpec {
+    pub name: str,
+    pub fps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub samples: u32,
+    pub bounces: u32,
+    pub audio: str,
+    pub env_preset: str,
+    pub env_strength: f64,
+    pub env_rot_deg: f64,
+    pub hdri: str,
+    pub enable_floor: bool,
+    pub auto_floor: bool,
+    pub floor_y: f64,
+    pub floor_roughness: f64,
+    pub floor_reflect: f64,
+    pub bg_top: [u8; 3],
+    pub bg_bot: [u8; 3],
+    pub assets: Vec<FilmAsset>,
+    pub instances: Vec<FilmInstance>,
+    pub lights: Vec<FilmLight>,
+    pub shots: Vec<FilmShot>,
+}
+
+// Evaluated per-frame light representation (carries area lights + volumetric haze descriptors).
+@derive(Copy, Show)
+pub struct EvalHazeLight {
+    pub kind: FilmLightKind,
+    pub pos: blender_blood.math3d.Vec3,
+    pub dir: blender_blood.math3d.Vec3,
+    pub color: [f64; 3],
+    pub intensity: f64,
+    pub cone_deg: f64,
+    pub spot_softness: f64,
+    pub haze: f64,
+    pub radius: f64,
+}
+
+// ---------------------------------------------------------------------------
+// Utility Helpers (hash, cloning, orthonormal basis, path join)
+// ---------------------------------------------------------------------------
+
+priv fn mix64(x_in: u64) -> u64 {
+    let x = x_in ^ (x_in >> 30u64)
+    let lo = x & 0xFFFFFFFFu64
+    let hi = x >> 32u64
+    let m1 = ((lo * 2246822519u64) & 0xFFFFFFFFu64) | (((hi * 3266489917u64) & 0xFFFFFFFFu64) << 32u64)
+    let y = m1 ^ (m1 >> 27u64) ^ (hi * 668265263u64)
+    let lo2 = y & 0xFFFFFFFFu64
+    let hi2 = y >> 32u64
+    let m2 = ((lo2 * 374761393u64) & 0xFFFFFFFFu64) | (((hi2 * 2654435761u64) & 0xFFFFFFFFu64) << 32u64)
+    m2 ^ (m2 >> 31u64)
+}
+
+priv fn hash01(seed: u64) -> f64 {
+    let x = mix64(seed)
+    (x & 0xFFFFFFu64).to_f64() / 16777216.0
+}
+
+priv fn fnv_mix(h_in: u64, v: u64) -> u64 {
+    let x = h_in ^ v
+    // Overflow-free 64-bit mixing (safe under Blood checked integer arithmetic)
+    mix64((x << 7u64) | (x >> 57u64))
+}
+
+priv fn fnv_f64(h: u64, v: f64) -> u64 {
+    fnv_mix(h, v.to_bits())
+}
+
+priv fn fnv_str(h_in: u64, s: str) -> u64 {
+    let h = h_in
+    let i: u64 = 0u64
+    while i < s.len() {
+        h = fnv_mix(h, s.byte(i).to_u64())
+        i = i + 1u64
+    }
+    h
+}
+
+priv fn clone_u8_vec(src: Vec<u8>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    for b in src { out.push(b) }
+    out
+}
+
+priv fn clone_mesh_copy(m: blender_blood.mesh.Mesh) -> blender_blood.mesh.Mesh {
+    let out = blender_blood.mesh.Mesh.new(m.source_format.clone())
+    for p in m.positions { out.positions.push(p) }
+    for n in m.normals { out.normals.push(n) }
+    for uv in m.uvs { out.uvs.push(uv) }
+    for idx in m.indices { out.indices.push(idx) }
+    for tm in m.tri_materials { out.tri_materials.push(tm) }
+    for mat in m.materials { out.materials.push(mat.clone_mat()) }
+    for sm in m.submeshes {
+        out.submeshes.push(blender_blood.mesh.SubMesh {
+            name: sm.name.clone(),
+            material_idx: sm.material_idx,
+            tri_start: sm.tri_start,
+            tri_count: sm.tri_count,
+        })
+    }
+    for b in m.bones {
+        out.bones.push(blender_blood.mesh.Bone {
+            name: b.name.clone(),
+            parent: b.parent,
+            translation: b.translation,
+            has_inverse_bind: b.has_inverse_bind,
+        })
+    }
+    for an in m.animations {
+        out.animations.push(blender_blood.mesh.AnimationClip {
+            name: an.name.clone(),
+            channel_count: an.channel_count,
+            duration_sec: an.duration_sec,
+        })
+    }
+    out
+}
+
+priv fn clone_author_scene(s: blender_blood.author.AuthorScene) -> blender_blood.author.AuthorScene {
+    let mats = Vec.with_capacity<blender_blood.author.AuthorMaterial>(s.materials.len())
+    for am in s.materials {
+        mats.push(blender_blood.author.AuthorMaterial {
+            mat: am.mat.clone_mat(),
+            coat_weight: am.coat_weight,
+            coat_roughness: am.coat_roughness,
+            emissive_strength: am.emissive_strength,
+            alpha_mode: am.alpha_mode.clone(),
+            double_sided: am.double_sided,
+            texture_file: am.texture_file.clone(),
+            png_bytes: clone_u8_vec(am.png_bytes),
+            tex_width: am.tex_width,
+            tex_height: am.tex_height,
+        })
+    }
+    let bones = Vec.with_capacity<blender_blood.author.AuthorBone>(s.bones.len())
+    for b in s.bones {
+        bones.push(blender_blood.author.AuthorBone {
+            name: b.name.clone(),
+            parent: b.parent,
+            translation: b.translation,
+            rotation: b.rotation,
+            scale: b.scale,
+            has_inverse_bind: b.has_inverse_bind,
+            inverse_bind: blender_blood.math3d.Mat4 { m: b.inverse_bind.m },
+        })
+    }
+    let objs = Vec.with_capacity<blender_blood.author.AuthorObject>(s.objects.len())
+    for o in s.objects {
+        let joints = Vec.with_capacity<[u16; 4]>(o.joints.len())
+        for j in o.joints { joints.push(j) }
+        let weights = Vec.with_capacity<[f64; 4]>(o.weights.len())
+        for w in o.weights { weights.push(w) }
+        let fsm = Vec.with_capacity<bool>(o.face_smooth.len())
+        for f in o.face_smooth { fsm.push(f) }
+        let mods = Vec.with_capacity<blender_blood.modifiers.ModifierSpec>(o.modifiers.len())
+        for md in o.modifiers { mods.push(md) }
+        objs.push(blender_blood.author.AuthorObject {
+            name: o.name.clone(),
+            parent_name: o.parent_name.clone(),
+            parent_bone: o.parent_bone.clone(),
+            translation: o.translation,
+            rotation: o.rotation,
+            scale: o.scale,
+            mesh: clone_mesh_copy(o.mesh),
+            face_smooth: fsm,
+            modifiers: mods,
+            has_skin: o.has_skin,
+            joints,
+            weights,
+        })
+    }
+    let poses = Vec.with_capacity<blender_blood.author.PoseDelta>(s.poses.len())
+    for p in s.poses {
+        poses.push(blender_blood.author.PoseDelta {
+            target: p.target.clone(),
+            has_translation: p.has_translation,
+            translation: p.translation,
+            has_rotation: p.has_rotation,
+            rotation: p.rotation,
+            has_scale: p.has_scale,
+            scale: p.scale,
+        })
+    }
+    let anims = Vec.with_capacity<blender_blood.author.AuthorAnimation>(s.animations.len())
+    for a in s.animations {
+        let chs = Vec.with_capacity<blender_blood.author.AnimChannel>(a.channels.len())
+        for c in a.channels {
+            let pks = Vec.with_capacity<blender_blood.author.AnimVec3Key>(c.pos_keys.len())
+            for k in c.pos_keys { pks.push(k) }
+            let rks = Vec.with_capacity<blender_blood.author.AnimQuatKey>(c.rot_keys.len())
+            for k in c.rot_keys { rks.push(k) }
+            let sks = Vec.with_capacity<blender_blood.author.AnimVec3Key>(c.scale_keys.len())
+            for k in c.scale_keys { sks.push(k) }
+            chs.push(blender_blood.author.AnimChannel {
+                bone: c.bone.clone(),
+                pos_keys: pks,
+                rot_keys: rks,
+                scale_keys: sks,
+            })
+        }
+        anims.push(blender_blood.author.AuthorAnimation {
+            name: a.name.clone(),
+            fps: a.fps,
+            channels: chs,
+        })
+    }
+    blender_blood.author.AuthorScene {
+        name: s.name.clone(),
+        frame_start: s.frame_start,
+        frame_end: s.frame_end,
+        materials: mats,
+        bones,
+        objects: objs,
+        poses,
+        animations: anims,
+    }
+}
+
+priv fn make_basis(dir_in: blender_blood.math3d.Vec3) -> (blender_blood.math3d.Vec3, blender_blood.math3d.Vec3, blender_blood.math3d.Vec3) {
+    let d = if dir_in.length_sq() > 1.0e-12 { dir_in.normalize() } else { blender_blood.math3d.Vec3.new(0.0, 0.0, -1.0) }
+    let ref_up = if std.f64.abs(d.y) > 0.92 {
+        blender_blood.math3d.Vec3.new(0.0, 0.0, 1.0)
+    } else {
+        blender_blood.math3d.VEC3_Y
+    }
+    let u = d.cross(ref_up).normalize()
+    let v = u.cross(d).normalize()
+    (d, u, v)
+}
+
+priv fn dir_from_path(p: str) -> str {
+    let last_sep: i64 = -1i64
+    let i: u64 = 0u64
+    while i < p.len() {
+        let b = p.byte(i)
+        if b == 47u8 || b == 92u8 { last_sep = i.to_i64() }
+        i = i + 1u64
+    }
+    if last_sep < 0i64 { return "." }
+    if last_sep == 0i64 { return "/" }
+    let end = last_sep.to_u64()
+    let out = std.bytes.Bytes.with_capacity(end)
+    let j: u64 = 0u64
+    while j < end {
+        out.push_byte(p.byte(j))
+        j = j + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "." }
+}
+
+priv fn resolve_rel_path(base_dir: str, raw: str) -> str {
+    if raw.is_empty() || raw.starts_with("/") || base_dir.is_empty() || base_dir == "." {
+        return raw.clone()
+    }
+    std.path.join(base_dir, raw)
+}
+
+priv fn name_in_list(list: Vec<str>, name: str) -> bool {
+    for s in list {
+        if s == name { return true }
+    }
+    false
+}
+
+priv fn pad4(n: u64) -> str {
+    if n < 10u64 { return "000$n" }
+    if n < 100u64 { return "00$n" }
+    if n < 1000u64 { return "0$n" }
+    "$n"
+}
+
+priv fn rotate_vec_around_axis(v: blender_blood.math3d.Vec3, axis_in: blender_blood.math3d.Vec3, angle_rad: f64) -> blender_blood.math3d.Vec3 {
+    let k = axis_in.normalize()
+    let c = std.f64.cos(angle_rad)
+    let s = std.f64.sin(angle_rad)
+    // Rodrigues' rotation formula
+    v.scale(c).add(k.cross(v).scale(s)).add(k.scale(k.dot(v) * (1.0 - c)))
+}
+
+// ---------------------------------------------------------------------------
+// JSON Parsing Helpers (strictly reusing std.json.Cursor)
+// ---------------------------------------------------------------------------
+
+priv fn opt_f64_field(cur: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    try { cur.f64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn opt_i64_field(cur: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    try { cur.i64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn opt_bool_field(cur: std.json.Cursor, key: str, fallback: bool) -> bool {
+    try { cur.bool_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn opt_str_field(cur: std.json.Cursor, key: str, fallback: str) -> str {
+    blender_blood.author.str_field_or(cur, key, fallback)
+}
+
+priv fn read_f64_vec(mut c: std.json.Cursor) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    while true {
+        let elem = try { c.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(ec) = elem else { break }
+        let v_opt: Option<f64> = try { Option.Some(ec.as_f64()?) } catch { std.json.Bad { .. } => Option.None }
+        if v_opt is .Some(v) {
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn read_str_list_field(cur: std.json.Cursor, key: str) -> (bool, Vec<str>) {
+    let out = Vec.new<str>()
+    let f_opt: Option<std.json.Cursor> = try { cur.opt_field(key)? } catch { std.json.Bad { .. } => Option.None }
+    let .Some(fc_in) = f_opt else { return (false, out) }
+    let fc = fc_in
+    while true {
+        let elem = try { fc.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(ec) = elem else { break }
+        let s_opt: Option<str> = try { Option.Some(ec.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+        if s_opt is .Some(s) {
+            out.push(s)
+        }
+    }
+    (true, out)
+}
+
+priv fn read_vec3_field(cur: std.json.Cursor, key: str, fallback: blender_blood.math3d.Vec3) -> blender_blood.math3d.Vec3 {
+    let f_opt: Option<std.json.Cursor> = try { cur.opt_field(key)? } catch { std.json.Bad { .. } => Option.None }
+    let .Some(fc_in) = f_opt else { return fallback }
+    let fc = fc_in
+    let vals = read_f64_vec(mut fc)
+    if vals.len() >= 3u64 {
+        return blender_blood.math3d.Vec3.new(vals[0u64], vals[1u64], vals[2u64])
+    }
+    if vals.len() == 1u64 {
+        return blender_blood.math3d.Vec3.new(vals[0u64], vals[0u64], vals[0u64])
+    }
+    // Check scalar shorthand e.g. "scale": 2.0
+    let sc_opt: Option<f64> = try { Option.Some(fc_in.as_f64()?) } catch { std.json.Bad { .. } => Option.None }
+    if sc_opt is .Some(s) {
+        return blender_blood.math3d.Vec3.new(s, s, s)
+    }
+    fallback
+}
+
+priv fn read_vec4_field(cur: std.json.Cursor, key: str, fallback: [f64; 4]) -> [f64; 4] {
+    let f_opt: Option<std.json.Cursor> = try { cur.opt_field(key)? } catch { std.json.Bad { .. } => Option.None }
+    let .Some(fc_in) = f_opt else { return fallback }
+    let fc = fc_in
+    let vals = read_f64_vec(mut fc)
+    if vals.len() >= 3u64 {
+        let a = if vals.len() >= 4u64 { vals[3u64] } else { 1.0 }
+        return [vals[0u64], vals[1u64], vals[2u64], a]
+    }
+    fallback
+}
+
+priv fn read_rgb_u8_field(cur: std.json.Cursor, key: str, fallback: [u8; 3]) -> [u8; 3] {
+    let f_opt: Option<std.json.Cursor> = try { cur.opt_field(key)? } catch { std.json.Bad { .. } => Option.None }
+    let .Some(fc_in) = f_opt else { return fallback }
+    let s_opt: Option<str> = try { Option.Some(fc_in.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+    if s_opt is .Some(hex) {
+        if blender_blood.render.parse_hex_rgb(hex) is .Some(rgb) {
+            return rgb
+        }
+    }
+    let fc = fc_in
+    let vals = read_f64_vec(mut fc)
+    if vals.len() >= 3u64 {
+        let scale = if vals[0u64] <= 1.0 && vals[1u64] <= 1.0 && vals[2u64] <= 1.0 { 255.0 } else { 1.0 }
+        return [
+            blender_blood.math3d.clamp_f64(vals[0u64] * scale, 0.0, 255.0).to_u8(),
+            blender_blood.math3d.clamp_f64(vals[1u64] * scale, 0.0, 255.0).to_u8(),
+            blender_blood.math3d.clamp_f64(vals[2u64] * scale, 0.0, 255.0).to_u8(),
+        ]
+    }
+    fallback
+}
+
+priv fn read_float_keys(cur: std.json.Cursor, key: str, fps: u32) -> Vec<FloatKey> {
+    let out = Vec.new<FloatKey>()
+    let f_opt: Option<std.json.Cursor> = try { cur.opt_field(key)? } catch { std.json.Bad { .. } => Option.None }
+    let .Some(kc_in) = f_opt else { return out }
+    let kc = kc_in
+    while true {
+        let elem = try { kc.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(ec_in) = elem else { break }
+        // Try object form: { "frame": 0, "value": 1.0, "interp": "ease" }
+        let obj_val_opt: Option<std.json.Cursor> = try { ec_in.opt_field("value")? } catch { std.json.Bad { .. } => Option.None }
+        if obj_val_opt.is_some() {
+            let fr = opt_f64_field(ec_in, "frame", -1.0)
+            if fr < 0.0 {
+                let ts = opt_f64_field(ec_in, "time_s", 0.0)
+                fr = ts * fps.to_f64()
+            }
+            let val = opt_f64_field(ec_in, "value", 0.0)
+            let im = parse_interp(opt_str_field(ec_in, "interp", "linear"))
+            out.push(FloatKey { frame: fr, value: val, interp: im })
+            continue
+        }
+        // Try array shorthand: [frame, value] or [frame, value, "ease"]
+        let ec = ec_in
+        let e0: Option<std.json.Cursor> = try { ec.next_elem()? } catch { std.json.Bad { .. } => Option.None }
+        let e1: Option<std.json.Cursor> = try { ec.next_elem()? } catch { std.json.Bad { .. } => Option.None }
+        let e2: Option<std.json.Cursor> = try { ec.next_elem()? } catch { std.json.Bad { .. } => Option.None }
+        if e0 is .Some(c0) && e1 is .Some(c1) {
+            let fr_opt: Option<f64> = try { Option.Some(c0.as_f64()?) } catch { std.json.Bad { .. } => Option.None }
+            let val_opt: Option<f64> = try { Option.Some(c1.as_f64()?) } catch { std.json.Bad { .. } => Option.None }
+            if fr_opt is .Some(fr) && val_opt is .Some(val) {
+                let im = Interp.Linear
+                if e2 is .Some(c2) {
+                    let s_opt: Option<str> = try { Option.Some(c2.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+                    if s_opt is .Some(ms) { im = parse_interp(ms) }
+                }
+                out.push(FloatKey { frame: fr, value: val, interp: im })
+            }
+        }
+    }
+    sort_float_keys(mut out)
+    out
+}
+
+priv fn read_vec3_keys(cur: std.json.Cursor, key: str, fps: u32) -> Vec<Vec3Key> {
+    let out = Vec.new<Vec3Key>()
+    let f_opt: Option<std.json.Cursor> = try { cur.opt_field(key)? } catch { std.json.Bad { .. } => Option.None }
+    let .Some(kc_in) = f_opt else { return out }
+    let kc = kc_in
+    while true {
+        let elem = try { kc.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(ec_in) = elem else { break }
+        // Try object form: { "frame": 0, "value": [x,y,z], "interp": "ease" }
+        let obj_val_opt: Option<std.json.Cursor> = try { ec_in.opt_field("value")? } catch { std.json.Bad { .. } => Option.None }
+        if obj_val_opt.is_some() {
+            let fr = opt_f64_field(ec_in, "frame", -1.0)
+            if fr < 0.0 {
+                let ts = opt_f64_field(ec_in, "time_s", 0.0)
+                fr = ts * fps.to_f64()
+            }
+            let val = read_vec3_field(ec_in, "value", blender_blood.math3d.VEC3_ZERO)
+            let im = parse_interp(opt_str_field(ec_in, "interp", "linear"))
+            out.push(Vec3Key { frame: fr, value: val, interp: im })
+            continue
+        }
+        // Try array shorthand: [frame, x, y, z] or [frame, x, y, z, "ease"]
+        let ec = ec_in
+        let e0: Option<std.json.Cursor> = try { ec.next_elem()? } catch { std.json.Bad { .. } => Option.None }
+        let e1: Option<std.json.Cursor> = try { ec.next_elem()? } catch { std.json.Bad { .. } => Option.None }
+        let e2: Option<std.json.Cursor> = try { ec.next_elem()? } catch { std.json.Bad { .. } => Option.None }
+        let e3: Option<std.json.Cursor> = try { ec.next_elem()? } catch { std.json.Bad { .. } => Option.None }
+        let e4: Option<std.json.Cursor> = try { ec.next_elem()? } catch { std.json.Bad { .. } => Option.None }
+        if e0 is .Some(c0) && e1 is .Some(c1) && e2 is .Some(c2) && e3 is .Some(c3) {
+            let fr_opt: Option<f64> = try { Option.Some(c0.as_f64()?) } catch { std.json.Bad { .. } => Option.None }
+            let x_opt: Option<f64> = try { Option.Some(c1.as_f64()?) } catch { std.json.Bad { .. } => Option.None }
+            let y_opt: Option<f64> = try { Option.Some(c2.as_f64()?) } catch { std.json.Bad { .. } => Option.None }
+            let z_opt: Option<f64> = try { Option.Some(c3.as_f64()?) } catch { std.json.Bad { .. } => Option.None }
+            if fr_opt is .Some(fr) && x_opt is .Some(x) && y_opt is .Some(y) && z_opt is .Some(z) {
+                let im = Interp.Linear
+                if e4 is .Some(c4) {
+                    let s_opt: Option<str> = try { Option.Some(c4.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+                    if s_opt is .Some(ms) { im = parse_interp(ms) }
+                }
+                out.push(Vec3Key { frame: fr, value: blender_blood.math3d.Vec3.new(x, y, z), interp: im })
+            }
+        }
+    }
+    sort_vec3_keys(mut out)
+    out
+}
+
+priv fn read_bool_keys(cur: std.json.Cursor, key: str, fps: u32) -> Vec<BoolKey> {
+    let out = Vec.new<BoolKey>()
+    let f_opt: Option<std.json.Cursor> = try { cur.opt_field(key)? } catch { std.json.Bad { .. } => Option.None }
+    let .Some(kc_in) = f_opt else { return out }
+    let kc = kc_in
+    while true {
+        let elem = try { kc.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(ec_in) = elem else { break }
+        let obj_val_opt: Option<std.json.Cursor> = try { ec_in.opt_field("value")? } catch { std.json.Bad { .. } => Option.None }
+        if obj_val_opt.is_some() {
+            let fr = opt_f64_field(ec_in, "frame", -1.0)
+            if fr < 0.0 {
+                fr = opt_f64_field(ec_in, "time_s", 0.0) * fps.to_f64()
+            }
+            let val = opt_bool_field(ec_in, "value", true)
+            out.push(BoolKey { frame: fr, value: val })
+            continue
+        }
+        let ec = ec_in
+        let e0: Option<std.json.Cursor> = try { ec.next_elem()? } catch { std.json.Bad { .. } => Option.None }
+        let e1: Option<std.json.Cursor> = try { ec.next_elem()? } catch { std.json.Bad { .. } => Option.None }
+        if e0 is .Some(c0) && e1 is .Some(c1) {
+            let fr_opt: Option<f64> = try { Option.Some(c0.as_f64()?) } catch { std.json.Bad { .. } => Option.None }
+            let val_opt: Option<bool> = try { Option.Some(c1.as_bool()?) } catch { std.json.Bad { .. } => Option.None }
+            if fr_opt is .Some(fr) && val_opt is .Some(val) {
+                out.push(BoolKey { frame: fr, value: val })
+            }
+        }
+    }
+    sort_bool_keys(mut out)
+    out
+}
+
+priv fn read_str_keys(cur: std.json.Cursor, key: str, fps: u32) -> Vec<StrKey> {
+    let out = Vec.new<StrKey>()
+    let f_opt: Option<std.json.Cursor> = try { cur.opt_field(key)? } catch { std.json.Bad { .. } => Option.None }
+    let .Some(kc_in) = f_opt else { return out }
+    let kc = kc_in
+    while true {
+        let elem = try { kc.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(ec_in) = elem else { break }
+        let obj_val_opt: Option<std.json.Cursor> = try { ec_in.opt_field("value")? } catch { std.json.Bad { .. } => Option.None }
+        if obj_val_opt.is_some() {
+            let fr = opt_f64_field(ec_in, "frame", -1.0)
+            if fr < 0.0 {
+                fr = opt_f64_field(ec_in, "time_s", 0.0) * fps.to_f64()
+            }
+            let val = opt_str_field(ec_in, "value", "")
+            out.push(StrKey { frame: fr, value: val })
+            continue
+        }
+        let ec = ec_in
+        let e0: Option<std.json.Cursor> = try { ec.next_elem()? } catch { std.json.Bad { .. } => Option.None }
+        let e1: Option<std.json.Cursor> = try { ec.next_elem()? } catch { std.json.Bad { .. } => Option.None }
+        if e0 is .Some(c0) && e1 is .Some(c1) {
+            let fr_opt: Option<f64> = try { Option.Some(c0.as_f64()?) } catch { std.json.Bad { .. } => Option.None }
+            let val_opt: Option<str> = try { Option.Some(c1.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+            if fr_opt is .Some(fr) && val_opt is .Some(val) {
+                out.push(StrKey { frame: fr, value: val })
+            }
+        }
+    }
+    sort_str_keys(mut out)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Inline Author Scene Raw-JSON Slice Extractor
+// ---------------------------------------------------------------------------
+// Scans top-level `"assets": [ ... ]` to extract raw JSON object bytes for each
+// asset element's `"scene": { ... }` field so we reuse author.parse_scene_json directly.
+
+priv fn skip_ws(data: [u8], start: u64) -> u64 {
+    let i = start
+    let n = data.len()
+    while i < n {
+        let b = data[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn skip_json_string(data: [u8], start: u64) -> (u64, str) {
+    let n = data.len()
+    if start >= n || data[start] != 34u8 {
+        return (start, "")
+    }
+    let out = std.bytes.Bytes.new()
+    let i = start + 1u64
+    while i < n {
+        let b = data[i]
+        if b == 92u8 && i + 1u64 < n {
+            out.push_byte(data[i + 1u64])
+            i = i + 2u64
+            continue
+        }
+        if b == 34u8 {
+            let s = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+            return (i + 1u64, s)
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    (n, "")
+}
+
+priv fn skip_json_value(data: [u8], start: u64) -> u64 {
+    let n = data.len()
+    let i = skip_ws(data, start)
+    if i >= n { return n }
+    let b = data[i]
+    if b == 34u8 {
+        let (next, _) = skip_json_string(data, i)
+        return next
+    }
+    if b == 123u8 || b == 91u8 {
+        let depth: i64 = 0i64
+        let in_str = false
+        let j = i
+        while j < n {
+            let c = data[j]
+            if in_str {
+                if c == 92u8 && j + 1u64 < n {
+                    j = j + 2u64
+                    continue
+                }
+                if c == 34u8 { in_str = false }
+            } else {
+                if c == 34u8 {
+                    in_str = true
+                } else if c == 123u8 || c == 91u8 {
+                    depth = depth + 1i64
+                } else if c == 125u8 || c == 93u8 {
+                    depth = depth - 1i64
+                    if depth == 0i64 {
+                        return j + 1u64
+                    }
+                }
+            }
+            j = j + 1u64
+        }
+        return n
+    }
+    while i < n {
+        let c = data[i]
+        if c == 44u8 || c == 125u8 || c == 93u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            break
+        }
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn slice_bytes(data: [u8], start: u64, end: u64) -> Vec<u8> {
+    let hi = if end > data.len() { data.len() } else { end }
+    if start >= hi { return Vec.new<u8>() }
+    let out = Vec.with_capacity<u8>(hi - start)
+    let i = start
+    while i < hi {
+        out.push(data[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn extract_inline_asset_scenes(data: [u8]) -> Vec<Vec<u8>> {
+    let scenes = Vec.new<Vec<u8>>()
+    let n = data.len()
+    let i = skip_ws(data, 0u64)
+    if i >= n || data[i] != 123u8 { return scenes }
+    i = i + 1u64
+    while i < n {
+        i = skip_ws(data, i)
+        if i >= n || data[i] == 125u8 { break }
+        if data[i] == 44u8 { i = i + 1u64; continue }
+        if data[i] != 34u8 { break }
+        let (after_k, key) = skip_json_string(data, i)
+        i = skip_ws(data, after_k)
+        if i < n && data[i] == 58u8 { i = i + 1u64 }
+        i = skip_ws(data, i)
+        if key == "assets" && i < n && data[i] == 91u8 {
+            i = i + 1u64
+            while i < n {
+                i = skip_ws(data, i)
+                if i >= n || data[i] == 93u8 { break }
+                if data[i] == 44u8 { i = i + 1u64; continue }
+                if data[i] != 123u8 {
+                    i = skip_json_value(data, i)
+                    scenes.push(Vec.new<u8>())
+                    continue
+                }
+                let obj_end = skip_json_value(data, i)
+                let scene_slice = Vec.new<u8>()
+                let j = i + 1u64
+                while j < obj_end {
+                    j = skip_ws(data, j)
+                    if j >= obj_end || data[j] == 125u8 { break }
+                    if data[j] == 44u8 { j = j + 1u64; continue }
+                    if data[j] != 34u8 { break }
+                    let (ak, fk) = skip_json_string(data, j)
+                    j = skip_ws(data, ak)
+                    if j < obj_end && data[j] == 58u8 { j = j + 1u64 }
+                    j = skip_ws(data, j)
+                    let vend = skip_json_value(data, j)
+                    if fk == "scene" && j < obj_end && data[j] == 123u8 {
+                        scene_slice = slice_bytes(data, j, vend)
+                    }
+                    j = vend
+                }
+                scenes.push(scene_slice)
+                i = obj_end
+            }
+            return scenes
+        }
+        i = skip_json_value(data, i)
+    }
+    scenes
+}
+
+// ---------------------------------------------------------------------------
+// Film JSON Parser
+// ---------------------------------------------------------------------------
+
+pub fn parse_light_kind(raw: str) -> FilmLightKind {
+    let low = blender_blood.cli.to_ascii_lower(raw.trim())
+    if low == "point" { return FilmLightKind.Point }
+    if low == "spot" || low == "spotlight" { return FilmLightKind.Spot }
+    if low == "bulb_grid" || low == "marquee" || low == "bulbgrid" { return FilmLightKind.BulbGrid }
+    FilmLightKind.Area
+}
+
+pub fn parse_film_json(data: [u8]) -> FilmSpec fails { std.Malformed } {
+    if data.is_empty() { fail std.Malformed { at: 0u64 } }
+    let root = std.json.Cursor.new(data)
+    let inline_scenes = extract_inline_asset_scenes(data)
+
+    let name = opt_str_field(root, "name", "Film")
+    let fps_i = opt_i64_field(root, "fps", 30i64)
+    let fps: u32 = if fps_i < 1i64 { 30u32 } else { fps_i.to_u32() }
+    let w_i = opt_i64_field(root, "width", 540i64)
+    let width: u32 = if w_i < 16i64 { 540u32 } else { w_i.to_u32() }
+    let h_i = opt_i64_field(root, "height", 960i64)
+    let height: u32 = if h_i < 16i64 { 960u32 } else { h_i.to_u32() }
+    let s_i = opt_i64_field(root, "samples", 8i64)
+    let samples: u32 = if s_i < 1i64 { 1u32 } else { s_i.to_u32() }
+    let b_i = opt_i64_field(root, "bounces", 3i64)
+    let bounces: u32 = if b_i < 1i64 { 1u32 } else { b_i.to_u32() }
+    let audio = opt_str_field(root, "audio", "")
+    let env_preset = opt_str_field(root, "env_preset", "studio")
+    let env_strength = opt_f64_field(root, "env_strength", 0.45)
+    let env_rot_deg = opt_f64_field(root, "env_rot_deg", 0.0)
+    let hdri = opt_str_field(root, "hdri", "")
+    let enable_floor = opt_bool_field(root, "enable_floor", true)
+    let floor_y_opt: Option<f64> = try { root.opt_f64("floor_y")? } catch { std.json.Bad { .. } => Option.None }
+    let auto_floor = floor_y_opt.is_none()
+    let floor_y = floor_y_opt ?? 0.0
+    let floor_roughness = opt_f64_field(root, "floor_roughness", 0.28)
+    let floor_reflect = opt_f64_field(root, "floor_reflect", 0.25)
+    let bg_top = read_rgb_u8_field(root, "bg_top", [22u8, 28u8, 40u8])
+    let bg_bot = read_rgb_u8_field(root, "bg_bot", [8u8, 11u8, 18u8])
+
+    // Assets
+    let assets = Vec.new<FilmAsset>()
+    let a_opt: Option<std.json.Cursor> = try { root.opt_field("assets")? } catch { std.json.Bad { .. } => Option.None }
+    if a_opt is .Some(ac_in) {
+        let ac = ac_in
+        let ai: u64 = 0u64
+        while true {
+            let elem = try { ac.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(ao) = elem else { break }
+            let aname = opt_str_field(ao, "name", "asset_$ai")
+            let apath = opt_str_field(ao, "path", "")
+            let akind = opt_str_field(ao, "kind", "")
+            let asize = read_vec3_field(ao, "size", blender_blood.math3d.VEC3_ONE)
+            let arad = opt_f64_field(ao, "radius", 0.5)
+            let ah = opt_f64_field(ao, "height", 1.0)
+            let acol = read_vec4_field(ao, "color", [0.8, 0.82, 0.86, 1.0])
+            let amet = opt_f64_field(ao, "metallic", 0.1)
+            let argh = opt_f64_field(ao, "roughness", 0.42)
+            let aem_v = read_vec3_field(ao, "emissive", blender_blood.math3d.VEC3_ZERO)
+            let islice = if ai < inline_scenes.len() { clone_u8_vec(inline_scenes[ai]) } else { Vec.new<u8>() }
+            assets.push(FilmAsset {
+                name: aname,
+                path: apath,
+                kind: akind,
+                size: asize,
+                radius: arad,
+                height: ah,
+                color: acol,
+                metallic: amet,
+                roughness: argh,
+                emissive: [aem_v.x, aem_v.y, aem_v.z],
+                inline_scene_json: islice,
+            })
+            ai = ai + 1u64
+        }
+    }
+
+    // Instances
+    let instances = Vec.new<FilmInstance>()
+    let i_opt: Option<std.json.Cursor> = try { root.opt_field("instances")? } catch { std.json.Bad { .. } => Option.None }
+    if i_opt is .Some(ic_in) {
+        let ic = ic_in
+        let ii: u64 = 0u64
+        while true {
+            let elem = try { ic.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(io) = elem else { break }
+            let iname = opt_str_field(io, "name", "inst_$ii")
+            let iasset = opt_str_field(io, "asset", "")
+            let pos = read_vec3_field(io, "pos", blender_blood.math3d.VEC3_ZERO)
+            let pos_keys = read_vec3_keys(io, "pos_keys", fps)
+            let rot_deg = read_vec3_field(io, "rot_deg", blender_blood.math3d.VEC3_ZERO)
+            let rot_keys = read_vec3_keys(io, "rot_keys", fps)
+            let scale = read_vec3_field(io, "scale", blender_blood.math3d.VEC3_ONE)
+            let scale_keys = read_vec3_keys(io, "scale_keys", fps)
+            let visible = opt_bool_field(io, "visible", true)
+            let visible_keys = read_bool_keys(io, "visible_keys", fps)
+            let em_s = opt_f64_field(io, "emissive_scale", 1.0)
+            let em_keys = read_float_keys(io, "emissive_scale_keys", fps)
+            let aclip = opt_str_field(io, "anim_clip", "")
+            let aclip_keys = read_str_keys(io, "anim_clip_keys", fps)
+            let af_opt: Option<f64> = try { io.opt_f64("anim_frame")? } catch { std.json.Bad { .. } => Option.None }
+            let aframe_keys = read_float_keys(io, "anim_frame_keys", fps)
+
+            let btracks = Vec.new<BoneTrack>()
+            let bt_opt: Option<std.json.Cursor> = try { io.opt_field("bone_tracks")? } catch { std.json.Bad { .. } => Option.None }
+            if bt_opt is .Some(btc_in) {
+                let btc = btc_in
+                while true {
+                    let be = try { btc.next_elem()? } catch { std.json.Bad { .. } => break }
+                    let .Some(bo) = be else { break }
+                    let bname = opt_str_field(bo, "bone", "")
+                    if bname.is_empty() { continue }
+                    let bp_opt: Option<std.json.Cursor> = try { bo.opt_field("pos")? } catch { std.json.Bad { .. } => Option.None }
+                    let br_opt: Option<std.json.Cursor> = try { bo.opt_field("rot_deg")? } catch { std.json.Bad { .. } => Option.None }
+                    btracks.push(BoneTrack {
+                        bone: bname,
+                        pos: read_vec3_field(bo, "pos", blender_blood.math3d.VEC3_ZERO),
+                        has_pos: bp_opt.is_some(),
+                        pos_keys: read_vec3_keys(bo, "pos_keys", fps),
+                        rot_deg: read_vec3_field(bo, "rot_deg", blender_blood.math3d.VEC3_ZERO),
+                        has_rot: br_opt.is_some(),
+                        rot_keys: read_vec3_keys(bo, "rot_keys", fps),
+                    })
+                }
+            }
+
+            instances.push(FilmInstance {
+                name: iname,
+                asset: iasset,
+                pos,
+                pos_keys,
+                rot_deg,
+                rot_keys,
+                scale,
+                scale_keys,
+                visible,
+                visible_keys,
+                emissive_scale: em_s,
+                emissive_scale_keys: em_keys,
+                anim_clip: aclip,
+                anim_clip_keys: aclip_keys,
+                anim_frame_keys: aframe_keys,
+                has_anim_frame: af_opt.is_some(),
+                anim_frame: af_opt ?? 0.0,
+                bone_tracks: btracks,
+            })
+            ii = ii + 1u64
+        }
+    }
+
+    // Lights
+    let lights = Vec.new<FilmLight>()
+    let l_opt: Option<std.json.Cursor> = try { root.opt_field("lights")? } catch { std.json.Bad { .. } => Option.None }
+    if l_opt is .Some(lc_in) {
+        let lc = lc_in
+        let li: u64 = 0u64
+        while true {
+            let elem = try { lc.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(lo) = elem else { break }
+            let lname = opt_str_field(lo, "name", "light_$li")
+            let lkind = parse_light_kind(opt_str_field(lo, "type", opt_str_field(lo, "kind", "area")))
+            let rows_i = opt_i64_field(lo, "rows", 5i64)
+            let cols_i = opt_i64_field(lo, "cols", 7i64)
+            lights.push(FilmLight {
+                name: lname,
+                kind: lkind,
+                pos: read_vec3_field(lo, "pos", blender_blood.math3d.Vec3.new(2.0, 4.0, 3.0)),
+                pos_keys: read_vec3_keys(lo, "pos_keys", fps),
+                target: read_vec3_field(lo, "target", blender_blood.math3d.VEC3_ZERO),
+                target_keys: read_vec3_keys(lo, "target_keys", fps),
+                color: read_vec3_field(lo, "color", blender_blood.math3d.VEC3_ONE),
+                color_keys: read_vec3_keys(lo, "color_keys", fps),
+                intensity: opt_f64_field(lo, "intensity", 4.0),
+                intensity_keys: read_float_keys(lo, "intensity_keys", fps),
+                width: opt_f64_field(lo, "width", 2.0),
+                height: opt_f64_field(lo, "height", 2.0),
+                radius: opt_f64_field(lo, "radius", 0.15),
+                cone_deg: opt_f64_field(lo, "cone_deg", 40.0),
+                spot_softness: opt_f64_field(lo, "spot_softness", 0.25),
+                haze: opt_f64_field(lo, "haze", 0.0),
+                rows: if rows_i < 1i64 { 1u32 } else { rows_i.to_u32() },
+                cols: if cols_i < 1i64 { 1u32 } else { cols_i.to_u32() },
+                bulb_radius: opt_f64_field(lo, "bulb_radius", 0.06),
+                ignition: opt_f64_field(lo, "ignition", 1.0),
+                ignition_keys: read_float_keys(lo, "ignition_keys", fps),
+                flicker: opt_f64_field(lo, "flicker", 0.0),
+                flicker_keys: read_float_keys(lo, "flicker_keys", fps),
+                pattern: opt_str_field(lo, "pattern", "row_sweep"),
+            })
+            li = li + 1u64
+        }
+    }
+
+    // Shots (EDL timeline)
+    let shots = Vec.new<FilmShot>()
+    let s_opt: Option<std.json.Cursor> = try { root.opt_field("shots")? } catch { std.json.Bad { .. } => Option.None }
+    if s_opt is .Some(sc_in) {
+        let sc = sc_in
+        let si: u64 = 0u64
+        let cursor_frame: u64 = 0u64
+        while true {
+            let elem = try { sc.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(so) = elem else { break }
+            let sid = opt_str_field(so, "id", "shot_$si")
+            let sf_opt: Option<f64> = try { so.opt_f64("start_frame")? } catch { std.json.Bad { .. } => Option.None }
+            let ef_opt: Option<f64> = try { so.opt_f64("end_frame")? } catch { std.json.Bad { .. } => Option.None }
+            let ss_opt: Option<f64> = try { so.opt_f64("start_s")? } catch { std.json.Bad { .. } => Option.None }
+            let es_opt: Option<f64> = try { so.opt_f64("end_s")? } catch { std.json.Bad { .. } => Option.None }
+
+            let start_frame: u64 = if sf_opt is .Some(sf) {
+                if sf < 0.0 { 0u64 } else { std.f64.floor(sf + 0.5).to_u64() }
+            } else if ss_opt is .Some(ss) {
+                if ss < 0.0 { 0u64 } else { std.f64.floor(ss * fps.to_f64() + 0.5).to_u64() }
+            } else {
+                cursor_frame
+            }
+            let end_frame: u64 = if ef_opt is .Some(ef) {
+                if ef < 0.0 { start_frame + 1u64 } else { std.f64.floor(ef + 0.5).to_u64() }
+            } else if es_opt is .Some(es) {
+                if es < 0.0 { start_frame + 1u64 } else { std.f64.floor(es * fps.to_f64() + 0.5).to_u64() }
+            } else {
+                start_frame + fps.to_u64()
+            }
+            if end_frame <= start_frame {
+                end_frame = start_frame + 1u64
+            }
+            cursor_frame = end_frame
+
+            let cam_obj_opt: Option<std.json.Cursor> = try { so.opt_field("camera")? } catch { std.json.Bad { .. } => Option.None }
+            let cam_cur = cam_obj_opt ?? so
+            let lens_opt: Option<f64> = try { cam_cur.opt_f64("lens_mm")? } catch { std.json.Bad { .. } => Option.None }
+            let lens_keys = read_float_keys(cam_cur, "lens_keys", fps)
+            let fov_val = opt_f64_field(cam_cur, "fov_deg", 38.0)
+            let fov_keys = read_float_keys(cam_cur, "fov_keys", fps)
+            let use_lens = lens_opt.is_some() || !lens_keys.is_empty()
+            let cam = FilmCamera {
+                eye: read_vec3_field(cam_cur, "eye", blender_blood.math3d.Vec3.new(0.0, 2.0, 6.0)),
+                eye_keys: read_vec3_keys(cam_cur, "eye_keys", fps),
+                target: read_vec3_field(cam_cur, "target", blender_blood.math3d.Vec3.new(0.0, 1.0, 0.0)),
+                target_keys: read_vec3_keys(cam_cur, "target_keys", fps),
+                fov_deg: fov_val,
+                fov_keys,
+                use_lens,
+                lens_mm: lens_opt ?? 35.0,
+                lens_keys,
+                roll_deg: opt_f64_field(cam_cur, "roll_deg", 0.0),
+                roll_keys: read_float_keys(cam_cur, "roll_keys", fps),
+                shake: opt_f64_field(cam_cur, "shake", 0.0),
+                shake_keys: read_float_keys(cam_cur, "shake_keys", fps),
+                shake_freq: opt_f64_field(cam_cur, "shake_freq", 12.0),
+            }
+
+            let (has_ai, active_inst) = read_str_list_field(so, "active_instances")
+            let (has_al, active_lgt) = read_str_list_field(so, "active_lights")
+
+            let fx = PostFx.default()
+            let fx_opt: Option<std.json.Cursor> = try { so.opt_field("post_fx")? } catch { std.json.Bad { .. } => Option.None }
+            if fx_opt is .Some(fo) {
+                fx.exposure = opt_f64_field(fo, "exposure", 0.0)
+                fx.exposure_keys = read_float_keys(fo, "exposure_keys", fps)
+                fx.bw_contrast = opt_f64_field(fo, "bw_contrast", 0.0)
+                fx.bw_contrast_keys = read_float_keys(fo, "bw_contrast_keys", fps)
+                let ff_i = opt_i64_field(fo, "flash_frames", 0i64)
+                fx.flash_frames = if ff_i > 0i64 { ff_i.to_u32() } else { 0u32 }
+                fx.flash_intensity = opt_f64_field(fo, "flash_intensity", 0.9)
+                let fz_opt: Option<f64> = try { fo.opt_f64("freeze_frame")? } catch { std.json.Bad { .. } => Option.None }
+                if fz_opt is .Some(fz) && fz >= 0.0 {
+                    fx.has_freeze_frame = true
+                    fx.freeze_frame = std.f64.floor(fz + 0.5).to_u64()
+                }
+                fx.vignette = opt_f64_field(fo, "vignette", 0.0)
+                fx.bloom_strength = opt_f64_field(fo, "bloom_strength", 0.0)
+                fx.bloom_threshold = opt_f64_field(fo, "bloom_threshold", 0.78)
+                let fin_i = opt_i64_field(fo, "fade_in_frames", 0i64)
+                fx.fade_in_frames = if fin_i > 0i64 { fin_i.to_u32() } else { 0u32 }
+                let fout_i = opt_i64_field(fo, "fade_out_frames", 0i64)
+                fx.fade_out_frames = if fout_i > 0i64 { fout_i.to_u32() } else { 0u32 }
+            }
+
+            shots.push(FilmShot {
+                id: sid,
+                start_frame,
+                end_frame,
+                camera: cam,
+                has_active_instances: has_ai,
+                active_instances: active_inst,
+                has_active_lights: has_al,
+                active_lights: active_lgt,
+                post_fx: fx,
+            })
+            si = si + 1u64
+        }
+    }
+
+    if shots.is_empty() {
+        fail std.Malformed { at: 0u64 }
+    }
+
+    FilmSpec {
+        name,
+        fps,
+        width,
+        height,
+        samples,
+        bounces,
+        audio,
+        env_preset,
+        env_strength,
+        env_rot_deg,
+        hdri,
+        enable_floor,
+        auto_floor,
+        floor_y,
+        floor_roughness,
+        floor_reflect,
+        bg_top,
+        bg_bot,
+        assets,
+        instances,
+        lights,
+        shots,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EDL Timeline Lookup
+// ---------------------------------------------------------------------------
+
+pub fn total_film_frames(spec: FilmSpec) -> u64 {
+    let max_end: u64 = 0u64
+    for s in spec.shots {
+        if s.end_frame > max_end { max_end = s.end_frame }
+    }
+    max_end
+}
+
+pub fn find_shot_for_frame(spec: FilmSpec, global_frame: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < spec.shots.len() {
+        let s = spec.shots[i]
+        if global_frame >= s.start_frame && global_frame < s.end_frame {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn find_shot_by_id(spec: FilmSpec, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < spec.shots.len() {
+        if spec.shots[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Camera Evaluation (keyframed eye/target/fov/lens/roll/shake)
+// ---------------------------------------------------------------------------
+
+pub fn evaluate_shot_camera(shot: FilmShot, local_frame: f64, fps: u32, spec: FilmSpec) -> blender_blood.render.CameraSpec {
+    let c = shot.camera
+    let eye = sample_vec3_keys(c.eye_keys, local_frame, c.eye)
+    let target = sample_vec3_keys(c.target_keys, local_frame, c.target)
+    let fov_deg = if c.use_lens {
+        lens_mm_to_fov_deg(sample_float_keys(c.lens_keys, local_frame, c.lens_mm))
+    } else {
+        sample_float_keys(c.fov_keys, local_frame, c.fov_deg)
+    }
+    fov_deg = blender_blood.math3d.clamp_f64(fov_deg, 5.0, 140.0)
+    let roll_deg = sample_float_keys(c.roll_keys, local_frame, c.roll_deg)
+    let shake_amp = sample_float_keys(c.shake_keys, local_frame, c.shake)
+
+    if shake_amp > 1.0e-6 {
+        let t_s = local_frame / std.f64.max(fps.to_f64(), 1.0)
+        let f = c.shake_freq
+        let dx = (std.f64.sin(t_s * f * 1.13) + 0.5 * std.f64.sin(t_s * f * 2.71 + 1.3)) * shake_amp
+        let dy = (std.f64.cos(t_s * f * 1.47 + 0.7) + 0.4 * std.f64.sin(t_s * f * 3.19 + 2.1)) * shake_amp * 0.75
+        let dz = std.f64.sin(t_s * f * 0.89 + 2.4) * shake_amp * 0.35
+        let delta = blender_blood.math3d.Vec3.new(dx, dy, dz)
+        eye = eye.add(delta)
+        target = target.add(delta.scale(0.45))
+    }
+
+    let fwd = target.sub(eye)
+    let fwd_n = if fwd.length_sq() > 1.0e-12 { fwd.normalize() } else { blender_blood.math3d.Vec3.new(0.0, 0.0, -1.0) }
+    let base_up = if std.f64.abs(fwd_n.y) > 0.96 {
+        blender_blood.math3d.Vec3.new(0.0, 0.0, -1.0)
+    } else {
+        blender_blood.math3d.VEC3_Y
+    }
+    let up = if std.f64.abs(roll_deg) > 1.0e-4 {
+        rotate_vec_around_axis(base_up, fwd_n, blender_blood.math3d.deg_to_rad(roll_deg)).normalize()
+    } else {
+        base_up
+    }
+
+    blender_blood.render.CameraSpec {
+        eye,
+        target,
+        up,
+        fov_deg,
+        is_ortho: false,
+        ortho_scale: 4.0,
+        follow_camera_lights: false,
+        light_yaw_deg: 0.0,
+        enable_ground: spec.enable_floor,
+        enable_shadows: true,
+        enable_ssao: true,
+        bg_top: spec.bg_top,
+        bg_bot: spec.bg_bot,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Light Evaluation & Declarative `bulb_grid` Marquee Wall Expansion
+// ---------------------------------------------------------------------------
+
+pub fn bulb_lit_factor(
+    row: u32,
+    col: u32,
+    rows: u32,
+    cols: u32,
+    ignition: f64,
+    flicker: f64,
+    pattern: str,
+    frame: f64,
+    seed: u64,
+) -> f64 {
+    let total_r = std.f64.max(rows.to_f64(), 1.0)
+    let total_c = std.f64.max(cols.to_f64(), 1.0)
+    let ry = if rows > 1u32 { row.to_f64() / (total_r - 1.0) } else { 0.5 }
+    let cx = if cols > 1u32 { col.to_f64() / (total_c - 1.0) } else { 0.5 }
+    let low = blender_blood.cli.to_ascii_lower(pattern)
+
+    let threshold: f64 = 0.0
+    if low == "all" {
+        threshold = 0.0
+    } else if low == "col_sweep" {
+        threshold = cx * 0.92
+    } else if low == "radial" {
+        let dx = cx - 0.5
+        let dy = ry - 0.5
+        threshold = std.f64.sqrt(dx * dx + dy * dy) * 1.414 * 0.92
+    } else if low == "checker" {
+        threshold = if (row + col) % 2u32 == 0u32 { 0.05 } else { 0.45 }
+    } else if low == "marquee" {
+        let is_edge = row == 0u32 || row + 1u32 == rows || col == 0u32 || col + 1u32 == cols
+        threshold = if is_edge { 0.05 } else { 0.4 + 0.4 * ry }
+    } else {
+        // default: row_sweep (bottom to top)
+        threshold = (1.0 - ry) * 0.92
+    }
+
+    let ig = blender_blood.math3d.clamp_f64(ignition, 0.0, 1.0)
+    let lit = if ig >= 0.999 {
+        1.0
+    } else if ig <= 0.001 {
+        0.0
+    } else {
+        blender_blood.math3d.clamp_f64((ig - threshold) / 0.14, 0.0, 1.0)
+    }
+
+    if lit > 0.0 && flicker > 1.0e-5 {
+        let fbucket = std.f64.floor(frame).to_u64() & 0xFFFFFFFFu64
+        let r_term = (row.to_u64() & 0xFFFFu64) * 73856093u64
+        let c_term = (col.to_u64() & 0xFFFFu64) * 19349663u64
+        let f_term = (fbucket & 0xFFFFu64) * 83492791u64
+        let h = hash01(seed ^ r_term ^ c_term ^ f_term)
+        let mod_v = 1.0 - flicker * (0.35 + 0.65 * h)
+        if mod_v < 0.05 { mod_v = 0.05 }
+        lit = lit * mod_v
+    }
+    lit
+}
+
+// Expands a `bulb_grid` marquee wall light into:
+//   1. AreaLight energy proportional to lit bulbs, AND
+//   2. Emissive bulb-wall geometry Mesh with lit & unlit materials.
+pub fn expand_bulb_grid(
+    light: FilmLight,
+    frame: f64,
+    pos: blender_blood.math3d.Vec3,
+    target: blender_blood.math3d.Vec3,
+    color: [f64; 3],
+    intensity: f64,
+    ignition: f64,
+    flicker: f64,
+) -> (Vec<blender_blood.pathtrace.AreaLight>, blender_blood.mesh.Mesh, f64) {
+    let dir_raw = target.sub(pos)
+    let (dir, u, v) = make_basis(dir_raw)
+    let rows = if light.rows == 0u32 { 1u32 } else { light.rows }
+    let cols = if light.cols == 0u32 { 1u32 } else { light.cols }
+    let half_w = std.f64.max(light.width * 0.5, 0.05)
+    let half_h = std.f64.max(light.height * 0.5, 0.05)
+    let br = std.f64.max(light.bulb_radius, 0.015)
+
+    let out_mesh = blender_blood.mesh.Mesh.new("bulb_grid_${light.name}")
+    let seed = fnv_str(0xCBF29CE484222325u64, light.name)
+
+    // Material 0: dark backing bezel
+    let back_mat = blender_blood.mesh.Material.default_named("${light.name}_bezel")
+    back_mat.base_color = [0.05, 0.055, 0.07, 1.0]
+    back_mat.metallic = 0.65
+    back_mat.roughness = 0.45
+
+    // Append thin backing panel slightly behind the bulb plane
+    let plate = blender_blood.mesh.make_box(light.width + br * 3.0, light.height + br * 3.0, br * 0.9)
+    let rot_m = blender_blood.math3d.Mat4 {
+        m: [
+            u.x, u.y, u.z, 0.0,
+            v.x, v.y, v.z, 0.0,
+            dir.x, dir.y, dir.z, 0.0,
+            pos.x - dir.x * (br * 0.75), pos.y - dir.y * (br * 0.75), pos.z - dir.z * (br * 0.75), 1.0,
+        ],
+    }
+    blender_blood.author.apply_rigid_transform(mut plate, rot_m)
+    plate.materials.clear()
+    plate.materials.push(back_mat)
+    blender_blood.mesh.ensure_tri_materials(mut plate, 0i32)
+    blender_blood.mesh.merge_mesh(mut out_mesh, plate, "bezel")
+
+    // Unit low-poly bulb sphere reused for every cell
+    let unit_bulb = blender_blood.mesh.make_uv_sphere(br, 4u32, 6u32)
+    let lit_sum = 0.0
+    let count = rows.to_u64() * cols.to_u64()
+
+    let r: u32 = 0u32
+    while r < rows {
+        let ry = if rows > 1u32 { (r.to_f64() / (rows.to_f64() - 1.0)) * 2.0 - 1.0 } else { 0.0 }
+        let c: u32 = 0u32
+        while c < cols {
+            let cx = if cols > 1u32 { (c.to_f64() / (cols.to_f64() - 1.0)) * 2.0 - 1.0 } else { 0.0 }
+            let lit = bulb_lit_factor(r, c, rows, cols, ignition, flicker, light.pattern, frame, seed)
+            lit_sum = lit_sum + lit
+            let em_gain = lit * std.f64.max(intensity, 0.0) * 0.85
+
+            let bmat = blender_blood.mesh.Material.default_named("bulb_${r}_${c}")
+            if lit > 0.05 {
+                bmat.base_color = [
+                    blender_blood.math3d.clamp_f64(0.18 + color[0u64] * lit * 0.82, 0.0, 1.0),
+                    blender_blood.math3d.clamp_f64(0.18 + color[1u64] * lit * 0.82, 0.0, 1.0),
+                    blender_blood.math3d.clamp_f64(0.18 + color[2u64] * lit * 0.82, 0.0, 1.0),
+                    1.0,
+                ]
+                bmat.emissive = [color[0u64] * em_gain, color[1u64] * em_gain, color[2u64] * em_gain]
+                bmat.roughness = 0.15
+                bmat.metallic = 0.05
+            } else {
+                bmat.base_color = [0.16, 0.15, 0.14, 1.0]
+                bmat.emissive = [0.0, 0.0, 0.0]
+                bmat.roughness = 0.35
+                bmat.metallic = 0.2
+            }
+
+            let bp = pos.add(u.scale(cx * half_w)).add(v.scale(-ry * half_h)).add(dir.scale(br * 0.2))
+            let bmesh = clone_mesh_copy(unit_bulb)
+            bmesh.materials.clear()
+            bmesh.materials.push(bmat)
+            blender_blood.mesh.translate_mesh(mut bmesh, bp)
+            blender_blood.mesh.ensure_tri_materials(mut bmesh, 0i32)
+            blender_blood.mesh.merge_mesh(mut out_mesh, bmesh, "b_${r}_${c}")
+            c = c + 1u32
+        }
+        r = r + 1u32
+    }
+
+    let avg_lit = if count > 0u64 { lit_sum / count.to_f64() } else { 0.0 }
+    let area_lights = Vec.new<blender_blood.pathtrace.AreaLight>()
+    if avg_lit > 0.005 && intensity > 1.0e-4 {
+        area_lights.push(blender_blood.pathtrace.AreaLight {
+            pos: pos.add(dir.scale(br * 0.5)),
+            dir,
+            u,
+            v,
+            half_w,
+            half_h,
+            color,
+            intensity: intensity * avg_lit,
+        })
+    }
+    (area_lights, out_mesh, avg_lit)
+}
+
+pub fn evaluate_lights(
+    spec: FilmSpec,
+    shot: FilmShot,
+    frame: f64,
+) -> (Vec<blender_blood.pathtrace.AreaLight>, Vec<EvalHazeLight>, blender_blood.mesh.Mesh, u64) {
+    let area_out = Vec.new<blender_blood.pathtrace.AreaLight>()
+    let haze_out = Vec.new<EvalHazeLight>()
+    let bulb_mesh = blender_blood.mesh.Mesh.new("film_bulb_grids")
+    let geom_hash: u64 = 0xCBF29CE484222325u64
+
+    for l in spec.lights {
+        if shot.has_active_lights && !name_in_list(shot.active_lights, l.name) {
+            continue
+        }
+        let pos = sample_vec3_keys(l.pos_keys, frame, l.pos)
+        let target = sample_vec3_keys(l.target_keys, frame, l.target)
+        let col_v = sample_vec3_keys(l.color_keys, frame, l.color)
+        let color: [f64; 3] = [
+            std.f64.max(col_v.x, 0.0),
+            std.f64.max(col_v.y, 0.0),
+            std.f64.max(col_v.z, 0.0),
+        ]
+        let intensity = std.f64.max(sample_float_keys(l.intensity_keys, frame, l.intensity), 0.0)
+        let (dir, u, v) = make_basis(target.sub(pos))
+
+        match l.kind {
+            FilmLightKind.Area => {
+                if intensity > 1.0e-5 {
+                    area_out.push(blender_blood.pathtrace.AreaLight {
+                        pos,
+                        dir,
+                        u,
+                        v,
+                        half_w: std.f64.max(l.width * 0.5, 0.05),
+                        half_h: std.f64.max(l.height * 0.5, 0.05),
+                        color,
+                        intensity,
+                    })
+                }
+            }
+            FilmLightKind.Point => {
+                if intensity > 1.0e-5 {
+                    // Approximate isotropic point light as a compact area emitter facing target/origin
+                    let r = std.f64.max(l.radius, 0.08)
+                    area_out.push(blender_blood.pathtrace.AreaLight {
+                        pos,
+                        dir,
+                        u,
+                        v,
+                        half_w: r,
+                        half_h: r,
+                        color,
+                        intensity: intensity * 1.4,
+                    })
+                    if l.haze > 1.0e-4 {
+                        haze_out.push(EvalHazeLight {
+                            kind: FilmLightKind.Point,
+                            pos,
+                            dir,
+                            color,
+                            intensity,
+                            cone_deg: 180.0,
+                            spot_softness: 1.0,
+                            haze: l.haze,
+                            radius: r,
+                        })
+                    }
+                }
+            }
+            FilmLightKind.Spot => {
+                if intensity > 1.0e-5 {
+                    let r = std.f64.max(l.radius, 0.12)
+                    // Tighter cone concentrates flux visually
+                    let cone_scale = std.f64.max(1.0 - (l.cone_deg / 180.0) * 0.5, 0.35)
+                    area_out.push(blender_blood.pathtrace.AreaLight {
+                        pos,
+                        dir,
+                        u,
+                        v,
+                        half_w: r,
+                        half_h: r,
+                        color,
+                        intensity: intensity * (1.2 + cone_scale * 0.8),
+                    })
+                    if l.haze > 1.0e-4 {
+                        haze_out.push(EvalHazeLight {
+                            kind: FilmLightKind.Spot,
+                            pos,
+                            dir,
+                            color,
+                            intensity,
+                            cone_deg: blender_blood.math3d.clamp_f64(l.cone_deg, 5.0, 120.0),
+                            spot_softness: blender_blood.math3d.clamp_f64(l.spot_softness, 0.05, 1.0),
+                            haze: l.haze,
+                            radius: r,
+                        })
+                    }
+                }
+            }
+            FilmLightKind.BulbGrid => {
+                let ig = sample_float_keys(l.ignition_keys, frame, l.ignition)
+                let flk = sample_float_keys(l.flicker_keys, frame, l.flicker)
+                let (b_lights, b_mesh, avg_lit) = expand_bulb_grid(l, frame, pos, target, color, intensity, ig, flk)
+                for bl in b_lights { area_out.push(bl) }
+                blender_blood.mesh.merge_mesh(mut bulb_mesh, b_mesh, l.name)
+                geom_hash = fnv_str(geom_hash, l.name)
+                geom_hash = fnv_f64(geom_hash, pos.x)
+                geom_hash = fnv_f64(geom_hash, pos.y)
+                geom_hash = fnv_f64(geom_hash, pos.z)
+                geom_hash = fnv_f64(geom_hash, ig)
+                geom_hash = fnv_f64(geom_hash, flk)
+                geom_hash = fnv_f64(geom_hash, avg_lit)
+                geom_hash = fnv_f64(geom_hash, intensity)
+            }
+        }
+    }
+    (area_out, haze_out, bulb_mesh, geom_hash)
+}
+
+// ---------------------------------------------------------------------------
+// Asset Loading & Per-Frame Scene Assembly
+// ---------------------------------------------------------------------------
+
+priv struct LoadedAsset {
+    name: str,
+    is_author: bool,
+    author_scene: Option<blender_blood.author.AuthorScene>,
+    mesh: Option<blender_blood.mesh.Mesh>,
+    textures: Vec<blender_blood.png_decode.RgbaImage>,
+    mat_tex_idx: Vec<i64>,
+}
+
+priv fn make_primitive_asset(a: FilmAsset) -> blender_blood.mesh.Mesh {
+    let low = blender_blood.cli.to_ascii_lower(a.kind)
+    let m = if low == "sphere" {
+        blender_blood.mesh.make_uv_sphere(std.f64.max(a.radius, 0.05), 14u32, 22u32)
+    } else if low == "torus" {
+        blender_blood.mesh.make_torus(std.f64.max(a.radius, 0.2), std.f64.max(a.radius * 0.3, 0.05), 24u32, 12u32)
+    } else if low == "cylinder" {
+        blender_blood.author.make_cylinder(std.f64.max(a.radius, 0.05), std.f64.max(a.radius, 0.05), std.f64.max(a.height, 0.05), 20u32)
+    } else if low == "plane" {
+        blender_blood.author.make_plane(std.f64.max(a.size.x, 0.1), std.f64.max(a.size.z, 0.1), 1u32, 1u32)
+    } else {
+        blender_blood.mesh.make_box(std.f64.max(a.size.x, 0.05), std.f64.max(a.size.y, 0.05), std.f64.max(a.size.z, 0.05))
+    }
+    if m.materials.is_empty() {
+        m.materials.push(blender_blood.mesh.Material.default_named(a.name.clone()))
+    }
+    m.materials[0u64].base_color = a.color
+    m.materials[0u64].metallic = a.metallic
+    m.materials[0u64].roughness = a.roughness
+    m.materials[0u64].emissive = a.emissive
+    blender_blood.mesh.ensure_tri_materials(mut m, 0i32)
+    if m.normals.len() != m.positions.len() {
+        blender_blood.mesh.recompute_normals(mut m)
+    }
+    m
+}
+
+priv fn decode_ext_textures(exts: Vec<blender_blood.fmt_gltf.GlbMaterialExt>) -> (Vec<blender_blood.png_decode.RgbaImage>, Vec<i64>) {
+    let textures = Vec.new<blender_blood.png_decode.RgbaImage>()
+    let map_idx = Vec.with_capacity<i64>(exts.len())
+    for ex in exts {
+        if ex.png_bytes.is_empty() {
+            map_idx.push(-1i64)
+            continue
+        }
+        let img_opt: Option<blender_blood.png_decode.RgbaImage> = if blender_blood.jpg_decode.is_jpeg(ex.png_bytes.view_of()) {
+            try { Option.Some(blender_blood.jpg_decode.decode_jpeg(ex.png_bytes.view_of())?) } catch { std.Malformed { .. } => Option.None }
+        } else {
+            try { Option.Some(blender_blood.png_decode.decode_png(ex.png_bytes.view_of())?) } catch { std.Malformed { .. } => Option.None }
+        }
+        if img_opt is .Some(img) {
+            map_idx.push(textures.len().to_i64())
+            textures.push(img)
+        } else {
+            map_idx.push(-1i64)
+        }
+    }
+    (textures, map_idx)
+}
+
+priv fn load_film_assets(spec: FilmSpec, base_dir: str) -> Vec<LoadedAsset> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let loaded = Vec.with_capacity<LoadedAsset>(spec.assets.len())
+    for a in spec.assets {
+        if !a.inline_scene_json.is_empty() {
+            let asc = blender_blood.author.parse_scene_json(a.inline_scene_json.view_of(), base_dir)?
+            loaded.push(LoadedAsset {
+                name: a.name.clone(),
+                is_author: true,
+                author_scene: .Some(asc),
+                mesh: .None,
+                textures: Vec.new<blender_blood.png_decode.RgbaImage>(),
+                mat_tex_idx: Vec.new<i64>(),
+            })
+            continue
+        }
+        if !a.path.is_empty() {
+            let full = resolve_rel_path(base_dir, a.path)
+            if blender_blood.cli.to_ascii_lower(full).ends_with(".json") {
+                let raw = std.sys.Fs.read(full)?
+                let asc = blender_blood.author.parse_scene_json(raw.view_of(), dir_from_path(full))?
+                loaded.push(LoadedAsset {
+                    name: a.name.clone(),
+                    is_author: true,
+                    author_scene: .Some(asc),
+                    mesh: .None,
+                    textures: Vec.new<blender_blood.png_decode.RgbaImage>(),
+                    mat_tex_idx: Vec.new<i64>(),
+                })
+            } else {
+                let (m, exts) = blender_blood.cli.load_mesh_and_exts(full, false)?
+                let (texs, midx) = decode_ext_textures(exts)
+                loaded.push(LoadedAsset {
+                    name: a.name.clone(),
+                    is_author: false,
+                    author_scene: .None,
+                    mesh: .Some(m),
+                    textures: texs,
+                    mat_tex_idx: midx,
+                })
+            }
+            continue
+        }
+        let pm = make_primitive_asset(a)
+        loaded.push(LoadedAsset {
+            name: a.name.clone(),
+            is_author: false,
+            author_scene: .None,
+            mesh: .Some(pm),
+            textures: Vec.new<blender_blood.png_decode.RgbaImage>(),
+            mat_tex_idx: Vec.new<i64>(),
+        })
+    }
+    loaded
+}
+
+priv fn compute_geometry_signature(
+    spec: FilmSpec,
+    shot: FilmShot,
+    assets: Vec<LoadedAsset>,
+    scene_frame: f64,
+    bulb_hash: u64,
+) -> u64 {
+    let asset_has_anim = Map.new<str, bool>()
+    for a in assets {
+        let has_an = if a.is_author && a.author_scene is .Some(asc) {
+            !asc.animations.is_empty()
+        } else {
+            false
+        }
+        asset_has_anim.insert(a.name.clone(), has_an)
+    }
+    let h: u64 = 0xCBF29CE484222325u64
+    h = fnv_mix(h, bulb_hash)
+    for inst in spec.instances {
+        if shot.has_active_instances && !name_in_list(shot.active_instances, inst.name) {
+            continue
+        }
+        let vis = sample_bool_keys(inst.visible_keys, scene_frame, inst.visible)
+        h = fnv_str(h, inst.name)
+        h = fnv_mix(h, if vis { 1u64 } else { 0u64 })
+        if !vis { continue }
+        let pos = sample_vec3_keys(inst.pos_keys, scene_frame, inst.pos)
+        let rot = sample_euler_quat_keys(inst.rot_keys, scene_frame, inst.rot_deg)
+        let scl = sample_vec3_keys(inst.scale_keys, scene_frame, inst.scale)
+        let em = sample_float_keys(inst.emissive_scale_keys, scene_frame, inst.emissive_scale)
+        let clip = sample_str_keys(inst.anim_clip_keys, scene_frame, inst.anim_clip)
+        h = fnv_f64(h, pos.x); h = fnv_f64(h, pos.y); h = fnv_f64(h, pos.z)
+        h = fnv_f64(h, rot.x); h = fnv_f64(h, rot.y); h = fnv_f64(h, rot.z); h = fnv_f64(h, rot.w)
+        h = fnv_f64(h, scl.x); h = fnv_f64(h, scl.y); h = fnv_f64(h, scl.z)
+        h = fnv_f64(h, em)
+        let needs_anim_hash = !clip.is_empty()
+            || !inst.anim_frame_keys.is_empty()
+            || inst.has_anim_frame
+            || (asset_has_anim.lookup(inst.asset) ?? false)
+        if needs_anim_hash {
+            let aframe = if !inst.anim_frame_keys.is_empty() {
+                sample_float_keys(inst.anim_frame_keys, scene_frame, inst.anim_frame)
+            } else if inst.has_anim_frame {
+                inst.anim_frame
+            } else {
+                scene_frame
+            }
+            h = fnv_str(h, clip)
+            h = fnv_f64(h, aframe)
+        }
+        for bt in inst.bone_tracks {
+            h = fnv_str(h, bt.bone)
+            if bt.has_pos || !bt.pos_keys.is_empty() {
+                let bp = sample_vec3_keys(bt.pos_keys, scene_frame, bt.pos)
+                h = fnv_f64(h, bp.x); h = fnv_f64(h, bp.y); h = fnv_f64(h, bp.z)
+            }
+            if bt.has_rot || !bt.rot_keys.is_empty() {
+                let br = sample_euler_quat_keys(bt.rot_keys, scene_frame, bt.rot_deg)
+                h = fnv_f64(h, br.x); h = fnv_f64(h, br.y); h = fnv_f64(h, br.z); h = fnv_f64(h, br.w)
+            }
+        }
+    }
+    h
+}
+
+priv fn build_frame_render_scene(
+    spec: FilmSpec,
+    shot: FilmShot,
+    assets: Vec<LoadedAsset>,
+    scene_frame: f64,
+    mut bulb_mesh: blender_blood.mesh.Mesh,
+) -> blender_blood.render.RenderScene {
+    let sc = blender_blood.render.RenderScene.new()
+    sc.flip_v = false
+    sc.two_sided = true
+
+    let asset_map = Map.new<str, u64>()
+    let ai: u64 = 0u64
+    while ai < assets.len() {
+        asset_map.insert(assets[ai].name.clone(), ai)
+        ai = ai + 1u64
+    }
+
+    for inst in spec.instances {
+        if shot.has_active_instances && !name_in_list(shot.active_instances, inst.name) {
+            continue
+        }
+        let vis = sample_bool_keys(inst.visible_keys, scene_frame, inst.visible)
+        if !vis { continue }
+        let .Some(aidx) = asset_map.lookup(inst.asset) else { continue }
+        let asset = assets[aidx]
+
+        let pos = sample_vec3_keys(inst.pos_keys, scene_frame, inst.pos)
+        let rot_q = sample_euler_quat_keys(inst.rot_keys, scene_frame, inst.rot_deg)
+        let scl = sample_vec3_keys(inst.scale_keys, scene_frame, inst.scale)
+        let em_scale = std.f64.max(sample_float_keys(inst.emissive_scale_keys, scene_frame, inst.emissive_scale), 0.0)
+        let xform = blender_blood.math3d.Mat4.from_trs(pos, rot_q, scl)
+
+        let part_mesh = blender_blood.mesh.Mesh.new(inst.name.clone())
+        let texs = Vec.new<blender_blood.png_decode.RgbaImage>()
+        let midx_map = Vec.new<i64>()
+
+        if asset.is_author && asset.author_scene is .Some(src_asc) {
+            let asc = clone_author_scene(src_asc)
+            let extra_poses = Vec.new<blender_blood.author.PoseDelta>()
+            let clip = sample_str_keys(inst.anim_clip_keys, scene_frame, inst.anim_clip)
+            let aframe = if !inst.anim_frame_keys.is_empty() {
+                sample_float_keys(inst.anim_frame_keys, scene_frame, inst.anim_frame)
+            } else if inst.has_anim_frame {
+                inst.anim_frame
+            } else {
+                scene_frame
+            }
+            if !clip.is_empty() || !asc.animations.is_empty() {
+                let anim_poses_opt: Option<Vec<blender_blood.author.PoseDelta>> = try {
+                    Option.Some(blender_blood.author.evaluate_animation_poses(asc, clip, aframe)?)
+                } catch {
+                    std.Malformed { .. } => Option.None
+                }
+                if anim_poses_opt is .Some(aps) {
+                    for ap in aps {
+                        extra_poses.push(blender_blood.author.PoseDelta {
+                            target: ap.target.clone(),
+                            has_translation: ap.has_translation,
+                            translation: ap.translation,
+                            has_rotation: ap.has_rotation,
+                            rotation: ap.rotation,
+                            has_scale: ap.has_scale,
+                            scale: ap.scale,
+                        })
+                    }
+                }
+            }
+            for bt in inst.bone_tracks {
+                let has_p = bt.has_pos || !bt.pos_keys.is_empty()
+                let has_r = bt.has_rot || !bt.rot_keys.is_empty()
+                if has_p || has_r {
+                    extra_poses.push(blender_blood.author.PoseDelta {
+                        target: bt.bone.clone(),
+                        has_translation: has_p,
+                        translation: sample_vec3_keys(bt.pos_keys, scene_frame, bt.pos),
+                        has_rotation: has_r,
+                        rotation: sample_euler_quat_keys(bt.rot_keys, scene_frame, bt.rot_deg),
+                        has_scale: false,
+                        scale: blender_blood.math3d.VEC3_ONE,
+                    })
+                }
+            }
+            let (bm, exts, _, _, _, _) = blender_blood.author.assemble_world_mesh(asc, extra_poses, true)
+            part_mesh = bm
+            let (dt, dm) = decode_ext_textures(exts)
+            texs = dt
+            midx_map = dm
+        } else if asset.mesh is .Some(src_m) {
+            part_mesh = clone_mesh_copy(src_m)
+            for tx in asset.textures {
+                let pxc = clone_u8_vec(tx.pixels)
+                texs.push(blender_blood.png_decode.RgbaImage {
+                    width: tx.width,
+                    height: tx.height,
+                    pixels: pxc,
+                })
+            }
+            for mi in asset.mat_tex_idx { midx_map.push(mi) }
+        } else {
+            continue
+        }
+
+        if part_mesh.indices.is_empty() { continue }
+        blender_blood.author.apply_rigid_transform(mut part_mesh, xform)
+        if part_mesh.normals.len() != part_mesh.positions.len() {
+            blender_blood.mesh.recompute_normals(mut part_mesh)
+        }
+        blender_blood.mesh.ensure_tri_materials(mut part_mesh, 0i32)
+
+        let v_off = sc.positions.len().to_u32()
+        let m_off = sc.materials.len().to_i32()
+        let t_off = sc.textures.len().to_i64()
+
+        for tx in texs {
+            sc.textures.push(blender_blood.png_decode.RgbaImage {
+                width: tx.width,
+                height: tx.height,
+                pixels: clone_u8_vec(tx.pixels),
+            })
+        }
+        let mi: u64 = 0u64
+        while mi < part_mesh.materials.len() {
+            let mat = part_mesh.materials[mi]
+            let local_ti = if mi < midx_map.len() { midx_map[mi] } else { -1i64 }
+            let global_ti = if local_ti >= 0i64 { local_ti + t_off } else { -1i64 }
+            sc.materials.push(blender_blood.render.RenderMaterial {
+                name: mat.name.clone(),
+                base_color: mat.base_color,
+                metallic: mat.metallic,
+                roughness: mat.roughness,
+                emissive: [
+                    mat.emissive[0u64] * em_scale,
+                    mat.emissive[1u64] * em_scale,
+                    mat.emissive[2u64] * em_scale,
+                ],
+                tex_idx: global_ti,
+                coat_weight: 0.0,
+                coat_roughness: 0.12,
+                alpha: mat.base_color[3u64],
+            })
+            mi = mi + 1u64
+        }
+        if part_mesh.materials.is_empty() {
+            sc.materials.push(blender_blood.render.RenderMaterial.default_named(inst.name.clone()))
+        }
+
+        // Keep vertex_uvs aligned across combined scene
+        let prev_vcount = sc.positions.len()
+        if part_mesh.uvs.len() == part_mesh.positions.len() && sc.vertex_uvs.len() < prev_vcount {
+            while sc.vertex_uvs.len() < prev_vcount {
+                sc.vertex_uvs.push(blender_blood.math3d.VEC2_ZERO)
+            }
+        }
+        for p in part_mesh.positions { sc.positions.push(p) }
+        for n in part_mesh.normals { sc.vertex_normals.push(n) }
+        if !sc.vertex_uvs.is_empty() || part_mesh.uvs.len() == part_mesh.positions.len() {
+            if part_mesh.uvs.len() == part_mesh.positions.len() {
+                for uv in part_mesh.uvs { sc.vertex_uvs.push(uv) }
+            } else {
+                let fill: u64 = 0u64
+                while fill < part_mesh.positions.len() {
+                    sc.vertex_uvs.push(blender_blood.math3d.VEC2_ZERO)
+                    fill = fill + 1u64
+                }
+            }
+        }
+        for idx in part_mesh.indices { sc.indices.push(idx + v_off) }
+        for tm in part_mesh.tri_materials { sc.tri_materials.push(tm + m_off) }
+    }
+
+    // Append procedural bulb_grid emissive marquee geometry
+    if !bulb_mesh.indices.is_empty() {
+        let bv_off = sc.positions.len().to_u32()
+        let bm_off = sc.materials.len().to_i32()
+        if bulb_mesh.normals.len() != bulb_mesh.positions.len() {
+            blender_blood.mesh.recompute_normals(mut bulb_mesh)
+        }
+        blender_blood.mesh.ensure_tri_materials(mut bulb_mesh, 0i32)
+        for mat in bulb_mesh.materials {
+            sc.materials.push(blender_blood.render.RenderMaterial {
+                name: mat.name.clone(),
+                base_color: mat.base_color,
+                metallic: mat.metallic,
+                roughness: mat.roughness,
+                emissive: mat.emissive,
+                tex_idx: -1i64,
+                coat_weight: 0.0,
+                coat_roughness: 0.12,
+                alpha: 1.0,
+            })
+        }
+        let need_uv_pad = !sc.vertex_uvs.is_empty()
+        for p in bulb_mesh.positions { sc.positions.push(p) }
+        for n in bulb_mesh.normals { sc.vertex_normals.push(n) }
+        if need_uv_pad {
+            let fill: u64 = 0u64
+            while fill < bulb_mesh.positions.len() {
+                sc.vertex_uvs.push(blender_blood.math3d.VEC2_ZERO)
+                fill = fill + 1u64
+            }
+        }
+        for idx in bulb_mesh.indices { sc.indices.push(idx + bv_off) }
+        for tm in bulb_mesh.tri_materials { sc.tri_materials.push(tm + bm_off) }
+    }
+
+    sc
+}
+
+// ---------------------------------------------------------------------------
+// Volumetric Scatter Haze & Post-FX Pipeline
+// ---------------------------------------------------------------------------
+
+priv fn project_world_to_screen(
+    vp: blender_blood.math3d.Mat4,
+    p: blender_blood.math3d.Vec3,
+    width: u32,
+    height: u32,
+) -> (bool, f64, f64, f64) {
+    let m = vp.m
+    let cx = m[0u64] * p.x + m[4u64] * p.y + m[8u64] * p.z + m[12u64]
+    let cy = m[1u64] * p.x + m[5u64] * p.y + m[9u64] * p.z + m[13u64]
+    let cz = m[2u64] * p.x + m[6u64] * p.y + m[10u64] * p.z + m[14u64]
+    let cw = m[3u64] * p.x + m[7u64] * p.y + m[11u64] * p.z + m[15u64]
+    if cw <= 0.05 { return (false, 0.0, 0.0, cw) }
+    let ndc_x = cx / cw
+    let ndc_y = cy / cw
+    let ndc_z = cz / cw
+    let sx = (ndc_x * 0.5 + 0.5) * width.to_f64()
+    let sy = (0.5 - ndc_y * 0.5) * height.to_f64()
+    (ndc_z >= -1.0 && ndc_z <= 1.2, sx, sy, cw)
+}
+
+pub fn apply_volumetric_haze(
+    mut fb: blender_blood.render.Framebuffer,
+    cam: blender_blood.render.CameraSpec,
+    haze_lights: Vec<EvalHazeLight>,
+) {
+    if haze_lights.is_empty() { return }
+    let w = fb.width
+    let h = fb.height
+    let aspect = w.to_f64() / std.f64.max(h.to_f64(), 1.0)
+    let view = blender_blood.math3d.Mat4.look_at(cam.eye, cam.target, cam.up)
+    let proj = blender_blood.math3d.Mat4.perspective(blender_blood.math3d.deg_to_rad(cam.fov_deg), aspect, 0.05, 100.0)
+    let vp = proj.mul(view)
+    let min_dim = std.f64.min(w.to_f64(), h.to_f64())
+
+    for hl in haze_lights {
+        let strength = blender_blood.math3d.clamp_f64(hl.haze, 0.0, 2.0) * blender_blood.math3d.clamp_f64(hl.intensity / 6.0, 0.15, 2.0)
+        if strength <= 1.0e-4 { continue }
+        let (ok0, x0, y0, z0) = project_world_to_screen(vp, hl.pos, w, h)
+        if !ok0 { continue }
+        let end_p = hl.pos.add(hl.dir.scale(6.0))
+        let (_, x1, y1, _) = project_world_to_screen(vp, end_p, w, h)
+        let halo_r = blender_blood.math3d.clamp_f64((min_dim * 0.42) / std.f64.max(z0 * 0.25, 0.6), 12.0, min_dim * 0.85)
+        let is_spot = hl.kind == FilmLightKind.Spot
+        let bdx = x1 - x0
+        let bdy = y1 - y0
+        let blen_sq = bdx * bdx + bdy * bdy
+        let spread = std.f64.tan(blender_blood.math3d.deg_to_rad(hl.cone_deg * 0.5))
+
+        let py: u32 = 0u32
+        while py < h {
+            let fy = py.to_f64() + 0.5
+            let px: u32 = 0u32
+            while px < w {
+                let fx = px.to_f64() + 0.5
+                let rx = fx - x0
+                let ry = fy - y0
+                let dist = std.f64.sqrt(rx * rx + ry * ry)
+                let glow = 0.0
+                if dist < halo_r {
+                    let g = 1.0 - dist / halo_r
+                    glow = g * g * 0.35
+                }
+                if is_spot && blen_sq > 16.0 {
+                    let t_proj = (rx * bdx + ry * bdy) / blen_sq
+                    if t_proj > 0.0 && t_proj < 1.25 {
+                        let px_line = x0 + bdx * t_proj
+                        let py_line = y0 + bdy * t_proj
+                        let perp = std.f64.sqrt((fx - px_line) * (fx - px_line) + (fy - py_line) * (fy - py_line))
+                        let beam_w = std.f64.max(8.0, t_proj * std.f64.sqrt(blen_sq) * spread * 0.85)
+                        if perp < beam_w {
+                            let edge = 1.0 - perp / beam_w
+                            let along = 1.0 - blender_blood.math3d.clamp_f64(t_proj / 1.25, 0.0, 1.0)
+                            glow = glow + edge * edge * along * 0.42
+                        }
+                    }
+                }
+                if glow > 0.002 {
+                    let add_v = glow * strength
+                    let idx = (py.to_u64() * w.to_u64() + px.to_u64()) * 4u64
+                    let rr = fb.pixels[idx].to_f64() / 255.0 + hl.color[0u64] * add_v
+                    let gg = fb.pixels[idx + 1u64].to_f64() / 255.0 + hl.color[1u64] * add_v
+                    let bb = fb.pixels[idx + 2u64].to_f64() / 255.0 + hl.color[2u64] * add_v
+                    fb.pixels[idx] = blender_blood.math3d.clamp_f64(rr * 255.0, 0.0, 255.0).to_u8()
+                    fb.pixels[idx + 1u64] = blender_blood.math3d.clamp_f64(gg * 255.0, 0.0, 255.0).to_u8()
+                    fb.pixels[idx + 2u64] = blender_blood.math3d.clamp_f64(bb * 255.0, 0.0, 255.0).to_u8()
+                }
+                px = px + 1u32
+            }
+            py = py + 1u32
+        }
+    }
+}
+
+priv fn apply_bloom(mut fb: blender_blood.render.Framebuffer, strength: f64, threshold: f64) {
+    let w = fb.width.to_u64()
+    let h = fb.height.to_u64()
+    let n = w * h
+    if n == 0u64 { return }
+    let bright = Vec.filled<f32>(n * 3u64, 0.0f32)
+    let thr = blender_blood.math3d.clamp_f64(threshold, 0.05, 0.99)
+    let inv_span = 1.0 / std.f64.max(1.0 - thr, 0.01)
+
+    let i: u64 = 0u64
+    while i < n {
+        let p = i * 4u64
+        let r = fb.pixels[p].to_f64() / 255.0
+        let g = fb.pixels[p + 1u64].to_f64() / 255.0
+        let b = fb.pixels[p + 2u64].to_f64() / 255.0
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        if lum > thr {
+            let k = (lum - thr) * inv_span
+            let i3 = i * 3u64
+            bright[i3] = (r * k).to_f32()
+            bright[i3 + 1u64] = (g * k).to_f32()
+            bright[i3 + 2u64] = (b * k).to_f32()
+        }
+        i = i + 1u64
+    }
+
+    // Separable 2-pass box blur (radius = 3)
+    let rad: i64 = 3i64
+    let tmp = Vec.filled<f32>(n * 3u64, 0.0f32)
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let sr: f64 = 0.0; let sg: f64 = 0.0; let sb: f64 = 0.0; let cnt: f64 = 0.0
+            let dx = -rad
+            while dx <= rad {
+                let nx = x.to_i64() + dx
+                if nx >= 0i64 && nx < w.to_i64() {
+                    let s3 = (y * w + nx.to_u64()) * 3u64
+                    sr = sr + bright[s3].to_f64()
+                    sg = sg + bright[s3 + 1u64].to_f64()
+                    sb = sb + bright[s3 + 2u64].to_f64()
+                    cnt = cnt + 1.0
+                }
+                dx = dx + 1i64
+            }
+            let d3 = (y * w + x) * 3u64
+            tmp[d3] = (sr / cnt).to_f32()
+            tmp[d3 + 1u64] = (sg / cnt).to_f32()
+            tmp[d3 + 2u64] = (sb / cnt).to_f32()
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+
+    let y2: u64 = 0u64
+    while y2 < h {
+        let x2: u64 = 0u64
+        while x2 < w {
+            let sr: f64 = 0.0; let sg: f64 = 0.0; let sb: f64 = 0.0; let cnt: f64 = 0.0
+            let dy = -rad
+            while dy <= rad {
+                let ny = y2.to_i64() + dy
+                if ny >= 0i64 && ny < h.to_i64() {
+                    let s3 = (ny.to_u64() * w + x2) * 3u64
+                    sr = sr + tmp[s3].to_f64()
+                    sg = sg + tmp[s3 + 1u64].to_f64()
+                    sb = sb + tmp[s3 + 2u64].to_f64()
+                    cnt = cnt + 1.0
+                }
+                dy = dy + 1i64
+            }
+            let p = (y2 * w + x2) * 4u64
+            let rr = fb.pixels[p].to_f64() / 255.0 + (sr / cnt) * strength
+            let gg = fb.pixels[p + 1u64].to_f64() / 255.0 + (sg / cnt) * strength
+            let bb = fb.pixels[p + 2u64].to_f64() / 255.0 + (sb / cnt) * strength
+            fb.pixels[p] = blender_blood.math3d.clamp_f64(rr * 255.0, 0.0, 255.0).to_u8()
+            fb.pixels[p + 1u64] = blender_blood.math3d.clamp_f64(gg * 255.0, 0.0, 255.0).to_u8()
+            fb.pixels[p + 2u64] = blender_blood.math3d.clamp_f64(bb * 255.0, 0.0, 255.0).to_u8()
+            x2 = x2 + 1u64
+        }
+        y2 = y2 + 1u64
+    }
+}
+
+pub fn apply_post_fx(
+    mut fb: blender_blood.render.Framebuffer,
+    fx: PostFx,
+    local_frame: u64,
+    shot_len: u64,
+) {
+    let w = fb.width.to_u64()
+    let h = fb.height.to_u64()
+    if w == 0u64 || h == 0u64 { return }
+    let lf = local_frame.to_f64()
+
+    let exp_ev = sample_float_keys(fx.exposure_keys, lf, fx.exposure)
+    let gain = std.f64.pow(2.0, exp_ev)
+    let bw = blender_blood.math3d.clamp_f64(sample_float_keys(fx.bw_contrast_keys, lf, fx.bw_contrast), 0.0, 1.0)
+    let vig = blender_blood.math3d.clamp_f64(fx.vignette, 0.0, 1.0)
+
+    let flash = if fx.flash_frames > 0u32 && local_frame < fx.flash_frames.to_u64() {
+        let u = 1.0 - (local_frame.to_f64() / fx.flash_frames.to_f64())
+        u * u * blender_blood.math3d.clamp_f64(fx.flash_intensity, 0.0, 1.0)
+    } else {
+        0.0
+    }
+
+    let fade = 1.0
+    if fx.fade_in_frames > 0u32 && local_frame < fx.fade_in_frames.to_u64() {
+        fade = fade * ((local_frame.to_f64() + 0.5) / fx.fade_in_frames.to_f64())
+    }
+    if fx.fade_out_frames > 0u32 && shot_len > 0u64 {
+        let rem = if shot_len > local_frame { shot_len - local_frame - 1u64 } else { 0u64 }
+        if rem < fx.fade_out_frames.to_u64() {
+            fade = fade * ((rem.to_f64() + 0.5) / fx.fade_out_frames.to_f64())
+        }
+    }
+    fade = blender_blood.math3d.clamp_f64(fade, 0.0, 1.0)
+
+    if fx.bloom_strength > 1.0e-4 {
+        apply_bloom(mut fb, fx.bloom_strength, fx.bloom_threshold)
+    }
+
+    let do_pixel = std.f64.abs(exp_ev) > 1.0e-4 || bw > 1.0e-4 || vig > 1.0e-4 || flash > 1.0e-4 || fade < 0.9999
+    if !do_pixel { return }
+
+    let cx = w.to_f64() * 0.5
+    let cy = h.to_f64() * 0.5
+    let inv_rx = 1.0 / std.f64.max(cx, 1.0)
+    let inv_ry = 1.0 / std.f64.max(cy, 1.0)
+
+    let py: u64 = 0u64
+    while py < h {
+        let dy = (py.to_f64() + 0.5 - cy) * inv_ry
+        let px: u64 = 0u64
+        while px < w {
+            let dx = (px.to_f64() + 0.5 - cx) * inv_rx
+            let p = (py * w + px) * 4u64
+            let r = (fb.pixels[p].to_f64() / 255.0) * gain
+            let g = (fb.pixels[p + 1u64].to_f64() / 255.0) * gain
+            let b = (fb.pixels[p + 2u64].to_f64() / 255.0) * gain
+
+            if bw > 1.0e-4 {
+                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                let cl = blender_blood.math3d.clamp_f64(lum, 0.0, 1.0)
+                // High-contrast film S-curve
+                let sc = cl * cl * (3.0 - 2.0 * cl)
+                let con = blender_blood.math3d.lerp_f64(cl, sc, 0.65)
+                r = blender_blood.math3d.lerp_f64(r, con, bw)
+                g = blender_blood.math3d.lerp_f64(g, con, bw)
+                b = blender_blood.math3d.lerp_f64(b, con, bw)
+            }
+
+            if vig > 1.0e-4 {
+                let r2 = dx * dx + dy * dy
+                let vfac = 1.0 - vig * blender_blood.math3d.clamp_f64((r2 - 0.18) * 0.65, 0.0, 0.92)
+                r = r * vfac
+                g = g * vfac
+                b = b * vfac
+            }
+
+            if flash > 1.0e-4 {
+                r = r + (1.0 - r) * flash
+                g = g + (1.0 - g) * flash
+                b = b + (1.0 - b) * flash
+            }
+
+            r = r * fade
+            g = g * fade
+            b = b * fade
+
+            fb.pixels[p] = blender_blood.math3d.clamp_f64(r * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            fb.pixels[p + 1u64] = blender_blood.math3d.clamp_f64(g * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            fb.pixels[p + 2u64] = blender_blood.math3d.clamp_f64(b * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            px = px + 1u64
+        }
+        py = py + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in `film-demo` Procedural Multi-Shot Showcase Generator
+// ---------------------------------------------------------------------------
+
+pub fn generate_demo_film_json(width: u32, height: u32, fps: u32, frames: u64, samples: u32) -> str {
+    let f1 = frames / 3u64
+    if f1 < 2u64 { f1 = 2u64 }
+    let f2 = (frames * 2u64) / 3u64
+    if f2 <= f1 { f2 = f1 + 2u64 }
+    let f3 = if frames > f2 { frames } else { f2 + 2u64 }
+    let s1_len = f1
+    let s2_len = f2 - f1
+    let s3_len = f3 - f2
+
+    let s = "{\n"
+    s.push("  \"name\": \"NativeFilmShowcase\",\n")
+    s.push("  \"fps\": $fps,\n")
+    s.push("  \"width\": $width,\n")
+    s.push("  \"height\": $height,\n")
+    s.push("  \"samples\": $samples,\n")
+    s.push("  \"bounces\": 3,\n")
+    s.push("  \"env_preset\": \"dramatic\",\n")
+    s.push("  \"env_strength\": 0.4,\n")
+    s.push("  \"enable_floor\": true,\n")
+    s.push("  \"floor_y\": 0.0,\n")
+    s.push("  \"floor_roughness\": 0.24,\n")
+    s.push("  \"floor_reflect\": 0.35,\n")
+    s.push("  \"bg_top\": \"#121826\",\n")
+    s.push("  \"bg_bot\": \"#070a10\",\n")
+    s.push("  \"assets\": [\n")
+    s.push("    {\n")
+    s.push("      \"name\": \"hero_rig\",\n")
+    s.push("      \"scene\": {\n")
+    s.push("        \"name\": \"HeroRig\",\n")
+    s.push("        \"materials\": [\n")
+    s.push("          { \"name\": \"Armor\", \"base_color\": [0.88, 0.26, 0.22, 1.0], \"metallic\": 0.35, \"roughness\": 0.28 },\n")
+    s.push("          { \"name\": \"Accent\", \"base_color\": [0.16, 0.72, 0.96, 1.0], \"metallic\": 0.55, \"roughness\": 0.22, \"emissive\": [0.15, 0.65, 1.0] }\n")
+    s.push("        ],\n")
+    s.push("        \"bones\": [\n")
+    s.push("          { \"name\": \"Root\", \"parent\": -1, \"translation\": [0, 0, 0] },\n")
+    s.push("          { \"name\": \"Torso\", \"parent\": 0, \"translation\": [0, 0.9, 0] },\n")
+    s.push("          { \"name\": \"Arm\", \"parent\": 1, \"translation\": [0.42, 0.55, 0] }\n")
+    s.push("        ],\n")
+    s.push("        \"objects\": [\n")
+    s.push("          { \"name\": \"BaseBody\", \"kind\": \"box\", \"size\": [0.58, 0.95, 0.36], \"translation\": [0, 0.9, 0], \"material_idx\": 0, \"parent_bone\": \"Torso\" },\n")
+    s.push("          { \"name\": \"ChestEmblem\", \"kind\": \"extrude\", \"profile\": [[-0.16,-0.16],[0.16,-0.16],[0.16,0.16],[-0.16,0.16]], \"axis\": \"z\", \"min_d\": 0.16, \"max_d\": 0.24, \"bevel_offset\": 0.02, \"bevel_segments\": 2, \"translation\": [0, 1.15, 0], \"material_idx\": 1, \"parent_bone\": \"Torso\" },\n")
+    s.push("          { \"name\": \"RightArm\", \"kind\": \"box\", \"size\": [0.22, 0.75, 0.22], \"translation\": [0.0, 0.25, 0], \"material_idx\": 0, \"parent_bone\": \"Arm\" },\n")
+    s.push("          { \"name\": \"HeadOrb\", \"kind\": \"sphere\", \"radius\": 0.26, \"rings\": 10, \"sectors\": 16, \"translation\": [0, 1.62, 0], \"material_idx\": 0, \"parent_bone\": \"Torso\" }\n")
+    s.push("        ]\n")
+    s.push("      }\n")
+    s.push("    },\n")
+    s.push("    { \"name\": \"plinth\", \"kind\": \"cylinder\", \"radius\": 1.15, \"height\": 0.22, \"color\": [0.16, 0.18, 0.22, 1.0], \"metallic\": 0.6, \"roughness\": 0.32 },\n")
+    s.push("    { \"name\": \"halo_ring\", \"kind\": \"torus\", \"radius\": 1.35, \"color\": [0.95, 0.72, 0.24, 1.0], \"metallic\": 0.85, \"roughness\": 0.18, \"emissive\": [0.45, 0.30, 0.05] }\n")
+    s.push("  ],\n")
+    s.push("  \"instances\": [\n")
+    s.push("    {\n")
+    s.push("      \"name\": \"stage_plinth\",\n")
+    s.push("      \"asset\": \"plinth\",\n")
+    s.push("      \"pos\": [0.0, 0.11, 0.0]\n")
+    s.push("    },\n")
+    s.push("    {\n")
+    s.push("      \"name\": \"hero\",\n")
+    s.push("      \"asset\": \"hero_rig\",\n")
+    s.push("      \"pos\": [0.0, 0.22, 0.0],\n")
+    s.push("      \"rot_keys\": [[0, 0, -24, 0, \"ease\"], [$f2, 0, 28, 0, \"ease\"], [$f3, 0, -10, 0, \"ease\"]],\n")
+    s.push("      \"emissive_scale_keys\": [[0, 0.6, \"ease\"], [$f1, 1.8, \"ease\"], [$f3, 1.2, \"ease\"]],\n")
+    s.push("      \"bone_tracks\": [\n")
+    s.push("        { \"bone\": \"Torso\", \"rot_keys\": [[0, 0, 0, -4, \"ease\"], [$f2, 6, 0, 4, \"ease\"], [$f3, 0, 0, 0, \"ease\"]] },\n")
+    s.push("        { \"bone\": \"Arm\", \"rot_keys\": [[0, 0, 0, -15, \"ease\"], [$f1, 0, 0, -110, \"ease\"], [$f2, 0, 0, -45, \"ease\"], [$f3, 0, 0, -135, \"ease\"]] }\n")
+    s.push("      ]\n")
+    s.push("    },\n")
+    s.push("    {\n")
+    s.push("      \"name\": \"ring\",\n")
+    s.push("      \"asset\": \"halo_ring\",\n")
+    s.push("      \"pos_keys\": [[0, 0.0, 1.2, -0.5, \"ease\"], [$f3, 0.0, 1.45, -0.5, \"ease\"]],\n")
+    s.push("      \"rot_keys\": [[0, 90, 0, 0, \"linear\"], [$f3, 90, 180, 0, \"linear\"]],\n")
+    s.push("      \"scale_keys\": [[0, 0.85, 0.85, 0.85, \"ease\"], [$f2, 1.08, 1.08, 1.08, \"ease\"], [$f3, 1.0, 1.0, 1.0, \"ease\"]]\n")
+    s.push("    }\n")
+    s.push("  ],\n")
+    s.push("  \"lights\": [\n")
+    s.push("    {\n")
+    s.push("      \"name\": \"key_softbox\",\n")
+    s.push("      \"type\": \"area\",\n")
+    s.push("      \"pos\": [3.2, 4.2, 3.6],\n")
+    s.push("      \"target\": [0.0, 1.1, 0.0],\n")
+    s.push("      \"color\": [1.0, 0.94, 0.86],\n")
+    s.push("      \"intensity\": 9.5,\n")
+    s.push("      \"width\": 2.6,\n")
+    s.push("      \"height\": 2.2\n")
+    s.push("    },\n")
+    s.push("    {\n")
+    s.push("      \"name\": \"rim_spot\",\n")
+    s.push("      \"type\": \"spot\",\n")
+    s.push("      \"pos\": [-2.8, 3.2, -2.0],\n")
+    s.push("      \"target\": [0.0, 1.2, 0.0],\n")
+    s.push("      \"color\": [0.35, 0.72, 1.0],\n")
+    s.push("      \"intensity\": 7.0,\n")
+    s.push("      \"cone_deg\": 36.0,\n")
+    s.push("      \"haze\": 0.55\n")
+    s.push("    },\n")
+    s.push("    {\n")
+    s.push("      \"name\": \"marquee_wall\",\n")
+    s.push("      \"type\": \"bulb_grid\",\n")
+    s.push("      \"pos\": [0.0, 1.55, -2.6],\n")
+    s.push("      \"target\": [0.0, 1.4, 2.0],\n")
+    s.push("      \"color\": [1.0, 0.74, 0.30],\n")
+    s.push("      \"intensity\": 3.8,\n")
+    s.push("      \"width\": 3.4,\n")
+    s.push("      \"height\": 2.2,\n")
+    s.push("      \"rows\": 5,\n")
+    s.push("      \"cols\": 7,\n")
+    s.push("      \"bulb_radius\": 0.065,\n")
+    s.push("      \"pattern\": \"row_sweep\",\n")
+    s.push("      \"ignition_keys\": [[0, 0.1, \"ease\"], [$f1, 1.0, \"ease\"], [$f3, 1.0, \"step\"]],\n")
+    s.push("      \"flicker_keys\": [[0, 0.35, \"ease\"], [$f2, 0.08, \"ease\"], [$f3, 0.18, \"ease\"]]\n")
+    s.push("    }\n")
+    s.push("  ],\n")
+    s.push("  \"shots\": [\n")
+    s.push("    {\n")
+    s.push("      \"id\": \"01\",\n")
+    s.push("      \"start_frame\": 0,\n")
+    s.push("      \"end_frame\": $f1,\n")
+    s.push("      \"camera\": {\n")
+    s.push("        \"eye_keys\": [[0, 0.0, 1.8, 6.2, \"ease\"], [$s1_len, 0.6, 1.6, 4.6, \"ease\"]],\n")
+    s.push("        \"target\": [0.0, 1.25, -0.3],\n")
+    s.push("        \"lens_mm\": 35.0,\n")
+    s.push("        \"roll_keys\": [[0, -4.0, \"ease\"], [$s1_len, 2.0, \"ease\"]]\n")
+    s.push("      },\n")
+    s.push("      \"post_fx\": { \"exposure\": 0.05, \"vignette\": 0.35, \"bloom_strength\": 0.25 }\n")
+    s.push("    },\n")
+    s.push("    {\n")
+    s.push("      \"id\": \"02\",\n")
+    s.push("      \"start_frame\": $f1,\n")
+    s.push("      \"end_frame\": $f2,\n")
+    s.push("      \"active_lights\": [\"key_softbox\", \"rim_spot\"],\n")
+    s.push("      \"camera\": {\n")
+    s.push("        \"eye_keys\": [[0, -2.4, 1.9, 2.8, \"ease\"], [$s2_len, -1.2, 1.5, 2.5, \"ease\"]],\n")
+    s.push("        \"target\": [0.0, 1.25, 0.0],\n")
+    s.push("        \"fov_deg\": 32.0,\n")
+    s.push("        \"shake\": 0.04\n")
+    s.push("      },\n")
+    s.push("      \"post_fx\": { \"bw_contrast\": 0.92, \"flash_frames\": 2, \"vignette\": 0.42 }\n")
+    s.push("    },\n")
+    s.push("    {\n")
+    s.push("      \"id\": \"03\",\n")
+    s.push("      \"start_frame\": $f2,\n")
+    s.push("      \"end_frame\": $f3,\n")
+    s.push("      \"camera\": {\n")
+    s.push("        \"eye_keys\": [[0, 1.4, 1.5, 3.8, \"ease\"], [$s3_len, 2.2, 2.1, 5.4, \"ease\"]],\n")
+    s.push("        \"target\": [0.0, 1.2, -0.2],\n")
+    s.push("        \"lens_keys\": [[0, 42.0, \"ease\"], [$s3_len, 28.0, \"ease\"]],\n")
+    s.push("        \"shake\": 0.02\n")
+    s.push("      },\n")
+    s.push("      \"post_fx\": { \"exposure\": 0.1, \"bloom_strength\": 0.4, \"vignette\": 0.25, \"fade_out_frames\": 2 }\n")
+    s.push("    }\n")
+    s.push("  ]\n")
+    s.push("}\n")
+    s
+}
+
+// ---------------------------------------------------------------------------
+// CLI Entrypoints: `film-demo` and `film`
+// ---------------------------------------------------------------------------
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try { Option.Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    try { Option.Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+priv fn write_stdout(s: str) -> i32 needs { std.sys.Stdio } {
+    let ok = try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok { 0i32 } else { 1i32 }
+}
+
+pub fn run_film_demo(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let out_path = ""
+    let width: u32 = 320u32
+    let height: u32 = 240u32
+    let fps: u32 = 24u32
+    let frames: u64 = 24u64
+    let samples: u32 = 4u32
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--width" || a == "-w") && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v >= 16u64 { width = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if (a == "--height" || a == "-h") && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v >= 16u64 { height = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--fps" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v >= 1u64 { fps = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--frames" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v >= 6u64 { frames = v }
+            i = i + 2u64; continue
+        }
+        if a == "--samples" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v >= 1u64 { samples = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a.starts_with("-") { return blender_blood.cli.unknown_flag(a) }
+        if out_path.is_empty() { out_path = a.clone() }
+        i = i + 1u64
+    }
+
+    if out_path.is_empty() {
+        std.sys.Stdio.eprintln("blender-blood film-demo: usage: blender-blood film-demo <out.json> [--width W] [--height H] [--fps F] [--frames N] [--samples S]")
+        return 2i32
+    }
+
+    let json = generate_demo_film_json(width, height, fps, frames, samples)
+    let jb = std.bytes.Bytes.with_capacity(json.len())
+    jb.push_str(json)
+    let ok = try {
+        std.sys.Fs.write(out_path, jb.into_vec())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("blender-blood film-demo: failed to write $out_path")
+        return 1i32
+    }
+    0i32
+}
+
+priv fn resolve_film_gpu(raw: str) -> (blender_blood.render_backend.GpuBackend, bool) {
+    let low = blender_blood.cli.to_ascii_lower(raw.trim())
+    if blender_blood.render_backend.parse_gpu_backend(low) is .Some(b) {
+        return (b, true)
+    }
+    (blender_blood.render_backend.GpuBackend.Auto, false)
+}
+
+priv fn is_video_output(path: str) -> bool {
+    let low = blender_blood.cli.to_ascii_lower(path)
+    low.ends_with(".mp4") || low.ends_with(".mov") || low.ends_with(".mkv") || low.ends_with(".webm")
+}
+
+// CLI: blender-blood film <film.json> <out.mp4|out.png|frames_dir>
+//      [--engine raster|mt|pathtrace] [--gpu auto|cpu|metal] [--threads N]
+//      [--samples N] [--bounces N] [--width W] [--height H] [--fps F]
+//      [--audio audio.wav] [--shot ID] [--frame N] [--mobile] [--fast-mobile] [--no-mobile]
+pub fn run_film(args: Vec<str>) -> i32
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, blender_blood.sys_native.NativeSys, blender_blood.render_backend.NativeBackend }
+{
+    let film_path = ""
+    let out_path = ""
+    let engine = "raster"
+    let gpu_raw = "auto"
+    let req_threads: u32 = 0u32
+    let ov_samples: Option<u32> = .None
+    let ov_bounces: Option<u32> = .None
+    let ov_width: Option<u32> = .None
+    let ov_height: Option<u32> = .None
+    let ov_fps: Option<u32> = .None
+    let ov_audio = ""
+    let shot_id = ""
+    let ov_frame: Option<u64> = .None
+    let run_mobile = false
+    let fast_mobile = false
+    let quiet = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--engine" && i + 1u64 < args.len() {
+            let e = blender_blood.cli.to_ascii_lower(args[i + 1u64].trim())
+            if e != "raster" && e != "mt" && e != "pathtrace" {
+                std.sys.Stdio.eprintln("blender-blood film: invalid --engine (expected raster|mt|pathtrace)")
+                return 2i32
+            }
+            engine = e
+            i = i + 2u64; continue
+        }
+        if a == "--gpu" && i + 1u64 < args.len() {
+            gpu_raw = args[i + 1u64].clone()
+            let (_, valid) = resolve_film_gpu(gpu_raw)
+            if !valid {
+                std.sys.Stdio.eprintln("blender-blood film: invalid --gpu (expected auto|cpu|metal|cuda|vulkan)")
+                return 2i32
+            }
+            i = i + 2u64; continue
+        }
+        if a == "--threads" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { req_threads = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--samples" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v > 0u64 { ov_samples = .Some(v.to_u32()) }
+            i = i + 2u64; continue
+        }
+        if a == "--bounces" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v > 0u64 { ov_bounces = .Some(v.to_u32()) }
+            i = i + 2u64; continue
+        }
+        if (a == "--width" || a == "-w") && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v >= 16u64 { ov_width = .Some(v.to_u32()) }
+            i = i + 2u64; continue
+        }
+        if (a == "--height" || a == "-h") && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v >= 16u64 { ov_height = .Some(v.to_u32()) }
+            i = i + 2u64; continue
+        }
+        if a == "--fps" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v >= 1u64 { ov_fps = .Some(v.to_u32()) }
+            i = i + 2u64; continue
+        }
+        if a == "--audio" && i + 1u64 < args.len() {
+            ov_audio = args[i + 1u64].clone()
+            i = i + 2u64; continue
+        }
+        if a == "--shot" && i + 1u64 < args.len() {
+            shot_id = args[i + 1u64].clone()
+            i = i + 2u64; continue
+        }
+        if a == "--frame" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { ov_frame = .Some(v) }
+            i = i + 2u64; continue
+        }
+        if a == "--mobile" { run_mobile = true; i = i + 1u64; continue }
+        if a == "--fast-mobile" { fast_mobile = true; run_mobile = false; i = i + 1u64; continue }
+        if a == "--no-mobile" { run_mobile = false; fast_mobile = false; i = i + 1u64; continue }
+        if a == "--quiet" { quiet = true; i = i + 1u64; continue }
+        if a.starts_with("-") { return blender_blood.cli.unknown_flag(a) }
+        if film_path.is_empty() { film_path = a.clone() }
+        else if out_path.is_empty() { out_path = a.clone() }
+        i = i + 1u64
+    }
+
+    if film_path.is_empty() || out_path.is_empty() {
+        std.sys.Stdio.eprintln("blender-blood film: usage: blender-blood film <film.json> <out.mp4|out.png|frames_dir> [--engine raster|mt|pathtrace] [--gpu auto|cpu|metal] [--threads N] [--samples N] [--bounces N] [--width W] [--height H] [--fps F] [--audio audio.wav] [--shot ID] [--frame N] [--mobile] [--fast-mobile]")
+        return 2i32
+    }
+
+    let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(film_path)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(raw_bytes) = raw_opt else {
+        std.sys.Stdio.eprintln("blender-blood film: failed to read $film_path")
+        return 1i32
+    }
+    let spec_opt: Option<FilmSpec> = try { Option.Some(parse_film_json(raw_bytes.view_of())?) } catch { std.Malformed { .. } => Option.None }
+    let .Some(spec) = spec_opt else {
+        std.sys.Stdio.eprintln("blender-blood film: invalid film JSON: $film_path")
+        return 1i32
+    }
+
+    let base_dir = dir_from_path(film_path)
+    let fps = ov_fps ?? spec.fps
+    let raw_w = ov_width ?? spec.width
+    let raw_h = ov_height ?? spec.height
+    let samples = ov_samples ?? spec.samples
+    let bounces = ov_bounces ?? spec.bounces
+    let audio_path = if !ov_audio.is_empty() { ov_audio.clone() } else { resolve_rel_path(base_dir, spec.audio) }
+    let (gpu_backend, _) = resolve_film_gpu(gpu_raw)
+    let threads = blender_blood.render_backend.resolve_threads_env(req_threads)
+
+    let is_video = is_video_output(out_path)
+    let is_single_png = blender_blood.cli.to_ascii_lower(out_path).ends_with(".png")
+    let w = if is_video { (raw_w / 2u32) * 2u32 } else { raw_w }
+    let h = if is_video { (raw_h / 2u32) * 2u32 } else { raw_h }
+    if w < 2u32 { w = 2u32 }
+    if h < 2u32 { h = 2u32 }
+
+    let assets_opt: Option<Vec<LoadedAsset>> = try {
+        Option.Some(load_film_assets(spec, base_dir)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+    }
+    let .Some(assets) = assets_opt else {
+        std.sys.Stdio.eprintln("blender-blood film: failed to load one or more assets in $film_path")
+        return 1i32
+    }
+
+    // Determine frame range
+    let total_frames = total_film_frames(spec)
+    let start_f: u64 = 0u64
+    let end_f: u64 = total_frames
+    if !shot_id.is_empty() {
+        let .Some(sidx) = find_shot_by_id(spec, shot_id) else {
+            std.sys.Stdio.eprintln("blender-blood film: shot id not found: $shot_id")
+            return 2i32
+        }
+        let sh = spec.shots[sidx]
+        if ov_frame is .Some(lf) {
+            start_f = sh.start_frame + lf
+            end_f = start_f + 1u64
+        } else {
+            start_f = sh.start_frame
+            end_f = sh.end_frame
+        }
+    } else if ov_frame is .Some(gf) {
+        start_f = gf
+        end_f = gf + 1u64
+    } else if is_single_png {
+        start_f = 0u64
+        end_f = 1u64
+    }
+    if end_f <= start_f {
+        std.sys.Stdio.eprintln("blender-blood film: empty frame range")
+        return 2i32
+    }
+
+    // Prepare environment map (loaded once for mt / pathtrace engines)
+    let env = if engine == "raster" {
+        blender_blood.pathtrace.PtEnv.empty()
+    } else if !spec.hdri.is_empty() {
+        let hfull = resolve_rel_path(base_dir, spec.hdri)
+        let hraw: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(hfull)?) } catch { std.sys.IoError { .. } => Option.None }
+        if hraw is .Some(hb) {
+            let decoded: Option<blender_blood.pathtrace.PtEnv> = try {
+                Option.Some(blender_blood.pathtrace.decode_radiance_hdr(hb.view_of())?)
+            } catch {
+                std.Malformed { .. } => Option.None
+            }
+            if decoded is .Some(de) { de } else { blender_blood.pathtrace.generate_studio_env(spec.env_preset, 128u32, 64u32) }
+        } else {
+            blender_blood.pathtrace.generate_studio_env(spec.env_preset, 128u32, 64u32)
+        }
+    } else {
+        blender_blood.pathtrace.generate_studio_env(spec.env_preset, 128u32, 64u32)
+    }
+    env.strength = spec.env_strength
+    env.rot_rad = blender_blood.math3d.deg_to_rad(spec.env_rot_deg)
+
+    // Setup output sink: raw-RGBA pipe into ffmpeg, single PNG, or frames directory
+    let pipe: u64 = 0u64
+    if is_video {
+        let .Some(ffmpeg_bin) = blender_blood.sys_native.discover_binary("ffmpeg", ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]) else {
+            std.sys.Stdio.eprintln("blender-blood film: ffmpeg not found on PATH")
+            return 127i32
+        }
+        let ff_args = Vec.new<str>()
+        ff_args.push("-loglevel"); ff_args.push("error"); ff_args.push("-y")
+        ff_args.push("-f"); ff_args.push("rawvideo")
+        ff_args.push("-pix_fmt"); ff_args.push("rgba")
+        ff_args.push("-s"); ff_args.push("${w}x${h}")
+        ff_args.push("-r"); ff_args.push("$fps")
+        ff_args.push("-i"); ff_args.push("-")
+        if !audio_path.is_empty() {
+            ff_args.push("-i"); ff_args.push(audio_path.clone())
+        }
+        ff_args.push("-pix_fmt"); ff_args.push("yuv420p")
+        if fast_mobile {
+            ff_args.push("-c:v"); ff_args.push("libx264")
+            ff_args.push("-preset"); ff_args.push("veryfast")
+            ff_args.push("-profile:v"); ff_args.push("main")
+            ff_args.push("-b:v"); ff_args.push("520k")
+            ff_args.push("-maxrate"); ff_args.push("600k")
+            ff_args.push("-bufsize"); ff_args.push("1200k")
+            ff_args.push("-movflags"); ff_args.push("+faststart")
+        } else {
+            ff_args.push("-c:v"); ff_args.push("libx264")
+            ff_args.push("-crf"); ff_args.push("18")
+            ff_args.push("-preset"); ff_args.push("fast")
+            ff_args.push("-movflags"); ff_args.push("+faststart")
+        }
+        if !audio_path.is_empty() {
+            ff_args.push("-c:a"); ff_args.push("aac")
+            ff_args.push("-b:a"); ff_args.push("128k")
+            ff_args.push("-shortest")
+        } else {
+            ff_args.push("-an")
+        }
+        ff_args.push(out_path.clone())
+
+        pipe = blender_blood.sys_native.open_stdin_pipe(ffmpeg_bin, ff_args)
+        if pipe == 0u64 {
+            std.sys.Stdio.eprintln("blender-blood film: failed to open ffmpeg raw-RGBA pipe")
+            return 1i32
+        }
+    } else if !is_single_png {
+        let mk_ok = try {
+            std.sys.Fs.make_dir_all(out_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !mk_ok {
+            std.sys.Stdio.eprintln("blender-blood film: failed to create frames directory: $out_path")
+            return 1i32
+        }
+    }
+
+    // Static BVH & packed-buffer cache across frames
+    let cache_valid = false
+    let cache_sig: u64 = 0u64
+    let cached_sc = blender_blood.render.RenderScene.new()
+    let cached_bounds = blender_blood.math3d.Aabb.empty()
+    let cached_bvh_ready = false
+    let cached_bvh = blender_blood.pathtrace.PtBvh {
+        nodes: Vec.new<blender_blood.pathtrace.PtNode>(),
+        tris: Vec.new<blender_blood.pathtrace.PtTri>(),
+        bounds: blender_blood.math3d.Aabb.empty(),
+    }
+    let cached_nodes_f32 = Vec.new<f32>()
+    let cached_tris_f32 = Vec.new<f32>()
+    let cached_tri_mats = Vec.new<i32>()
+    let cached_mats_f32 = Vec.new<f32>()
+    let cached_extras = blender_blood.pathtrace.PtSceneExtras.empty()
+    let bvh_builds: u64 = 0u64
+    let bvh_reuses: u64 = 0u64
+    let used_backend_name = if engine == "mt" {
+        blender_blood.render_backend.backend_name(blender_blood.render_backend.active_backend(gpu_backend))
+    } else {
+        "cpu"
+    }
+
+    let t0 = std.sys.Clock.now()
+    let rendered_frames: u64 = 0u64
+    let gf = start_f
+    while gf < end_f {
+        let sidx = find_shot_for_frame(spec, gf) ?? (spec.shots.len() - 1u64)
+        let shot = spec.shots[sidx]
+        let local_u64 = if gf >= shot.start_frame { gf - shot.start_frame } else { 0u64 }
+        let shot_len = if shot.end_frame > shot.start_frame { shot.end_frame - shot.start_frame } else { 1u64 }
+        let scene_frame = if shot.post_fx.has_freeze_frame { shot.post_fx.freeze_frame.to_f64() } else { gf.to_f64() }
+
+        let cam = evaluate_shot_camera(shot, local_u64.to_f64(), fps, spec)
+        let (area_lights, haze_lights, bulb_mesh, bulb_hash) = evaluate_lights(spec, shot, scene_frame)
+        let sig = compute_geometry_signature(spec, shot, assets, scene_frame, bulb_hash)
+
+        if !cache_valid || sig != cache_sig {
+            cached_sc = build_frame_render_scene(spec, shot, assets, scene_frame, mut bulb_mesh)
+            cached_bounds = cached_sc.compute_aabb()
+            cached_bvh_ready = false
+            cache_valid = true
+            cache_sig = sig
+        } else {
+            bvh_reuses = bvh_reuses + 1u64
+        }
+
+        let fb = blender_blood.render.Framebuffer.new(w, h)
+        if engine == "raster" {
+            fb = blender_blood.render.render_scene(cached_sc, cam, w, h)
+        } else if engine == "mt" {
+            if !cached_bvh_ready && !cached_sc.indices.is_empty() {
+                cached_bvh = blender_blood.pathtrace.build_pt_bvh(cached_sc)
+                cached_nodes_f32 = blender_blood.pathtrace.pack_bvh_nodes_f32(cached_bvh)
+                let (tf, tm) = blender_blood.pathtrace.pack_bvh_tris_f32(cached_bvh)
+                cached_tris_f32 = tf
+                cached_tri_mats = tm
+                cached_mats_f32 = blender_blood.pathtrace.pack_materials_f32(cached_sc, cached_extras)
+                cached_bvh_ready = true
+                bvh_builds = bvh_builds + 1u64
+            }
+            if cached_bvh_ready {
+                let lights_f32 = blender_blood.pathtrace.pack_lights_f32(area_lights.view_of())
+                let floor_y = if spec.auto_floor && cached_bounds.valid { cached_bounds.min.y - 0.002 } else { spec.floor_y }
+                let flags: u32 = blender_blood.render_backend.FLAG_DENOISE
+                if spec.enable_floor { flags = flags | blender_blood.render_backend.FLAG_FLOOR }
+                let params = blender_blood.render_backend.pack_pt_params(
+                    cam.eye, cam.target, cam.up, cam.fov_deg,
+                    w, h, samples, bounces, (1337u64 + gf * 7919u64).to_u32(),
+                    1.0, spec.env_strength, blender_blood.math3d.deg_to_rad(spec.env_rot_deg),
+                    floor_y, spec.floor_roughness, spec.floor_reflect,
+                    flags, env.width, env.height,
+                )
+                let used_id = blender_blood.render_backend.trace_pt_flat(
+                    cached_nodes_f32.view_of(),
+                    cached_tris_f32.view_of(),
+                    cached_tri_mats.view_of(),
+                    cached_mats_f32.view_of(),
+                    lights_f32.view_of(),
+                    env.rgb.view_of(),
+                    params.view_of(),
+                    gpu_backend,
+                    threads,
+                    mut fb.pixels.view_of_mut(),
+                )
+                if used_id > 0i32 {
+                    used_backend_name = blender_blood.render_backend.backend_name(blender_blood.render_backend.backend_from_id(used_id))
+                }
+            } else {
+                fb.clear_gradient(spec.bg_top, spec.bg_bot)
+            }
+        } else {
+            // engine == "pathtrace"
+            if !cached_bvh_ready && !cached_sc.indices.is_empty() {
+                cached_bvh = blender_blood.pathtrace.build_pt_bvh(cached_sc)
+                cached_bvh_ready = true
+                bvh_builds = bvh_builds + 1u64
+            }
+            if cached_bvh_ready {
+                let opts = blender_blood.pathtrace.PtOptions.default()
+                opts.samples = samples
+                opts.bounces = bounces
+                opts.preset = spec.env_preset.clone()
+                opts.env_strength = spec.env_strength
+                opts.env_rot_deg = spec.env_rot_deg
+                opts.enable_floor = spec.enable_floor
+                opts.floor_roughness = spec.floor_roughness
+                opts.floor_reflect = spec.floor_reflect
+                opts.bg_top = spec.bg_top
+                opts.bg_bot = spec.bg_bot
+                opts.seed = 1337u64 + gf * 7919u64
+                opts.threads = threads
+                opts.gpu_mode = gpu_raw.clone()
+                let buf = blender_blood.pathtrace.PtBuffer.new(w, h)
+                blender_blood.pathtrace.pathtrace_tile(
+                    cached_bvh, cached_sc, cached_extras, cam, w, h, opts, env, area_lights,
+                    0u32, 0u32, w, h, mut buf,
+                )
+                if opts.denoise {
+                    blender_blood.pathtrace.denoise_hdr(mut buf, opts.denoise_strength)
+                }
+                fb = blender_blood.pathtrace.tonemap_to_framebuffer(buf, 0.0, false)
+            } else {
+                fb.clear_gradient(spec.bg_top, spec.bg_bot)
+            }
+        }
+
+        // Apply volumetric spot/point haze & per-shot post-FX
+        apply_volumetric_haze(mut fb, cam, haze_lights)
+        apply_post_fx(mut fb, shot.post_fx, local_u64, shot_len)
+
+        if is_video {
+            if !blender_blood.sys_native.write_stdin_pipe(pipe, fb.pixels.view_of()) {
+                let _ = blender_blood.sys_native.close_stdin_pipe(pipe)
+                std.sys.Stdio.eprintln("blender-blood film: ffmpeg pipe write failed on frame $gf")
+                return 1i32
+            }
+        } else if is_single_png {
+            let png = blender_blood.render.encode_png(fb)
+            let ok = try { std.sys.Fs.write(out_path, png)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok {
+                std.sys.Stdio.eprintln("blender-blood film: failed to write $out_path")
+                return 1i32
+            }
+        } else {
+            let fname = std.path.join(out_path, "frame_${pad4(rendered_frames)}.png")
+            let png = blender_blood.render.encode_png(fb)
+            let ok = try { std.sys.Fs.write(fname, png)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok {
+                std.sys.Stdio.eprintln("blender-blood film: failed to write $fname")
+                return 1i32
+            }
+        }
+        rendered_frames = rendered_frames + 1u64
+        gf = gf + 1u64
+    }
+
+    if is_video {
+        let rc = blender_blood.sys_native.close_stdin_pipe(pipe)
+        if rc != 0i32 {
+            std.sys.Stdio.eprintln("blender-blood film: ffmpeg exited with code $rc")
+            return rc
+        }
+        if blender_blood.shoot.should_run_mobile_post_encode(fast_mobile, run_mobile, w, h, fps) {
+            if blender_blood.sys_native.discover_binary("mobile-video", []) is .Some(mv_bin) {
+                let mrc = blender_blood.sys_native.run_program(mv_bin, [out_path.clone()])
+                if mrc != 0i32 {
+                    std.sys.Stdio.eprintln("blender-blood film: mobile-video exited with code $mrc")
+                    return mrc
+                }
+            }
+        }
+    }
+
+    let t1 = std.sys.Clock.now()
+    let elapsed_ms = if t1 >= t0 { (t1 - t0) / 1000000u64 } else { 0u64 }
+    let ms_per_frame = if rendered_frames > 0u64 { elapsed_ms / rendered_frames } else { 0u64 }
+    if !quiet {
+        let _ = write_stdout("{\"film\":\"${spec.name}\",\"engine\":\"$engine\",\"backend\":\"$used_backend_name\",\"frames\":$rendered_frames,\"width\":$w,\"height\":$h,\"fps\":$fps,\"bvh_builds\":$bvh_builds,\"bvh_reuses\":$bvh_reuses,\"elapsed_ms\":$elapsed_ms,\"ms_per_frame\":$ms_per_frame}\n")
+    }
+    0i32
+}

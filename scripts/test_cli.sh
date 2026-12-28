@@ -644,4 +644,78 @@ for v in front back left right top bottom; do
 done
 pass "pathtrace subcommand + --engine pathtrace on render and shots"
 
+# 19. Pure-Blood multi-shot film engine (`film-demo` -> single PNG, frames dir, streaming MP4, mt & pathtrace)
+"$BIN" film-demo "$TMP/demo_film.json" --width 160 --height 120 --fps 12 --frames 12 --samples 2
+[ -s "$TMP/demo_film.json" ] || fail "film-demo json empty"
+
+# Single-still look-dev (--shot 01 --frame 0 -> PNG)
+"$BIN" film "$TMP/demo_film.json" "$TMP/film_still.png" --engine raster --shot 01 --frame 0
+[ -s "$TMP/film_still.png" ] || fail "film still PNG empty"
+"$BIN" inspect "$TMP/film_still.png" | grep -q '"format": "png"' || fail "film_still.png invalid PNG"
+
+# Multi-threaded / GPU BVH path-trace still (--engine mt)
+"$BIN" film "$TMP/demo_film.json" "$TMP/film_mt.png" --engine mt --gpu cpu --threads 2 --shot 01 --frame 0 --width 96 --height 72 --samples 2 --bounces 2
+[ -s "$TMP/film_mt.png" ] || fail "film mt PNG empty"
+"$BIN" inspect "$TMP/film_mt.png" | grep -q '"format": "png"' || fail "film_mt.png invalid PNG"
+
+# Frame directory dump
+"$BIN" film "$TMP/demo_film.json" "$TMP/film_frames" --engine raster --shot 02 --width 96 --height 72 --quiet
+[ -s "$TMP/film_frames/frame_0000.png" ] || fail "film frames dir missing frame_0000.png"
+"$BIN" inspect "$TMP/film_frames/frame_0000.png" | grep -q '"format": "png"' || fail "film frame_0000.png invalid"
+
+# Direct raw-RGBA streaming into ffmpeg -> MP4 (+ optional audio + ffprobe verification)
+if command -v ffmpeg >/dev/null 2>&1; then
+    ffmpeg -loglevel error -y -f lavfi -i "sine=frequency=440:duration=1.2" "$TMP/film_audio.wav"
+    "$BIN" film "$TMP/demo_film.json" "$TMP/film_out.mp4" --engine raster --audio "$TMP/film_audio.wav" --fast-mobile > "$TMP/film_report.json"
+    [ -s "$TMP/film_out.mp4" ] || fail "film_out.mp4 empty"
+    grep -q '"frames":12' "$TMP/film_report.json" || fail "film report frames mismatch: $(cat "$TMP/film_report.json")"
+    if command -v ffprobe >/dev/null 2>&1; then
+        ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,nb_frames -of default=nw=1 "$TMP/film_out.mp4" > "$TMP/film_probe.txt"
+        grep -q "width=160" "$TMP/film_probe.txt" || fail "ffprobe width mismatch: $(cat "$TMP/film_probe.txt")"
+        grep -q "height=120" "$TMP/film_probe.txt" || fail "ffprobe height mismatch: $(cat "$TMP/film_probe.txt")"
+        ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of default=nw=1 "$TMP/film_out.mp4" | grep -q "codec_name=aac" || fail "ffprobe missing aac audio stream"
+    fi
+fi
+
+# Static-geometry camera-pan BVH reuse check
+cat > "$TMP/static_cam.json" << 'EOF'
+{
+  "name": "StaticCamReuse",
+  "fps": 24,
+  "width": 96,
+  "height": 72,
+  "samples": 2,
+  "bounces": 2,
+  "assets": [
+    { "name": "orb", "kind": "sphere", "radius": 0.8, "color": [0.9, 0.35, 0.25, 1.0], "metallic": 0.3, "roughness": 0.25 }
+  ],
+  "instances": [
+    { "name": "hero", "asset": "orb", "pos": [0, 0.8, 0] }
+  ],
+  "lights": [
+    { "name": "key", "type": "area", "pos": [2.5, 3.0, 2.5], "target": [0, 0.8, 0], "color": [1, 0.95, 0.9], "intensity": 8.0, "width": 2.0, "height": 2.0 }
+  ],
+  "shots": [
+    {
+      "id": "01",
+      "start_frame": 0,
+      "end_frame": 6,
+      "camera": {
+        "eye_keys": [[0, -2.5, 1.4, 3.5, "ease"], [6, 2.5, 1.4, 3.5, "ease"]],
+        "target": [0, 0.8, 0],
+        "fov_deg": 38
+      }
+    }
+  ]
+}
+EOF
+"$BIN" film "$TMP/static_cam.json" "$TMP/static_frames" --engine mt --threads 2 > "$TMP/static_report.json"
+grep -q '"bvh_builds":1' "$TMP/static_report.json" || fail "expected bvh_builds:1 on static camera pan: $(cat "$TMP/static_report.json")"
+grep -q '"bvh_reuses":5' "$TMP/static_report.json" || fail "expected bvh_reuses:5 on static camera pan: $(cat "$TMP/static_report.json")"
+
+# Negative checks
+if "$BIN" film "$TMP/demo_film.json" "$TMP/bad_shot.png" --shot nonexistent --frame 0 >/dev/null 2>&1; then fail "film accepted bad --shot"; fi
+if "$BIN" film "$TMP/demo_film.json" "$TMP/bad_eng.png" --engine invalid >/dev/null 2>&1; then fail "film accepted bad --engine"; fi
+pass "film-demo + multi-shot film engine (still PNG, mt, frames dir, streaming MP4+audio, ffprobe)"
+
 echo "==> ALL $PASS CLI E2E TESTS PASSED!"
