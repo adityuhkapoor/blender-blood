@@ -34,13 +34,19 @@ priv fn run_info() -> i32
     msg.push("platform: $plat/$arch (cpus=$cpus)\n")
     msg.push("upstream_blender: $real_bin\n")
     msg.push("formats: glb, gltf, obj+mtl, stl (bin/ascii), ply (bin/ascii), fbx (binary 7.x), blend (raw/gzip/zstd + SDNA)\n")
-    msg.push("features: inspect, audit (--max-tris), convert, decimate (weighted QEM), sweep, lod, build (author/bevel/UV/normals/materials/pose), render (PBR+shadow+SSAO), turntable, safe execv fallback\n")
+    msg.push("features: inspect, audit (--max-tris), convert (incl. .blend in/out, .gltf, axis/rotate/translate), merge, decimate (weighted QEM), sweep, lod, build (author/bevel/UV/normals/materials/pose), render (PBR+shadow+SSAO), turntable, fallback-stats/gaps, safe execv fallback\n")
     write_out_quiet(msg)
+}
+
+priv fn elapsed_us_since(start_ns: u64) -> u64 needs { std.sys.Clock } {
+    let end_ns = std.sys.Clock.now()
+    if end_ns >= start_ns { (end_ns - start_ns) / 1000u64 } else { 0u64 }
 }
 
 priv fn dispatch(mut args: Vec<str>) -> i32
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, blender_blood.sys_native.NativeSys }
 {
+    let start_ns = std.sys.Clock.now()
     let requested = !args.is_empty() && args[0u64] == "--allow-upstream"
     if requested {
         try { let _ = args.remove(0u64)? } catch { std.NotFound => return 2i32 }
@@ -76,6 +82,8 @@ priv fn dispatch(mut args: Vec<str>) -> i32
                 blender_blood.cli.run_blend_audit(args)
             } else if cmd == "convert" {
                 blender_blood.cli.run_convert(args)
+            } else if cmd == "merge" {
+                blender_blood.cli.run_merge(args)
             } else if cmd == "decimate" {
                 blender_blood.cli.run_decimate(args)
             } else if cmd == "sweep" {
@@ -98,19 +106,26 @@ priv fn dispatch(mut args: Vec<str>) -> i32
                 blender_blood.shoot.run_reel(args)
             } else if cmd == "demo" {
                 blender_blood.cli.run_demo(args)
+            } else if cmd == "fallback-stats" || cmd == "gaps" {
+                blender_blood.fallback_ledger.run_fallback_stats(args)
             } else {
                 write_out_quiet(blender_blood.cli.help_text())
             }
         }
         blender_blood.cli.DispatchMode.FallbackUpstream => {
+            let sum = blender_blood.fallback_ledger.sanitize_summary(args)
             if !passthrough {
+                let (lmode, lreason) = blender_blood.fallback_ledger.classify_blocked_args(args)
+                blender_blood.fallback_ledger.record(lmode, lreason, sum, elapsed_us_since(start_ns))
                 std.sys.Stdio.eprintln("[blender-blood] automatic fallback to upstream Blender is disabled.")
-                std.sys.Stdio.eprintln("[blender-blood] use native subcommands: blender-blood build | shots | blend-audit | reel | render | compare | sheet | inspect | sweep")
+                std.sys.Stdio.eprintln("[blender-blood] use native subcommands: blender-blood build | shots | blend-audit | reel | render | compare | sheet | inspect | sweep | convert | merge")
                 std.sys.Stdio.eprintln("[blender-blood] if upstream Blender is truly unavoidable, rerun with: BLOOD_ALLOW_UPSTREAM=1 BLOOD_FALLBACK_REASON=\"<gap>\"")
                 blender_blood.cli.unsupported_hint()
                 return 1i32
             }
             if !blender_blood.fallback.authorize(args, true) { return 2i32 }
+            let bypass_reason = std.sys.Env.var("BLOOD_FALLBACK_REASON") ?? "explicit-upstream"
+            blender_blood.fallback_ledger.record("explicit-bypass", bypass_reason, sum, elapsed_us_since(start_ns))
             if blender_blood.sys_native.discover_real_blender() is .Some(real_bin) {
                 return blender_blood.sys_native.exec_in_place(real_bin, args)
             }

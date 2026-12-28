@@ -372,4 +372,50 @@ if command -v ffmpeg >/dev/null 2>&1; then
 fi
 pass "multi-view shots, compare sheet, grid sheet and reel video"
 
+# 11. Fallback & gap ledger (fallback-stats / gaps / --json / --clear / disabled)
+LEDGER="$TMP/cache/blender-blood/fallbacks.jsonl"
+export BLENDER_BLOOD_FALLBACK_LOG="$LEDGER"
+"$BIN" fallback-stats --clear >/dev/null
+"$BIN" fallback-stats --json | grep -q '"total":0' || fail "empty ledger json"
+
+set +e
+"$BIN" -b "$TMP/secret_scene.blend" -P "$TMP/secret_script.py" -- --secret-arg >/dev/null 2>&1
+"$BIN" --factory-startup >/dev/null 2>&1
+"$BIN" inspect "$TMP/sphere.glb" --unknown-flag-xyz >/dev/null 2>&1
+BLOOD_ALLOW_UPSTREAM=1 BLOOD_FALLBACK_REASON="ledger smoke" "$BIN" --version >/dev/null 2>&1
+set -e
+
+[ -s "$LEDGER" ] || fail "ledger file was not created"
+if grep -Eq 'secret_scene|secret_script|secret-arg' "$LEDGER"; then fail "sensitive arg leaked to fallback ledger"; fi
+"$BIN" fallback-stats --json > "$TMP/ledger_stats.json"
+grep -q '"total":4' "$TMP/ledger_stats.json" || fail "expected 4 ledger entries: $(cat "$TMP/ledger_stats.json")"
+grep -q '"mode":"bpy-script"' "$TMP/ledger_stats.json" || fail "missing bpy-script mode"
+grep -q '"mode":"unsupported"' "$TMP/ledger_stats.json" || fail "missing unsupported mode"
+grep -q '"mode":"explicit-bypass"' "$TMP/ledger_stats.json" || fail "missing explicit-bypass mode"
+"$BIN" gaps | grep -q "python-script-disabled" || fail "gaps alias table output"
+
+BLENDER_BLOOD_FALLBACK_LOG=0 "$BIN" --factory-startup >/dev/null 2>&1 || true
+"$BIN" fallback-stats --json | grep -q '"total":4' || fail "disabled ledger still wrote"
+"$BIN" fallback-stats --clear --json | grep -q '"total":0' || fail "clear ledger json"
+[ ! -f "$LEDGER" ] || fail "ledger file still exists after --clear"
+pass "fallback-stats/gaps ledger (record, sanitize, json, alias, disable, clear)"
+
+# 12. Native .blend -> .glb / .glb -> .blend / .gltf / axis+rotate+translate / merge
+"$BIN" convert "$TMP/authored.blend" "$TMP/from_blend.glb"
+"$BIN" inspect "$TMP/from_blend.glb" | grep -q '"format": "glb"' || fail "blend -> glb inspect"
+"$BIN" convert "$TMP/sphere.glb" "$TMP/roundtrip.gltf"
+grep -q 'data:application/octet-stream;base64,' "$TMP/roundtrip.gltf" || fail "gltf base64 uri missing"
+"$BIN" inspect "$TMP/roundtrip.gltf" | grep -q '"format": "gltf"' || fail "gltf inspect"
+"$BIN" convert "$TMP/sphere.glb" "$TMP/sphere_out.blend"
+"$BIN" inspect "$TMP/sphere_out.blend" | grep -q '"format": "blend"' || fail "glb -> blend inspect"
+"$BIN" convert "$TMP/sphere.glb" "$TMP/xformed.glb" --axis zup-to-yup --rotate 0,90,0 --translate 2,0,-1
+"$BIN" inspect "$TMP/xformed.glb" | grep -q '"format": "glb"' || fail "xformed glb inspect"
+"$BIN" demo "$TMP/box.glb" --shape box
+"$BIN" merge "$TMP/merged.glb" "$TMP/box.glb" "$TMP/sphere.glb" --ground --recompute-normals
+MERGED_TRIS="$("$BIN" inspect "$TMP/merged.glb" | grep '"triangles"' | sed 's/[^0-9]//g')"
+BOX_TRIS="$("$BIN" inspect "$TMP/box.glb" | grep '"triangles"' | sed 's/[^0-9]//g')"
+SPH_TRIS="$("$BIN" inspect "$TMP/sphere.glb" | grep '"triangles"' | sed 's/[^0-9]//g')"
+[ "$MERGED_TRIS" -eq "$((BOX_TRIS + SPH_TRIS))" ] || fail "merged tris mismatch: $MERGED_TRIS != $BOX_TRIS + $SPH_TRIS"
+pass "native .blend<->.glb, .gltf, axis/rotate/translate, and merge"
+
 echo "==> ALL $PASS CLI E2E TESTS PASSED!"

@@ -12,7 +12,9 @@ Clean-room, hyper-optimized 3D asset pipeline and headless Blender CLI accelerat
   - **Blender `.blend` Binary & SDNA Inspector (`.blend`):** native `BLENDER` magic parser supporting uncompressed, gzip, and Zstandard (including seekable multi-frame) `.blend` files across classic 12-byte (32/64-bit, LE/BE) and Blender 5.0+ 17-byte `LargeBHead8` headers. Parses `DNA1` SDNA structs/fields dynamically to report scenes, objects, meshes (vertex & face counts), armatures, materials, images, cameras, lights, actions, and render frame ranges in milliseconds without launching Blender.
 - **Fast Geometry & Asset Processing Engine:**
   - `inspect` / `audit`: JSON report of vertex/triangle counts, bounding box/extents, surface area, signed volume, UV coverage & OOB checks, degenerate triangles, boundary & non-manifold edges, watertightness, bone hierarchy depth, material/texture slots, and CI triangle-budget gating (`--max-tris N` exits `1` on violation).
-  - `convert`: instant cross-format conversion with `--scale`, `--center`, `--ground`, `--recompute-normals`, `--flip-winding`, and `--triangulate`.
+  - `convert`: instant cross-format conversion across GLB, standalone base64 `.gltf`, OBJ, STL, PLY, FBX (input), and `.blend` (input with packed PNG textures + output SDNA container), with `--scale`, `--translate X,Y,Z`, `--rotate X,Y,Z`, `--axis zup-to-yup|yup-to-zup`, `--center`, `--ground`, `--recompute-normals`, `--flip-winding`, and `--triangulate`.
+  - `merge`: combine multiple 3D assets (including `.blend`) into a single GLB/glTF/OBJ/STL/PLY/`.blend`, remapping materials and submesh ranges.
+  - `fallback-stats` / `gaps`: inspect or clear the sanitized JSONL ledger of unsupported features, blocked `bpy` scripts, and explicit upstream bypasses (`--json`, `--clear`).
   - `decimate` / `lod`: Garland-Heckbert **Quadric Error Metric (QEM)** edge-collapse mesh decimator with boundary preservation, normal-flip rejection, UV interpolation, `--ratio` / `--target-tris`, and multi-LOD batch generation (`--lods 0.5,0.25,0.1`).
   - `render` / `turntable`: pure-Blood headless **PBR (GGX) + 3×3 PCF shadow map + ground contact shadow + 8-tap SSAO + Fresnel rim-light + ACES tonemapping** software rasterizer producing RFC 2083 PNGs or multi-angle turnaround contact sheets in tens of milliseconds.
 - **Safe Blender CLI Drop-In Compatibility:**
@@ -84,8 +86,17 @@ blood check && blood lint && blood test
 blender-blood inspect scene.blend
 blender-blood audit model.glb --max-tris 8000
 
-# Convert with transforms
-blender-blood convert model.fbx model.glb --scale 0.01 --ground --recompute-normals
+# Convert with transforms (including .blend input/output and standalone .gltf)
+blender-blood convert model.fbx model.glb --scale 0.01 --axis zup-to-yup --ground --recompute-normals
+blender-blood convert scene.blend scene.glb
+blender-blood convert model.glb model.gltf
+
+# Merge multiple assets into a single GLB
+blender-blood merge combined.glb part_a.obj part_b.blend --ground --recompute-normals
+
+# Inspect or clear recorded unsupported flags, bpy scripts, and upstream bypasses
+blender-blood fallback-stats --json
+blender-blood gaps --clear
 
 # QEM decimation & batch LODs
 blender-blood decimate highpoly.glb midpoly.glb --target-tris 4000
@@ -103,8 +114,9 @@ blender-blood -b scene.blend -P custom_script.py   # fails loudly (exit 1); opt 
 ### Environment Controls
 
 - `BLENDER_BLOOD_REAL_BIN=/path/to/Blender` — explicit upstream Blender path for opted-in pre-run `execv` fallback.
-- Automatic silent fallback to upstream Blender is **disabled** by default: unrequested `-P`/`--python` or unsupported Blender CLI flags exit `1` and direct callers to native subcommands (`build`, `shots`, `blend-audit`, `reel`, `render`, `compare`, `sheet`, `inspect`, `sweep`).
-- To explicitly opt into upstream Blender when unavoidable, pass `--allow-upstream` or set `BLOOD_ALLOW_UPSTREAM=1` (or `BLENDER_BLOOD_PASSTHROUGH=1`) **and** provide a nonblank `BLOOD_FALLBACK_REASON`. For example: `BLOOD_ALLOW_UPSTREAM=1 BLOOD_FALLBACK_REASON="compare renderer output" blender-blood --version`. Each opted-in handoff appends a UTC timestamp, tool, argument category and count, and reason to `~/.local/state/blood-usage.jsonl` (or `BLOOD_USAGE_LOG`). Keep reasons free of sensitive information. Logging failures warn on stderr and allow the opted-in handoff to proceed.
+- `BLENDER_BLOOD_FALLBACK_LOG=<path|0|off|false>` — override or disable the sanitized JSONL fallback/gap ledger (default: `$XDG_CACHE_HOME/blender-blood/fallbacks.jsonl`, then `$HOME/.cache/blender-blood/fallbacks.jsonl`, then `/tmp/blender-blood-cache/fallbacks.jsonl`). Auto-rotates to `<path>.1` at ~1 MiB. Records only UTC unix timestamp, tool, mode (`unsupported`, `bpy-script`, `explicit-bypass`), reason, sanitized flag/extension summary, and elapsed microseconds — never full paths, script source, args after `--`, or secrets.
+- Automatic silent fallback to upstream Blender is **disabled** by default: unrequested `-P`/`--python` or unsupported Blender CLI flags exit `1`, log to the fallback ledger, and direct callers to native subcommands (`build`, `shots`, `blend-audit`, `reel`, `render`, `compare`, `sheet`, `inspect`, `sweep`, `convert`, `merge`).
+- To explicitly opt into upstream Blender when unavoidable, pass `--allow-upstream` or set `BLOOD_ALLOW_UPSTREAM=1` (or `BLENDER_BLOOD_PASSTHROUGH=1`) **and** provide a nonblank `BLOOD_FALLBACK_REASON`. For example: `BLOOD_ALLOW_UPSTREAM=1 BLOOD_FALLBACK_REASON="compare renderer output" blender-blood --version`. Each opted-in handoff logs to both the fallback ledger and `~/.local/state/blood-usage.jsonl` (or `BLOOD_USAGE_LOG`). Keep reasons free of sensitive information. Logging failures warn on stderr and allow the opted-in handoff to proceed.
 
 ## Architecture
 
@@ -124,6 +136,7 @@ blender-blood -b scene.blend -P custom_script.py   # fails loudly (exit 1); opt 
 | `src/render.blood` | Pure-Blood PBR + PCF shadow map + SSAO + rim-light rasterizer & RFC 2083 PNG codec |
 | `src/author.blood` | Declarative scene builder (bevel/loft/relief, UVs, weighted corner normals, PBR+PNG, FK/LBS pose) |
 | `src/blend_write.blood` | Compact 64-bit LE `.blend` SDNA writer with packed PNG image blocks |
+| `src/fallback_ledger.blood` | Sanitized JSONL fallback/gap ledger, rotation, and `fallback-stats`/`gaps` CLI |
 | `src/cli.blood` | Subcommand handlers & side-effect-safe pre-run dispatch planner |
 | `c/sys_shim.c` | Minimal portable C shim for `execv`, CPU count, and executable probe |
 

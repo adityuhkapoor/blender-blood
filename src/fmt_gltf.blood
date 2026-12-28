@@ -919,200 +919,51 @@ priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
 
 // Export canonical Mesh into a valid, spec-compliant glTF 2.0 binary GLB byte vector.
 pub fn encode_glb_bytes(m: blender_blood.mesh.Mesh) -> Vec<u8> {
-    let vcount = m.positions.len()
-    let icount = m.indices.len()
-    let has_nrm = m.normals.len() == vcount && vcount > 0u64
-    let has_uv = m.uvs.len() == vcount && vcount > 0u64
+    encode_glb_with_ext(m, Vec.new<GlbMaterialExt>(), .None)
+}
 
-    let bounds = blender_blood.mesh.compute_aabb(m)
-    let bmin = if bounds.valid { bounds.min } else { blender_blood.math3d.VEC3_ZERO }
-    let bmax = if bounds.valid { bounds.max } else { blender_blood.math3d.VEC3_ZERO }
-
-    // Pack BIN chunk: positions (f32x3), optional normals (f32x3), optional UVs (f32x2), indices (u32)
-    let pos_len = vcount * 12u64
-    let nrm_off = pos_len
-    let nrm_len = if has_nrm { vcount * 12u64 } else { 0u64 }
-    let uv_off = nrm_off + nrm_len
-    let uv_len = if has_uv { vcount * 8u64 } else { 0u64 }
-    let idx_off = uv_off + uv_len
-    let idx_len = icount * 4u64
-    let bin_raw_len = idx_off + idx_len
-
-    let bin = std.bytes.Bytes.with_capacity(bin_raw_len + 4u64)
-    for p in m.positions {
-        blender_blood.math3d.push_f32_le(mut bin, p.x)
-        blender_blood.math3d.push_f32_le(mut bin, p.y)
-        blender_blood.math3d.push_f32_le(mut bin, p.z)
+// Export canonical Mesh into a self-contained glTF 2.0 JSON file using an embedded
+// base64 data URI buffer (zero external .bin file required).
+pub fn encode_gltf_json_bytes(m: blender_blood.mesh.Mesh) -> Vec<u8> {
+    let glb = encode_glb_with_ext(m, Vec.new<GlbMaterialExt>(), .None)
+    let gv = glb.view_of()
+    if gv.len() < 28u64 {
+        return Vec.new<u8>()
     }
-    if has_nrm {
-        for nrm in m.normals {
-            blender_blood.math3d.push_f32_le(mut bin, nrm.x)
-            blender_blood.math3d.push_f32_le(mut bin, nrm.y)
-            blender_blood.math3d.push_f32_le(mut bin, nrm.z)
+    let json_len = blender_blood.math3d.read_u32_le(gv, 12u64).to_u64()
+    let json_end = 20u64 + json_len
+    if json_end + 8u64 > gv.len() {
+        return Vec.new<u8>()
+    }
+    let bin_len = blender_blood.math3d.read_u32_le(gv, json_end).to_u64()
+    let bin_start = json_end + 8u64
+    let bin_end = bin_start + bin_len
+    if bin_end > gv.len() {
+        return Vec.new<u8>()
+    }
+    let json_s = std.text.from_utf8_lossy(gv[20u64..json_end])
+    let trimmed = json_s.trim()
+    let b64 = std.enc.base64_str(gv[bin_start..bin_end], std.enc.Base64.Standard)
+    let needle = "\"buffers\":[{\"byteLength\":$bin_len}]"
+    let replacement = "\"buffers\":[{\"byteLength\":$bin_len,\"uri\":\"data:application/octet-stream;base64,$b64\"}]"
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + b64.len() + 64u64)
+    let pos_opt: Option<u64> = try { Option.Some(trimmed.find(needle)?) } catch { std.NotFound => Option.None }
+    if pos_opt is .Some(pos) {
+        let j: u64 = 0u64
+        while j < pos {
+            out.push_byte(trimmed.byte(j))
+            j = j + 1u64
         }
-    }
-    if has_uv {
-        for uv in m.uvs {
-            blender_blood.math3d.push_f32_le(mut bin, uv.x)
-            blender_blood.math3d.push_f32_le(mut bin, uv.y)
+        out.push_str(replacement)
+        let after = pos + needle.len()
+        while after < trimmed.len() {
+            out.push_byte(trimmed.byte(after))
+            after = after + 1u64
         }
+    } else {
+        out.push_str(trimmed)
     }
-    // One index accessor per submesh/material, sharing vertex buffers.
-    // Keep first-seen order even if faces alternate materials.
-    let batches = Vec.new<Vec<u32>>()
-    let materials = Vec.new<i32>()
-    let groups = Map.new<u64,u64>()
-    let group = 0u64
-    let t = 0u64
-    while t < m.tri_count() {
-        if group + 1u64 < m.submeshes.len() && m.submeshes[group + 1u64].tri_start == t {
-            group = group + 1u64
-        }
-        let mat = if t < m.tri_materials.len() { m.tri_materials[t] } else { -1i32 }
-        let slot = if mat >= 0i32 { mat.to_u64() + 1u64 } else { 0u64 }
-        let key = (group << 32u64) | slot
-        let batch = groups.lookup(key) ?? batches.len()
-        if batch == batches.len() {
-            groups.insert(key,batch)
-            batches.push(Vec.new<u32>())
-            materials.push(mat)
-        }
-        batches[batch].push(m.indices[t*3u64])
-        batches[batch].push(m.indices[t*3u64 + 1u64])
-        batches[batch].push(m.indices[t*3u64 + 2u64])
-        t = t + 1u64
-    }
-    for batch in batches {
-        for idx in batch { bin.push_u32_le(idx) }
-    }
-    while bin.len() % 4u64 != 0u64 {
-        bin.push_byte(0u8)
-    }
-
-    // Build JSON chunk
-    let js = std.bytes.Bytes.with_capacity(1024u64)
-    js.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"blender-blood\"},")
-    js.push_str("\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"Root\",\"mesh\":0}],")
-
-    // Materials
-    let has_mat = !m.materials.is_empty()
-    if has_mat {
-        js.push_str("\"materials\":[")
-        let mi: u64 = 0u64
-        while mi < m.materials.len() {
-            if mi > 0u64 { js.push_byte(44u8) }
-            let mat = m.materials[mi]
-            js.push_str("{\"name\":"); push_json_str(mut js, mat.name)
-            js.push_str(",\"pbrMetallicRoughness\":{\"baseColorFactor\":[")
-            blender_blood.math3d.push_f64_fixed(mut js, mat.base_color[0u64], 4u64); js.push_byte(44u8)
-            blender_blood.math3d.push_f64_fixed(mut js, mat.base_color[1u64], 4u64); js.push_byte(44u8)
-            blender_blood.math3d.push_f64_fixed(mut js, mat.base_color[2u64], 4u64); js.push_byte(44u8)
-            blender_blood.math3d.push_f64_fixed(mut js, mat.base_color[3u64], 4u64)
-            js.push_str("],\"metallicFactor\":"); blender_blood.math3d.push_f64_fixed(mut js, mat.metallic, 4u64)
-            js.push_str(",\"roughnessFactor\":"); blender_blood.math3d.push_f64_fixed(mut js, mat.roughness, 4u64)
-            js.push_str("}}")
-            mi = mi + 1u64
-        }
-        js.push_str("],")
-    }
-
-    // Accessor indices: 0 = POSITION, optional NORMAL, optional TEXCOORD_0, then INDICES
-    let next_acc: u64 = 1u64
-    let nrm_acc_id: i64 = -1i64
-    if has_nrm { nrm_acc_id = next_acc.to_i64(); next_acc = next_acc + 1u64 }
-    let uv_acc_id: i64 = -1i64
-    if has_uv { uv_acc_id = next_acc.to_i64(); next_acc = next_acc + 1u64 }
-    let idx_acc_id: i64 = -1i64
-    if icount > 0u64 { idx_acc_id = next_acc.to_i64(); next_acc = next_acc + 1u64 }
-
-    js.push_str("\"meshes\":[{\"name\":\"Mesh\",\"primitives\":[")
-    let bi = 0u64
-    while bi < batches.len() || bi == 0u64 {
-        if bi > 0u64 { js.push_byte(44u8) }
-        js.push_str("{\"attributes\":{\"POSITION\":0")
-        if nrm_acc_id >= 0i64 { js.push_str(",\"NORMAL\":"); js.push_i64(nrm_acc_id) }
-        if uv_acc_id >= 0i64 { js.push_str(",\"TEXCOORD_0\":"); js.push_i64(uv_acc_id) }
-        js.push_byte(125u8)
-        if idx_acc_id >= 0i64 { js.push_str(",\"indices\":"); js.push_i64(idx_acc_id + bi.to_i64()) }
-        if bi < materials.len() && materials[bi] >= 0i32 && materials[bi].to_u64() < m.materials.len() {
-            js.push_str(",\"material\":")
-            js.push_i64(materials[bi].to_i64())
-        }
-        js.push_byte(125u8)
-        bi = bi + 1u64
-    }
-    js.push_str("]}],")
-
-    // Buffers
-    js.push_str("\"buffers\":[{\"byteLength\":"); js.push_u64(bin.len()); js.push_str("}],")
-
-    // BufferViews
-    js.push_str("\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":"); js.push_u64(pos_len); js.push_str(",\"target\":34962}")
-    if has_nrm {
-        js.push_str(",{\"buffer\":0,\"byteOffset\":"); js.push_u64(nrm_off)
-        js.push_str(",\"byteLength\":"); js.push_u64(nrm_len); js.push_str(",\"target\":34962}")
-    }
-    if has_uv {
-        js.push_str(",{\"buffer\":0,\"byteOffset\":"); js.push_u64(uv_off)
-        js.push_str(",\"byteLength\":"); js.push_u64(uv_len); js.push_str(",\"target\":34962}")
-    }
-    if icount > 0u64 {
-        js.push_str(",{\"buffer\":0,\"byteOffset\":"); js.push_u64(idx_off)
-        js.push_str(",\"byteLength\":"); js.push_u64(idx_len); js.push_str(",\"target\":34963}")
-    }
-    js.push_str("],")
-
-    // Accessors
-    js.push_str("\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":"); js.push_u64(vcount)
-    js.push_str(",\"type\":\"VEC3\",\"min\":[")
-    blender_blood.math3d.push_f64_fixed(mut js, bmin.x, 6u64); js.push_byte(44u8)
-    blender_blood.math3d.push_f64_fixed(mut js, bmin.y, 6u64); js.push_byte(44u8)
-    blender_blood.math3d.push_f64_fixed(mut js, bmin.z, 6u64)
-    js.push_str("],\"max\":[")
-    blender_blood.math3d.push_f64_fixed(mut js, bmax.x, 6u64); js.push_byte(44u8)
-    blender_blood.math3d.push_f64_fixed(mut js, bmax.y, 6u64); js.push_byte(44u8)
-    blender_blood.math3d.push_f64_fixed(mut js, bmax.z, 6u64)
-    js.push_str("]}")
-    let bv_cursor: u64 = 1u64
-    if has_nrm {
-        js.push_str(",{\"bufferView\":"); js.push_u64(bv_cursor)
-        js.push_str(",\"componentType\":5126,\"count\":"); js.push_u64(vcount); js.push_str(",\"type\":\"VEC3\"}")
-        bv_cursor = bv_cursor + 1u64
-    }
-    if has_uv {
-        js.push_str(",{\"bufferView\":"); js.push_u64(bv_cursor)
-        js.push_str(",\"componentType\":5126,\"count\":"); js.push_u64(vcount); js.push_str(",\"type\":\"VEC2\"}")
-        bv_cursor = bv_cursor + 1u64
-    }
-    let offset = 0u64
-    for batch in batches {
-        js.push_str(",{\"bufferView\":"); js.push_u64(bv_cursor)
-        js.push_str(",\"byteOffset\":"); js.push_u64(offset)
-        js.push_str(",\"componentType\":5125,\"count\":"); js.push_u64(batch.len()); js.push_str(",\"type\":\"SCALAR\"}")
-        offset = offset + batch.len()*4u64
-    }
-    js.push_str("]}")
-
-    // Pad JSON chunk with ASCII spaces (0x20) to 4-byte boundary per glTF 2.0 spec
-    while js.len() % 4u64 != 0u64 {
-        js.push_byte(32u8)
-    }
-
-    let total_len = 12u64 + 8u64 + js.len() + 8u64 + bin.len()
-    let glb = std.bytes.Bytes.with_capacity(total_len)
-    glb.push_u32_le(GLB_MAGIC)
-    glb.push_u32_le(2u32)
-    glb.push_u32_le(total_len.to_u32())
-
-    glb.push_u32_le(js.len().to_u32())
-    glb.push_u32_le(GLB_CHUNK_JSON)
-    glb.push_bytes(js.view_of())
-
-    glb.push_u32_le(bin.len().to_u32())
-    glb.push_u32_le(GLB_CHUNK_BIN)
-    glb.push_bytes(bin.view_of())
-
-    glb.into_vec()
+    out.into_vec()
 }
 
 // Extended material authoring properties exported alongside canonical Mesh materials.

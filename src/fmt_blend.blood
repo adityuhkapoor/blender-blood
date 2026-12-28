@@ -1778,6 +1778,453 @@ pub fn blend_mesh_to_mesh(
     m
 }
 
+priv fn is_default_backdrop_name(name: str) -> bool {
+    name == "Cyc" || name == "Stage" || name == "Backdrop" || name == "StudioFloor"
+}
+
+// Convert a decoded BlendScene into a single canonical Mesh plus optional GlbMaterialExt
+// entries containing embedded packed PNG textures and emission strengths.
+// Preserves object world transforms, authored corner normals, object material slot overrides,
+// submesh boundaries, and optional Z-up->Y-up / glTF V-flip conversions.
+pub fn blend_scene_to_mesh_with_exts(
+    bscene: BlendScene,
+    convert_yup: bool,
+    flip_v: bool,
+) -> (blender_blood.mesh.Mesh, Vec<blender_blood.fmt_gltf.GlbMaterialExt>) {
+    let out = blender_blood.mesh.Mesh.new("blend")
+    let mat_exts = Vec.new<blender_blood.fmt_gltf.GlbMaterialExt>()
+    let mat_cache = Map.new<str, i32>()
+
+    let has_non_backdrop = false
+    for obj in bscene.objects {
+        if obj.obj_type == 1i32 && !obj.hide_render && !obj.mesh_name.is_empty() && !is_default_backdrop_name(obj.name) {
+            has_non_backdrop = true
+            break
+        }
+    }
+
+    for obj in bscene.objects {
+        if obj.obj_type != 1i32 || obj.hide_render || obj.mesh_name.is_empty() {
+            continue
+        }
+        if has_non_backdrop && is_default_backdrop_name(obj.name) {
+            continue
+        }
+        let .Some(mi) = bscene.find_mesh(obj.mesh_name) else { continue }
+        if mi >= bscene.meshes.len() { continue }
+        let bm = bscene.meshes[mi]
+        let tris = bm.indices.len() / 3u64
+        if tris == 0u64 || bm.positions.is_empty() { continue }
+
+        // Resolve material slots (object override slots take priority over mesh slots)
+        let slot_count = std.f64.max(obj.material_slots.len().to_f64(), bm.material_names.len().to_f64()).to_u64()
+        let slot_map = Vec.new<i32>()
+        let si: u64 = 0u64
+        while si < slot_count {
+            let mname = if si < obj.material_slots.len() && !obj.material_slots[si].is_empty() {
+                obj.material_slots[si]
+            } else if si < bm.material_names.len() {
+                bm.material_names[si]
+            } else {
+                ""
+            }
+            if mname.is_empty() {
+                slot_map.push(-1i32)
+            } else if mat_cache.lookup(mname) is .Some(cached_idx) {
+                slot_map.push(cached_idx)
+            } else {
+                let new_idx = out.materials.len().to_i32()
+                let mat = blender_blood.mesh.Material.default_named(mname)
+                let ext = blender_blood.fmt_gltf.GlbMaterialExt.empty()
+                if bscene.find_material(mname) is .Some(bmat_i) && bmat_i < bscene.materials.len() {
+                    let bmat = bscene.materials[bmat_i]
+                    mat.base_color = bmat.base_color
+                    mat.metallic = bmat.metallic
+                    mat.roughness = bmat.roughness
+                    mat.emissive = bmat.emissive
+                    ext.emissive_strength = if bmat.emission_strength > 0.0 { bmat.emission_strength } else { 1.0 }
+                    if !bmat.base_color_image_name.is_empty() {
+                        mat.has_base_color_tex = true
+                        mat.texture_name = bmat.base_color_image_name.clone()
+                        if bscene.find_image(bmat.base_color_image_name) is .Some(bimg_i) && bimg_i < bscene.images.len() {
+                            let bimg = bscene.images[bimg_i]
+                            if !bimg.packed_bytes.is_empty() {
+                                for pb in bimg.packed_bytes {
+                                    ext.png_bytes.push(pb)
+                                }
+                            }
+                        }
+                    }
+                }
+                out.materials.push(move mat)
+                mat_exts.push(move ext)
+                mat_cache.insert(mname.clone(), new_idx)
+                slot_map.push(new_idx)
+            }
+            si = si + 1u64
+        }
+
+        let v_off = out.positions.len().to_u32()
+        let tri_start = out.tri_count()
+        let wm = obj.world_mat
+        let corners = tris * 3u64
+        let has_uv = bm.corner_uvs.len() == corners
+        let has_cn = bm.corner_normals.len() == corners
+
+        // Ensure UV array stays aligned across multi-object scenes
+        if has_uv && out.uvs.len() != v_off.to_u64() {
+            out.uvs = Vec.filled<blender_blood.math3d.Vec2>(v_off.to_u64(), blender_blood.math3d.VEC2_ZERO)
+        }
+        if out.normals.len() != v_off.to_u64() {
+            out.normals = Vec.filled<blender_blood.math3d.Vec3>(v_off.to_u64(), blender_blood.math3d.VEC3_Y)
+        }
+
+        let c: u64 = 0u64
+        while c < corners {
+            let vi = bm.indices[c].to_u64()
+            let p_local = if vi < bm.positions.len() { bm.positions[vi] } else { blender_blood.math3d.VEC3_ZERO }
+            let p_w = wm.transform_point(p_local)
+            out.positions.push(if convert_yup { zup_to_yup(p_w) } else { p_w })
+            let n_local = if has_cn { bm.corner_normals[c] } else { blender_blood.math3d.VEC3_Y }
+            let n_w = wm.transform_dir(n_local)
+            out.normals.push(if convert_yup { zup_to_yup(n_w) } else { n_w })
+            if has_uv {
+                let uv = bm.corner_uvs[c]
+                out.uvs.push(if flip_v { blender_blood.math3d.Vec2.new(uv.x, 1.0 - uv.y) } else { uv })
+            } else if out.uvs.len() == v_off.to_u64() + c {
+                out.uvs.push(blender_blood.math3d.VEC2_ZERO)
+            }
+            out.indices.push(v_off + c.to_u32())
+            c = c + 1u64
+        }
+
+        let first_mat: i64 = -1i64
+        let t: u64 = 0u64
+        while t < tris {
+            let raw_slot = if t < bm.tri_materials.len() { bm.tri_materials[t] } else { 0i32 }
+            let mapped = if raw_slot >= 0i32 && raw_slot.to_u64() < slot_map.len() {
+                slot_map[raw_slot.to_u64()]
+            } else {
+                -1i32
+            }
+            if t == 0u64 { first_mat = mapped.to_i64() }
+            out.tri_materials.push(mapped)
+            t = t + 1u64
+        }
+        out.submeshes.push(blender_blood.mesh.SubMesh {
+            name: obj.name.clone(),
+            material_idx: first_mat,
+            tri_start,
+            tri_count: tris,
+        })
+    }
+    (out, mat_exts)
+}
+
+pub fn blend_scene_to_mesh(bscene: BlendScene, convert_yup: bool) -> blender_blood.mesh.Mesh {
+    let (m, _) = blend_scene_to_mesh_with_exts(bscene, convert_yup, false)
+    m
+}
+
+// Decode compact 64-bit LE .blend files written by blender_blood.blend_write.encode_blend_bytes,
+// preserving full geometry, vertex normals, UVs, PBR materials, packed PNGs, and object hierarchy.
+priv fn load_compact_blend_scene(
+    data: [u8],
+    bt: BlockTable,
+    version_str: str,
+    compression: str,
+    be: bool,
+) -> BlendScene {
+    let data_by_ptr = Map.new<u64, u64>()
+    let img_name_by_ptr = Map.new<u64, str>()
+    let mesh_name_by_ptr = Map.new<u64, str>()
+    let obj_name_by_ptr = Map.new<u64, str>()
+    let nblk = bt.blocks.len()
+
+    let bi: u64 = 0u64
+    while bi < nblk {
+        let blk = bt.blocks[bi]
+        if blk.old_ptr != 0u64 {
+            if blk.code_is_data {
+                data_by_ptr.insert(blk.old_ptr, bi)
+            } else if bt.codes[bi] == "IM" {
+                img_name_by_ptr.insert(blk.old_ptr, read_block_id_name(data, blk, 16u64))
+            } else if bt.codes[bi] == "ME" {
+                mesh_name_by_ptr.insert(blk.old_ptr, read_block_id_name(data, blk, 16u64))
+            } else if bt.codes[bi] == "OB" {
+                obj_name_by_ptr.insert(blk.old_ptr, read_block_id_name(data, blk, 16u64))
+            }
+        }
+        bi = bi + 1u64
+    }
+
+    let images = Vec.new<BlendImage>()
+    let materials = Vec.new<BlendMaterial>()
+    let meshes = Vec.new<BlendMesh>()
+    let objects = Vec.new<BlendObject>()
+    let parent_invs = Vec.new<blender_blood.math3d.Mat4>()
+    let image_index = Map.new<str, u64>()
+    let material_index = Map.new<str, u64>()
+    let mesh_index = Map.new<str, u64>()
+    let object_index = Map.new<str, u64>()
+    let all_mat_names = Vec.new<str>()
+
+    // Pass 1: IM and MA so material names are ready when decoding ME.
+    let i: u64 = 0u64
+    while i < nblk {
+        let code = bt.codes[i]
+        let blk = bt.blocks[i]
+        let ps = blk.payload_start
+        if code == "IM" && blk.payload_len >= 96u64 {
+            let name = read_block_id_name(data, blk, 16u64)
+            let pf_ptr = read_u64_e(data, ps + 88u64, be)
+            let packed_bytes = Vec.new<u8>()
+            if pf_ptr != 0u64 && data_by_ptr.lookup(pf_ptr) is .Some(pf_idx) {
+                let pf_blk = bt.blocks[pf_idx]
+                if pf_blk.payload_len >= 16u64 {
+                    let sz_i = read_i32_e(data, pf_blk.payload_start, be)
+                    let d_ptr = read_u64_e(data, pf_blk.payload_start + 8u64, be)
+                    if sz_i > 0i32 && d_ptr != 0u64 && data_by_ptr.lookup(d_ptr) is .Some(d_idx) {
+                        let d_blk = bt.blocks[d_idx]
+                        let copy_n = sz_i.to_u64()
+                        if copy_n <= d_blk.payload_len {
+                            let k: u64 = 0u64
+                            while k < copy_n {
+                                packed_bytes.push(data[d_blk.payload_start + k])
+                                k = k + 1u64
+                            }
+                        }
+                    }
+                }
+            }
+            image_index.insert(name.clone(), images.len())
+            images.push(BlendImage { name, packed_bytes })
+        } else if code == "MA" && blk.payload_len >= 144u64 {
+            let name = read_block_id_name(data, blk, 16u64)
+            let r = read_f32_e(data, ps + 88u64, be)
+            let g = read_f32_e(data, ps + 92u64, be)
+            let b = read_f32_e(data, ps + 96u64, be)
+            let a = read_f32_e(data, ps + 100u64, be)
+            let metallic = read_f32_e(data, ps + 104u64, be)
+            let roughness = read_f32_e(data, ps + 108u64, be)
+            let er = read_f32_e(data, ps + 120u64, be)
+            let eg = read_f32_e(data, ps + 124u64, be)
+            let eb = read_f32_e(data, ps + 128u64, be)
+            let em_str = read_f32_e(data, ps + 132u64, be)
+            let img_ptr = read_u64_e(data, ps + 136u64, be)
+            let img_name = if img_ptr != 0u64 { img_name_by_ptr.lookup(img_ptr) ?? "" } else { "" }
+            all_mat_names.push(name.clone())
+            material_index.insert(name.clone(), materials.len())
+            materials.push(BlendMaterial {
+                name,
+                base_color: [r, g, b, a],
+                metallic,
+                roughness,
+                emissive: [er, eg, eb],
+                emission_strength: em_str,
+                base_color_image_name: img_name,
+            })
+        }
+        i = i + 1u64
+    }
+
+    // Pass 2: ME and OB
+    i = 0u64
+    while i < nblk {
+        let code = bt.codes[i]
+        let blk = bt.blocks[i]
+        let ps = blk.payload_start
+        if code == "ME" && blk.payload_len >= 144u64 {
+            let name = read_block_id_name(data, blk, 16u64)
+            let vcount = read_i32_e(data, ps + 88u64, be)
+            let fcount = read_i32_e(data, ps + 92u64, be)
+            let lcount = read_i32_e(data, ps + 96u64, be)
+            let pos_ptr = read_u64_e(data, ps + 104u64, be)
+            let nrm_ptr = read_u64_e(data, ps + 112u64, be)
+            let uv_ptr = read_u64_e(data, ps + 120u64, be)
+            let idx_ptr = read_u64_e(data, ps + 128u64, be)
+            let mat_ptr = read_u64_e(data, ps + 136u64, be)
+
+            let vc = if vcount > 0i32 { vcount.to_u64() } else { 0u64 }
+            let fc = if fcount > 0i32 { fcount.to_u64() } else { 0u64 }
+            let lc = if lcount > 0i32 { lcount.to_u64() } else { 0u64 }
+
+            let positions = Vec.with_capacity<blender_blood.math3d.Vec3>(vc)
+            if vc > 0u64 && pos_ptr != 0u64 && data_by_ptr.lookup(pos_ptr) is .Some(p_idx) {
+                let p_blk = bt.blocks[p_idx]
+                if vc * 12u64 <= p_blk.payload_len {
+                    let v: u64 = 0u64
+                    while v < vc {
+                        let off = p_blk.payload_start + v * 12u64
+                        positions.push(blender_blood.math3d.Vec3.new(
+                            read_f32_e(data, off, be),
+                            read_f32_e(data, off + 4u64, be),
+                            read_f32_e(data, off + 8u64, be),
+                        ))
+                        v = v + 1u64
+                    }
+                }
+            }
+
+            let v_normals = Vec.new<blender_blood.math3d.Vec3>()
+            if vc > 0u64 && nrm_ptr != 0u64 && data_by_ptr.lookup(nrm_ptr) is .Some(n_idx) {
+                let n_blk = bt.blocks[n_idx]
+                if vc * 12u64 <= n_blk.payload_len {
+                    let v: u64 = 0u64
+                    while v < vc {
+                        let off = n_blk.payload_start + v * 12u64
+                        v_normals.push(blender_blood.math3d.Vec3.new(
+                            read_f32_e(data, off, be),
+                            read_f32_e(data, off + 4u64, be),
+                            read_f32_e(data, off + 8u64, be),
+                        ))
+                        v = v + 1u64
+                    }
+                }
+            }
+
+            let v_uvs = Vec.new<blender_blood.math3d.Vec2>()
+            if vc > 0u64 && uv_ptr != 0u64 && data_by_ptr.lookup(uv_ptr) is .Some(u_idx) {
+                let u_blk = bt.blocks[u_idx]
+                if vc * 8u64 <= u_blk.payload_len {
+                    let v: u64 = 0u64
+                    while v < vc {
+                        let off = u_blk.payload_start + v * 8u64
+                        v_uvs.push(blender_blood.math3d.Vec2.new(
+                            read_f32_e(data, off, be),
+                            read_f32_e(data, off + 4u64, be),
+                        ))
+                        v = v + 1u64
+                    }
+                }
+            }
+
+            let indices = Vec.with_capacity<u32>(lc)
+            if lc > 0u64 && idx_ptr != 0u64 && data_by_ptr.lookup(idx_ptr) is .Some(ix_idx) {
+                let ix_blk = bt.blocks[ix_idx]
+                if lc * 4u64 <= ix_blk.payload_len {
+                    let k: u64 = 0u64
+                    while k < lc {
+                        indices.push(read_u32_e(data, ix_blk.payload_start + k * 4u64, be))
+                        k = k + 1u64
+                    }
+                }
+            }
+
+            let corner_normals = Vec.new<blender_blood.math3d.Vec3>()
+            if v_normals.len() == positions.len() && !indices.is_empty() {
+                for id in indices {
+                    let vi = id.to_u64()
+                    corner_normals.push(if vi < v_normals.len() { v_normals[vi] } else { blender_blood.math3d.VEC3_Y })
+                }
+            }
+            let corner_uvs = Vec.new<blender_blood.math3d.Vec2>()
+            if v_uvs.len() == positions.len() && !indices.is_empty() {
+                for id in indices {
+                    let vi = id.to_u64()
+                    corner_uvs.push(if vi < v_uvs.len() { v_uvs[vi] } else { blender_blood.math3d.VEC2_ZERO })
+                }
+            }
+
+            let tri_materials = Vec.with_capacity<i32>(fc)
+            if fc > 0u64 && mat_ptr != 0u64 && data_by_ptr.lookup(mat_ptr) is .Some(mt_idx) {
+                let mt_blk = bt.blocks[mt_idx]
+                if fc * 4u64 <= mt_blk.payload_len {
+                    let t: u64 = 0u64
+                    while t < fc {
+                        tri_materials.push(read_i32_e(data, mt_blk.payload_start + t * 4u64, be))
+                        t = t + 1u64
+                    }
+                }
+            }
+            while tri_materials.len() < indices.len() / 3u64 {
+                tri_materials.push(-1i32)
+            }
+
+            let m_names = Vec.new<str>()
+            for mn in all_mat_names { m_names.push(mn.clone()) }
+            let tris = indices.len() / 3u64
+            let has_cn = !corner_normals.is_empty()
+            let cn_cnt = corner_normals.len()
+            mesh_index.insert(name.clone(), meshes.len())
+            meshes.push(BlendMesh {
+                name,
+                positions,
+                indices,
+                corner_normals,
+                corner_uvs,
+                uv_layer_name: if v_uvs.is_empty() { "" } else { "UVMap" },
+                tri_materials,
+                material_names: m_names,
+                has_custom_normals: has_cn,
+                custom_normal_count: cn_cnt,
+                raw_vert_count: vc,
+                raw_face_count: tris,
+                sharp_face_count: 0u64,
+                sharp_edge_count: 0u64,
+                nonfinite_vertices: 0u64,
+                nan_vertices: 0u64,
+                tri_sharp_face: Vec.filled<bool>(tris, false),
+            })
+        } else if code == "OB" && blk.payload_len >= 168u64 {
+            let name = read_block_id_name(data, blk, 16u64)
+            let d_ptr = read_u64_e(data, ps + 88u64, be)
+            let p_ptr = read_u64_e(data, ps + 96u64, be)
+            let mat_arr: [f64; 16] = [0.0; 16]
+            let mk: u64 = 0u64
+            while mk < 16u64 {
+                mat_arr[mk] = read_f32_e(data, ps + 104u64 + mk * 4u64, be)
+                mk = mk + 1u64
+            }
+            let local_mat = blender_blood.math3d.Mat4 { m: mat_arr }
+            let mesh_name = if d_ptr != 0u64 { mesh_name_by_ptr.lookup(d_ptr) ?? "" } else { "" }
+            let parent_name = if p_ptr != 0u64 { obj_name_by_ptr.lookup(p_ptr) ?? "" } else { "" }
+            let world_copy = clone_mat4(local_mat)
+            object_index.insert(name.clone(), objects.len())
+            parent_invs.push(blender_blood.math3d.Mat4.identity())
+            objects.push(BlendObject {
+                name,
+                obj_type: 1i32,
+                parent_name,
+                mesh_name,
+                loc: blender_blood.math3d.Vec3.new(mat_arr[12u64], mat_arr[13u64], mat_arr[14u64]),
+                rot: blender_blood.math3d.VEC3_ZERO,
+                quat: blender_blood.math3d.QUAT_IDENTITY,
+                rot_mode: 1i32,
+                scale: blender_blood.math3d.VEC3_ONE,
+                local_mat,
+                world_mat: world_copy,
+                hide_render: false,
+                material_slots: Vec.new<str>(),
+                props: Map.new<str, str>(),
+            })
+        }
+        i = i + 1u64
+    }
+
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let wm = compute_world_matrix(objects, object_index, parent_invs, oi, 0u64)
+        objects[oi].world_mat = wm
+        oi = oi + 1u64
+    }
+
+    BlendScene {
+        blender_version: version_str.clone(),
+        compression: compression.clone(),
+        objects,
+        meshes,
+        materials,
+        images,
+        cameras: Vec.new<BlendCamera>(),
+        lights: Vec.new<BlendLight>(),
+        mesh_index,
+        material_index,
+        image_index,
+        object_index,
+    }
+}
+
 pub fn load_blend_scene_bytes(raw_input: [u8]) -> BlendScene fails { std.Malformed } {
     let (plain_vec, compression) = decompress_blend_if_needed(raw_input)?
     let data = plain_vec.view_of()
@@ -1878,6 +2325,12 @@ pub fn load_blend_scene_bytes(raw_input: [u8]) -> BlendScene fails { std.Malform
         }
     }
     let bt = BlockTable { blocks, codes, data_end, id_by_ptr }
+
+    if find_sdna_field_offset(sdna, "Mesh", "positions") is .Some(_)
+        && find_sdna_field_offset(sdna, "Mesh", "mat_indices") is .Some(_)
+    {
+        return load_compact_blend_scene(data, bt, version_str, compression, be)
+    }
 
     let id_name_off = find_sdna_field_offset(sdna, "ID", "name") ?? 40u64
     let id_props_off = find_sdna_field_offset(sdna, "ID", "properties")
@@ -2077,8 +2530,8 @@ pub fn load_blend_scene_bytes(raw_input: [u8]) -> BlendScene fails { std.Malform
     }
 
     BlendScene {
-        blender_version: version_str,
-        compression,
+        blender_version: version_str.clone(),
+        compression: compression.clone(),
         objects,
         meshes,
         materials,
