@@ -651,58 +651,76 @@ static inline float3 bb_trace_ray(
         float3 f0 = mix(float3(0.04f), base, metallic);
 
         // Next Event Estimation: rectangular area lights, point lights, and spot lights.
-        for (uint li = 0u; li < u.light_count; ++li) {
-            device const float *l = lights + li * BB_PT_LIGHT_FLOATS;
-            float3 lpos = float3(l[0], l[1], l[2]);
-            float hw = l[3];
-            float3 ldir = float3(l[4], l[5], l[6]);
-            float hh = l[7];
-            float3 lu = float3(l[8], l[9], l[10]);
-            float intensity = l[11];
-            float3 lv = float3(l[12], l[13], l[14]);
-            float3 lcol = float3(l[15], l[16], l[17]);
-
-            bool is_area = (hw > 1.0e-5f && hh > 1.0e-5f);
-            float3 sp = lpos;
-            if (is_area) {
-                float su = (bb_rng_f32(rng) * 2.0f - 1.0f) * hw;
-                float sv = (bb_rng_f32(rng) * 2.0f - 1.0f) * hh;
-                sp = lpos + lu * su + lv * sv;
+        // For <= 2 lights, evaluate all lights deterministically (zero added variance).
+        // For > 2 lights, use unbiased stratified stochastic selection:
+        //   - bounce == 0: 2 distinct well-separated lights, weighted by light_count / 2
+        //   - bounce >  0: 1 random light, weighted by light_count
+        if (u.light_count > 0u) {
+            uint n_pick = u.light_count;
+            uint lbase = 0u;
+            uint lstride = 1u;
+            float light_weight = 1.0f;
+            if (u.light_count > 2u) {
+                n_pick = (bounce == 0u) ? 2u : 1u;
+                lbase = min(uint(bb_rng_f32(rng) * float(u.light_count)), u.light_count - 1u);
+                lstride = u.light_count / n_pick;
+                light_weight = float(u.light_count) / float(n_pick);
             }
+            for (uint ki = 0u; ki < n_pick; ++ki) {
+                uint li = lbase + ki * lstride;
+                if (li >= u.light_count) li -= u.light_count;
+                device const float *l = lights + li * BB_PT_LIGHT_FLOATS;
+                float3 lpos = float3(l[0], l[1], l[2]);
+                float hw = l[3];
+                float3 ldir = float3(l[4], l[5], l[6]);
+                float hh = l[7];
+                float3 lu = float3(l[8], l[9], l[10]);
+                float intensity = l[11];
+                float3 lv = float3(l[12], l[13], l[14]);
+                float3 lcol = float3(l[15], l[16], l[17]);
 
-            float3 to_l = sp - hit.pos;
-            float dist2 = dot(to_l, to_l);
-            if (dist2 < 1.0e-5f) continue;
-            float dist = sqrt(dist2);
-            float3 wi = to_l / dist;
-            float ndotl = dot(n, wi);
-            if (ndotl <= 0.0f) continue;
+                bool is_area = (hw > 1.0e-5f && hh > 1.0e-5f);
+                float3 sp = lpos;
+                if (is_area) {
+                    float su = (bb_rng_f32(rng) * 2.0f - 1.0f) * hw;
+                    float sv = (bb_rng_f32(rng) * 2.0f - 1.0f) * hh;
+                    sp = lpos + lu * su + lv * sv;
+                }
 
-            float spot_outer = l[18];
-            float spot_inner = l[19];
-            float spot_atten = 1.0f;
-            if (spot_outer > 0.0f || spot_inner > 0.0f) {
-                float cos_theta = -dot(ldir, wi);
-                if (cos_theta <= spot_outer) continue;
-                float span = max(spot_inner - spot_outer, 1.0e-4f);
-                float st = clamp((cos_theta - spot_outer) / span, 0.0f, 1.0f);
-                spot_atten = st * st * (3.0f - 2.0f * st);
-            }
+                float3 to_l = sp - hit.pos;
+                float dist2 = dot(to_l, to_l);
+                if (dist2 < 1.0e-5f) continue;
+                float dist = sqrt(dist2);
+                float3 wi = to_l / dist;
+                float ndotl = dot(n, wi);
+                if (ndotl <= 0.0f) continue;
 
-            float geom = 0.0f;
-            if (is_area) {
-                float lcos = max(0.0f, -dot(ldir, wi));
-                if (lcos <= 0.0f) continue;
-                float area = max(4.0f * hw * hh, 0.01f);
-                geom = (ndotl * lcos * area * spot_atten) / dist2;
-            } else {
-                geom = (ndotl * spot_atten) / dist2;
-            }
+                float spot_outer = l[18];
+                float spot_inner = l[19];
+                float spot_atten = 1.0f;
+                if (spot_outer > 0.0f || spot_inner > 0.0f) {
+                    float cos_theta = -dot(ldir, wi);
+                    if (cos_theta <= spot_outer) continue;
+                    float span = max(spot_inner - spot_outer, 1.0e-4f);
+                    float st = clamp((cos_theta - spot_outer) / span, 0.0f, 1.0f);
+                    spot_atten = st * st * (3.0f - 2.0f * st);
+                }
 
-            float3 shadow_o = hit.pos + n * 0.002f;
-            if (!bb_trace_occluded(nodes, tris, u, shadow_o, wi, dist - 0.004f)) {
-                float3 brdf = bb_eval_brdf_ggx(n, v, wi, base, metallic, roughness, f0, coat_weight, coat_roughness);
-                radiance += throughput * (lcol * (intensity * geom)) * brdf;
+                float geom = 0.0f;
+                if (is_area) {
+                    float lcos = max(0.0f, -dot(ldir, wi));
+                    if (lcos <= 0.0f) continue;
+                    float area = max(4.0f * hw * hh, 0.01f);
+                    geom = (ndotl * lcos * area * spot_atten) / dist2;
+                } else {
+                    geom = (ndotl * spot_atten) / dist2;
+                }
+
+                float3 shadow_o = hit.pos + n * 0.002f;
+                if (!bb_trace_occluded(nodes, tris, u, shadow_o, wi, dist - 0.004f)) {
+                    float3 brdf = bb_eval_brdf_ggx(n, v, wi, base, metallic, roughness, f0, coat_weight, coat_roughness);
+                    radiance += throughput * (lcol * (intensity * geom * light_weight)) * brdf;
+                }
             }
         }
 

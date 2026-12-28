@@ -72,6 +72,23 @@ typedef struct {
     id<MTLBuffer> buf_out;
     size_t cap_out;
 
+    // Persistent static-buffer caches (avoids re-copying unchanged BVH/mesh/mat/env buffers per frame).
+    int cached_nodes_valid;
+    uint64_t cached_nodes_hash;
+    size_t cached_nodes_bytes;
+    int cached_tris_valid;
+    uint64_t cached_tris_hash;
+    size_t cached_tris_bytes;
+    int cached_tri_mats_valid;
+    uint64_t cached_tri_mats_hash;
+    size_t cached_tri_mats_bytes;
+    int cached_mats_valid;
+    uint64_t cached_mats_hash;
+    size_t cached_mats_bytes;
+    int cached_env_valid;
+    uint64_t cached_env_hash;
+    size_t cached_env_bytes;
+
     // Persistent texture atlas cache (avoids re-copying multi-MB textures each frame).
     int cached_tex_valid;
     uint64_t cached_tex_hash;
@@ -228,12 +245,13 @@ static uint64_t bb_fnv1a_u64_mix(uint64_t h, uint64_t v) {
     return h;
 }
 
-static uint64_t bb_hash_tex_data(const uint8_t *data, size_t bytes) {
+static uint64_t bb_hash_bytes(const void *ptr, size_t bytes) {
     uint64_t h = 14695981039346656037ULL;
     h = bb_fnv1a_u64_mix(h, (uint64_t)bytes);
-    if (!data || bytes == 0u) {
+    if (!ptr || bytes == 0u) {
         return h;
     }
+    const uint8_t *data = (const uint8_t *)ptr;
     if (bytes <= 262144u) {
         // <= 256 KB: hash full buffer by 8-byte words plus tail.
         size_t words = bytes / 8u;
@@ -297,6 +315,41 @@ static int32_t bb_metal_upload(
     return 0;
 }
 
+static int32_t bb_metal_upload_cached(
+    id<MTLDevice> dev,
+    id<MTLBuffer> __strong *slot,
+    size_t *cap,
+    int *valid,
+    uint64_t *cached_hash,
+    size_t *cached_bytes,
+    const void *src,
+    size_t bytes
+) {
+    if (!src || bytes == 0u) {
+        if (*slot != nil && *valid && *cached_bytes == 0u) {
+            return 0;
+        }
+        if (bb_metal_upload(dev, slot, cap, NULL, 64u) != 0) {
+            return -1;
+        }
+        *valid = 1;
+        *cached_hash = 0u;
+        *cached_bytes = 0u;
+        return 0;
+    }
+    uint64_t h = bb_hash_bytes(src, bytes);
+    if (*slot != nil && *valid && *cached_bytes == bytes && *cached_hash == h) {
+        return 0;
+    }
+    if (bb_metal_upload(dev, slot, cap, src, bytes) != 0) {
+        return -1;
+    }
+    *valid = 1;
+    *cached_hash = h;
+    *cached_bytes = bytes;
+    return 0;
+}
+
 int32_t bb_metal_render_pt_tex(
     const bb_pt_job *job,
     const uint8_t *tex_data,
@@ -334,25 +387,35 @@ int32_t bb_metal_render_pt_tex(
         size_t hdr_bytes = npx * 4u * sizeof(float);
         size_t out_bytes = npx * 4u;
 
-        if (bb_metal_upload(dev, &g_metal.buf_nodes, &g_metal.cap_nodes,
-                            (job->node_count > 0u ? job->nodes : NULL), nodes_bytes) != 0) goto done;
-        if (bb_metal_upload(dev, &g_metal.buf_tris, &g_metal.cap_tris,
-                            (job->tri_count > 0u ? job->tris : NULL), tris_bytes) != 0) goto done;
-        if (bb_metal_upload(dev, &g_metal.buf_tri_mats, &g_metal.cap_tri_mats,
-                            (job->tri_count > 0u ? job->tri_mats : NULL), tm_bytes) != 0) goto done;
-        if (bb_metal_upload(dev, &g_metal.buf_mats, &g_metal.cap_mats,
-                            (job->mat_count > 0u ? job->mats : NULL), mats_bytes) != 0) goto done;
+        if (bb_metal_upload_cached(dev, &g_metal.buf_nodes, &g_metal.cap_nodes,
+                                   &g_metal.cached_nodes_valid, &g_metal.cached_nodes_hash, &g_metal.cached_nodes_bytes,
+                                   (job->node_count > 0u ? job->nodes : NULL),
+                                   (job->node_count > 0u ? nodes_bytes : 0u)) != 0) goto done;
+        if (bb_metal_upload_cached(dev, &g_metal.buf_tris, &g_metal.cap_tris,
+                                   &g_metal.cached_tris_valid, &g_metal.cached_tris_hash, &g_metal.cached_tris_bytes,
+                                   (job->tri_count > 0u ? job->tris : NULL),
+                                   (job->tri_count > 0u ? tris_bytes : 0u)) != 0) goto done;
+        if (bb_metal_upload_cached(dev, &g_metal.buf_tri_mats, &g_metal.cap_tri_mats,
+                                   &g_metal.cached_tri_mats_valid, &g_metal.cached_tri_mats_hash, &g_metal.cached_tri_mats_bytes,
+                                   (job->tri_count > 0u ? job->tri_mats : NULL),
+                                   (job->tri_count > 0u ? tm_bytes : 0u)) != 0) goto done;
+        if (bb_metal_upload_cached(dev, &g_metal.buf_mats, &g_metal.cap_mats,
+                                   &g_metal.cached_mats_valid, &g_metal.cached_mats_hash, &g_metal.cached_mats_bytes,
+                                   (job->mat_count > 0u ? job->mats : NULL),
+                                   (job->mat_count > 0u ? mats_bytes : 0u)) != 0) goto done;
         if (bb_metal_upload(dev, &g_metal.buf_lights, &g_metal.cap_lights,
                             (job->light_count > 0u ? job->lights : NULL), lights_bytes) != 0) goto done;
-        if (bb_metal_upload(dev, &g_metal.buf_env, &g_metal.cap_env,
-                            ((job->env_rgb && job->env_w > 0u && job->env_h > 0u) ? job->env_rgb : NULL), env_bytes) != 0) goto done;
+        if (bb_metal_upload_cached(dev, &g_metal.buf_env, &g_metal.cap_env,
+                                   &g_metal.cached_env_valid, &g_metal.cached_env_hash, &g_metal.cached_env_bytes,
+                                   ((job->env_rgb && job->env_w > 0u && job->env_h > 0u) ? job->env_rgb : NULL),
+                                   ((job->env_rgb && job->env_w > 0u && job->env_h > 0u) ? env_bytes : 0u)) != 0) goto done;
         if (bb_metal_upload(dev, &g_metal.buf_params, &g_metal.cap_params,
                             job->params, params_bytes) != 0) goto done;
 
         // Persistent texture atlas cache: skip copying multi-MB RGBA buffers when unchanged.
         int has_tex = (tex_data != NULL && tex_meta != NULL && tex_count > 0u && tex_data_bytes > 0u);
         if (has_tex) {
-            uint64_t t_hash = bb_hash_tex_data(tex_data, tex_data_bytes);
+            uint64_t t_hash = bb_hash_bytes(tex_data, tex_data_bytes);
             uint64_t m_hash = bb_fnv1a_bytes(tex_meta, (size_t)tex_count * BB_PT_TEX_META_INTS * sizeof(uint32_t), 14695981039346656037ULL);
             int cache_hit = g_metal.cached_tex_valid
                 && g_metal.buf_tex_data != nil

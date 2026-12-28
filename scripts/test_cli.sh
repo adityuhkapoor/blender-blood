@@ -816,4 +816,26 @@ EOF
     pass "film exclude_objects, hierarchical object_tracks, per-shot matte, and PNG overlays alpha fade"
 fi
 
+# 21. Film --start-frame, --end-frame, --resume (frame_NNNNNN.png + skipped_frames), and --fast-png
+"$BIN" film "$TMP/demo_film.json" "$TMP/slice_frames" --engine raster --width 96 --height 72 --start-frame 2 --end-frame 5 > "$TMP/slice1.json"
+grep -q '"frames":3' "$TMP/slice1.json" || fail "film slice1 frames mismatch: $(cat "$TMP/slice1.json")"
+grep -q '"skipped_frames":0' "$TMP/slice1.json" || fail "film slice1 skipped_frames mismatch: $(cat "$TMP/slice1.json")"
+for f in frame_000002.png frame_000003.png frame_000004.png; do
+    [ -s "$TMP/slice_frames/$f" ] || fail "missing slice frame $f"
+done
+[ ! -e "$TMP/slice_frames/frame_000001.png" ] || fail "unexpected frame_000001.png"
+[ ! -e "$TMP/slice_frames/frame_000005.png" ] || fail "unexpected frame_000005.png"
+"$BIN" inspect "$TMP/slice_frames/frame_000002.png" | grep -q '"format": "png"' || fail "slice frame_000002.png invalid"
+# Create a 0-byte frame_000005.png to verify --resume re-renders empty files.
+: > "$TMP/slice_frames/frame_000005.png"
+"$BIN" film "$TMP/demo_film.json" "$TMP/slice_frames" --engine raster --width 96 --height 72 --start-frame 2 --end-frame 7 --resume > "$TMP/slice2.json"
+grep -q '"frames":2' "$TMP/slice2.json" || fail "film slice2 frames mismatch: $(cat "$TMP/slice2.json")"
+grep -q '"skipped_frames":3' "$TMP/slice2.json" || fail "film slice2 skipped_frames mismatch: $(cat "$TMP/slice2.json")"
+[ -s "$TMP/slice_frames/frame_000005.png" ] || fail "resume did not re-render 0-byte frame_000005.png"
+[ -s "$TMP/slice_frames/frame_000006.png" ] || fail "resume did not render frame_000006.png"
+"$BIN" film "$TMP/demo_film.json" "$TMP/fast_still.png" --engine raster --shot 01 --frame 0 --width 96 --height 72 --fast-png --quiet
+[ -s "$TMP/fast_still.png" ] || fail "fast-png still empty"
+"$BIN" inspect "$TMP/fast_still.png" | grep -q '"format": "png"' || fail "fast-png still invalid"
+pass "film --start-frame, --end-frame, --resume (skipped_frames + 0-byte rerender), and --fast-png"
+
 echo "==> ALL $PASS CLI E2E TESTS PASSED!"
