@@ -1682,3 +1682,233 @@ test "shoot reel skips redundant mobile-video post-encode when fast_mobile alrea
     assert blender_blood.shoot.should_run_mobile_post_encode(true, true, 1080u32, 1920u32, 30u32)
     assert blender_blood.shoot.should_run_mobile_post_encode(true, true, 540u32, 674u32, 60u32)
 }
+
+test "keyframe interpolation slerp shortest-path and posed LBS vertex displacement" {
+    let q0 = blender_blood.author.quat_from_euler_deg(0.0, 0.0, 0.0)
+    let q1 = blender_blood.author.quat_from_euler_deg(0.0, 90.0, 0.0)
+    let q_mid = blender_blood.math3d.Quat.slerp(q0, q1, 0.5)
+    let q_45 = blender_blood.author.quat_from_euler_deg(0.0, 45.0, 0.0)
+    let q_len = std.f64.sqrt(q_mid.x * q_mid.x + q_mid.y * q_mid.y + q_mid.z * q_mid.z + q_mid.w * q_mid.w)
+    assert std.f64.abs(q_len - 1.0) < 1.0e-6
+    assert std.f64.abs(blender_blood.math3d.Quat.dot(q_mid, q_45)) > 0.9999
+
+    // Antipodal hemisphere check must still take shortest arc (positive dot with midpoint)
+    let q1_neg = blender_blood.math3d.Quat { x: -q1.x, y: -q1.y, z: -q1.z, w: -q1.w }
+    let q_mid_neg = blender_blood.math3d.Quat.slerp(q0, q1_neg, 0.5)
+    assert std.f64.abs(blender_blood.math3d.Quat.dot(q_mid_neg, q_45)) > 0.9999
+
+    // Vec3 linear keyframe interpolation + clamping
+    let vkeys: Vec<blender_blood.author.AnimVec3Key> = [
+        blender_blood.author.AnimVec3Key { frame: 0.0, value: blender_blood.math3d.Vec3.new(0.0, 1.0, 0.0) },
+        blender_blood.author.AnimVec3Key { frame: 10.0, value: blender_blood.math3d.Vec3.new(2.0, 3.0, 4.0) },
+    ]
+    let v_before = blender_blood.author.sample_vec3_keys(vkeys, -5.0)
+    assert v_before is .Some(vb) && std.f64.abs(vb.x - 0.0) < 1.0e-6 && std.f64.abs(vb.y - 1.0) < 1.0e-6
+    let v_half = blender_blood.author.sample_vec3_keys(vkeys, 5.0)
+    assert v_half is .Some(vh) && std.f64.abs(vh.x - 1.0) < 1.0e-6 && std.f64.abs(vh.y - 2.0) < 1.0e-6 && std.f64.abs(vh.z - 2.0) < 1.0e-6
+    let v_after = blender_blood.author.sample_vec3_keys(vkeys, 20.0)
+    assert v_after is .Some(va) && std.f64.abs(va.x - 2.0) < 1.0e-6 && std.f64.abs(va.z - 4.0) < 1.0e-6
+
+    // Declarative skinned scene with unsorted keyframes
+    let json = "{\n"
+    json.push("  \"name\": \"AnimRig\",\n")
+    json.push("  \"bones\": [\n")
+    json.push("    {\"name\": \"Root\", \"parent\": -1, \"translation\": [0, 0, 0]},\n")
+    json.push("    {\"name\": \"Upper\", \"parent\": 0, \"translation\": [0, 1, 0]}\n")
+    json.push("  ],\n")
+    json.push("  \"objects\": [\n")
+    json.push("    {\n")
+    json.push("      \"name\": \"Arm\",\n")
+    json.push("      \"kind\": \"raw\",\n")
+    json.push("      \"positions\": [[0, 1, 0], [1, 1, 0], [0, 2, 0]],\n")
+    json.push("      \"faces\": [[0, 1, 2]],\n")
+    json.push("      \"joints\": [[1, 0, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0]],\n")
+    json.push("      \"weights\": [[1, 0, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0]]\n")
+    json.push("    }\n")
+    json.push("  ],\n")
+    json.push("  \"animations\": [\n")
+    json.push("    {\n")
+    json.push("      \"name\": \"Wave\",\n")
+    json.push("      \"fps\": 30,\n")
+    json.push("      \"channels\": [\n")
+    json.push("        {\n")
+    json.push("          \"bone\": \"Upper\",\n")
+    json.push("          \"pos_keys\": [[30, 0, 1, 0], [0, 0, 1, 0]],\n")
+    json.push("          \"rot_keys\": [[30, 0, 0, 0], [0, 0, 0, 0], [15, 0, 0, 90]],\n")
+    json.push("          \"scale_keys\": [[0, 1, 1, 1], [15, 1, 1, 1], [30, 1, 1, 1]]\n")
+    json.push("        }\n")
+    json.push("      ]\n")
+    json.push("    }\n")
+    json.push("  ]\n")
+    json.push("}\n")
+
+    provide { std.sys.Host } {
+        let json_bytes = std.bytes.of_str(json)
+        let scene = blender_blood.author.parse_scene_json(json_bytes.view_of(), ".")?
+        assert scene.animations.len() == 1u64
+        assert scene.animations[0u64].name == "Wave"
+        assert scene.animations[0u64].channels[0u64].rot_keys.len() == 3u64
+        // Keys were sorted ascending by frame
+        assert std.f64.abs(scene.animations[0u64].channels[0u64].rot_keys[1u64].frame - 15.0) < 1.0e-6
+
+        // Unknown animation name fails loudly
+        let bad_res: Option<Vec<blender_blood.author.PoseDelta>> = try {
+            Option.Some(blender_blood.author.evaluate_animation_poses(scene, "MissingClip", 0.0)?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        assert bad_res.is_none()
+
+        // Frame 0: Upper at rest => vertex 2 [0,2,0] stays at [0,2,0]
+        let p0 = blender_blood.author.evaluate_animation_poses(scene, "Wave", 0.0)?
+        let (m0, _, _, _, _, _) = blender_blood.author.assemble_world_mesh(scene, p0, true)
+        assert std.f64.abs(m0.positions[2u64].x - 0.0) < 1.0e-4
+        assert std.f64.abs(m0.positions[2u64].y - 2.0) < 1.0e-4
+
+        // Frame 15: Upper rotated +90 deg around Z at pivot (0,1,0) => vertex 2 [0,2,0] moves to [-1,1,0]
+        let p15 = blender_blood.author.evaluate_animation_poses(scene, "Wave", 15.0)?
+        let (m15, _, _, _, _, _) = blender_blood.author.assemble_world_mesh(scene, p15, true)
+        assert std.f64.abs(m15.positions[2u64].x - (-1.0)) < 1.0e-4
+        assert std.f64.abs(m15.positions[2u64].y - 1.0) < 1.0e-4
+
+        // Frame 7.5 (mid-key slerp 45 deg around Z) => vertex 2 moves to [-0.7071, 1.7071, 0]
+        let p7 = blender_blood.author.evaluate_animation_poses(scene, "Wave", 7.5)?
+        let (m7, _, _, _, _, _) = blender_blood.author.assemble_world_mesh(scene, p7, true)
+        assert std.f64.abs(m7.positions[2u64].x - (-0.70710678)) < 1.0e-3
+        assert std.f64.abs(m7.positions[2u64].y - 1.70710678) < 1.0e-3
+
+        // Export unbaked animated GLB 2.0 and validate JSON + binary accessors + round-trip posed evaluation
+        let glb_anims = blender_blood.author.build_glb_animations(scene, "")?
+        assert glb_anims.len() == 1u64
+        assert glb_anims[0u64].channels.len() == 3u64
+        let (combined, mat_exts, skin_opt, _, _, _) = blender_blood.author.assemble_world_mesh(scene, Vec.new<blender_blood.author.PoseDelta>(), false)
+        assert skin_opt.is_some()
+        let glb = blender_blood.fmt_gltf.encode_glb_with_ext_and_anims(combined, mat_exts, skin_opt, glb_anims)
+
+        // Check GLB header & extract JSON + BIN chunks
+        let glb_bytes = glb.view_of()
+        let json_len = blender_blood.math3d.read_u32_le(glb_bytes, 12u64).to_u64()
+        let json_slice = glb_bytes[20u64..(20u64 + json_len)]
+        let bin_off = 20u64 + json_len + 8u64
+        let bin_len = blender_blood.math3d.read_u32_le(glb_bytes, 20u64 + json_len).to_u64()
+        let bin_slice = glb_bytes[bin_off..(bin_off + bin_len)]
+        let glb_json_str = std.text.from_utf8_lossy(json_slice)
+        assert glb_json_str.contains("\"animations\":[")
+        assert glb_json_str.contains("\"interpolation\":\"LINEAR\"")
+        assert glb_json_str.contains("\"path\":\"translation\"")
+        assert glb_json_str.contains("\"path\":\"rotation\"")
+        assert glb_json_str.contains("\"path\":\"scale\"")
+        assert glb_json_str.contains("\"node\":2")
+
+        // Validate every animation accessor & bufferView bounds, alignment, min/max, and unit quaternions
+        let root = std.json.Cursor.new(json_slice)
+        let bvs_opt: Option<std.json.Cursor> = try { root.opt_field("bufferViews")? } catch { std.json.Bad { .. } => Option.None }
+        let .Some(bv_cur_in) = bvs_opt else { assert false; return }
+        let bv_cur = bv_cur_in
+        let bv_offs = Vec.new<u64>()
+        let bv_lens = Vec.new<u64>()
+        while true {
+            let be = try { bv_cur.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(bo) = be else { break }
+            let boff = try { bo.u64_or("byteOffset", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+            let blen = try { bo.u64_or("byteLength", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+            assert boff + blen <= bin_len
+            bv_offs.push(boff)
+            bv_lens.push(blen)
+        }
+
+        let accs_opt: Option<std.json.Cursor> = try { root.opt_field("accessors")? } catch { std.json.Bad { .. } => Option.None }
+        let .Some(acc_cur_in) = accs_opt else { assert false; return }
+        let acc_cur = acc_cur_in
+        let acc_bvs = Vec.new<u64>()
+        let acc_cnts = Vec.new<u64>()
+        let acc_types = Vec.new<str>()
+        let acc_cts = Vec.new<u64>()
+        let acc_has_minmax = Vec.new<bool>()
+        while true {
+            let ae = try { acc_cur.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(ao) = ae else { break }
+            let bvi = try { ao.u64_or("bufferView", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+            let cnt = try { ao.u64_or("count", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+            let tp = try { ao.str_or("type", "")? } catch { std.json.Bad { .. } => "" }
+            let ct = try { ao.u64_or("componentType", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+            let mn_opt: Option<std.json.Cursor> = try { ao.opt_field("min")? } catch { std.json.Bad { .. } => Option.None }
+            let mx_opt: Option<std.json.Cursor> = try { ao.opt_field("max")? } catch { std.json.Bad { .. } => Option.None }
+            acc_bvs.push(bvi)
+            acc_cnts.push(cnt)
+            acc_types.push(tp)
+            acc_cts.push(ct)
+            acc_has_minmax.push(mn_opt.is_some() && mx_opt.is_some())
+        }
+
+        let an_opt: Option<std.json.Cursor> = try { root.opt_field("animations")? } catch { std.json.Bad { .. } => Option.None }
+        let .Some(an_cur_in) = an_opt else { assert false; return }
+        let an_cur = an_cur_in
+        let a0_opt: Option<std.json.Cursor> = try { an_cur.next_elem()? } catch { std.json.Bad { .. } => Option.None }
+        let .Some(a0) = a0_opt else { assert false; return }
+        let smp_opt: Option<std.json.Cursor> = try { a0.opt_field("samplers")? } catch { std.json.Bad { .. } => Option.None }
+        let .Some(smp_cur_in) = smp_opt else { assert false; return }
+        let smp_cur = smp_cur_in
+        let checked_rot = false
+        while true {
+            let se = try { smp_cur.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(so) = se else { break }
+            let in_id = try { so.u64_or("input", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+            let out_id = try { so.u64_or("output", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+            assert acc_cts[in_id] == 5126u64 && acc_types[in_id] == "SCALAR" && acc_has_minmax[in_id]
+            assert acc_cts[out_id] == 5126u64 && acc_has_minmax[out_id]
+            let in_off = bv_offs[acc_bvs[in_id]]
+            assert in_off % 4u64 == 0u64
+            let k: u64 = 0u64
+            let prev_t = -1.0
+            while k < acc_cnts[in_id] {
+                let tv = blender_blood.math3d.read_f32_le(bin_slice, in_off + k * 4u64)
+                assert tv > prev_t
+                prev_t = tv
+                k = k + 1u64
+            }
+            if acc_types[out_id] == "VEC4" {
+                let out_off = bv_offs[acc_bvs[out_id]]
+                assert out_off % 4u64 == 0u64
+                let r: u64 = 0u64
+                while r < acc_cnts[out_id] {
+                    let qx = blender_blood.math3d.read_f32_le(bin_slice, out_off + r * 16u64)
+                    let qy = blender_blood.math3d.read_f32_le(bin_slice, out_off + r * 16u64 + 4u64)
+                    let qz = blender_blood.math3d.read_f32_le(bin_slice, out_off + r * 16u64 + 8u64)
+                    let qw = blender_blood.math3d.read_f32_le(bin_slice, out_off + r * 16u64 + 12u64)
+                    let nlen = std.f64.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+                    assert std.f64.abs(nlen - 1.0) < 1.0e-4
+                    r = r + 1u64
+                }
+                checked_rot = true
+            }
+        }
+        assert checked_rot
+
+        // Inspect / audit reports animations count and animation_names
+        let parsed = blender_blood.fmt_gltf.parse_glb_bytes(glb_bytes)?
+        assert parsed.animations.len() == 1u64
+        assert parsed.animations[0u64].name == "Wave"
+        assert parsed.animations[0u64].channel_count == 3u64
+        let rep = blender_blood.audit.audit_mesh(parsed, .None)
+        assert rep.animation_count == 1u64
+        assert rep.animation_names.len() == 1u64
+        assert rep.animation_names[0u64] == "Wave"
+        let rjson = blender_blood.audit.format_audit_json(rep)
+        assert rjson.contains("\"animations\": 1")
+        assert rjson.contains("\"animation_names\": [\"Wave\"]")
+
+        // Round-trip posed GLB evaluation matches author.blood LBS output
+        let gp0 = blender_blood.fmt_gltf.parse_glb_bytes_posed(glb_bytes, "Wave", 0.0, 30.0)?
+        assert std.f64.abs(gp0.positions[2u64].x - m0.positions[2u64].x) < 1.0e-3
+        assert std.f64.abs(gp0.positions[2u64].y - m0.positions[2u64].y) < 1.0e-3
+
+        let gp15 = blender_blood.fmt_gltf.parse_glb_bytes_posed(glb_bytes, "Wave", 15.0, 30.0)?
+        assert std.f64.abs(gp15.positions[2u64].x - m15.positions[2u64].x) < 1.0e-3
+        assert std.f64.abs(gp15.positions[2u64].y - m15.positions[2u64].y) < 1.0e-3
+
+        let gp7 = blender_blood.fmt_gltf.parse_glb_bytes_posed(glb_bytes, "Wave", 7.5, 30.0)?
+        assert std.f64.abs(gp7.positions[2u64].x - m7.positions[2u64].x) < 1.0e-3
+        assert std.f64.abs(gp7.positions[2u64].y - m7.positions[2u64].y) < 1.0e-3
+    }
+}

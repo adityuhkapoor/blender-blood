@@ -32,6 +32,8 @@ priv struct GltfPrimitive {
     pos_acc: i64,
     nrm_acc: i64,
     uv_acc: i64,
+    joints_acc: i64,
+    weights_acc: i64,
     idx_acc: i64,
     mat_idx: i64,
     mode: u64,
@@ -47,8 +49,34 @@ priv struct GltfNodeDef {
     mesh: i64,
     skin: i64,
     children: Vec<u64>,
+    has_matrix: bool,
     local_mat: blender_blood.math3d.Mat4,
     translation: blender_blood.math3d.Vec3,
+    rotation: blender_blood.math3d.Quat,
+    scale: blender_blood.math3d.Vec3,
+}
+
+priv struct GltfSkinDef {
+    joints: Vec<u64>,
+    ibm_acc: i64,
+}
+
+priv struct GltfAnimSamplerDef {
+    input_acc: i64,
+    output_acc: i64,
+    interpolation: str,
+}
+
+priv struct GltfAnimChannelDef {
+    sampler_idx: u64,
+    target_node: i64,
+    path: str,
+}
+
+priv struct GltfAnimDef {
+    name: str,
+    samplers: Vec<GltfAnimSamplerDef>,
+    channels: Vec<GltfAnimChannelDef>,
 }
 
 priv fn component_byte_size(ct: u64) -> u64 {
@@ -210,6 +238,158 @@ priv fn read_u32_accessor(
     out
 }
 
+priv fn read_scalar_accessor(
+    acc: GltfAccessor,
+    views: Vec<GltfBufferView>,
+    buffers: Vec<Vec<u8>>,
+) -> Vec<f64> fails { std.Malformed } {
+    if acc.buffer_view < 0i64 || acc.buffer_view.to_u64() >= views.len() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let bv = views[acc.buffer_view.to_u64()]
+    if bv.buffer >= buffers.len() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let buf = buffers[bv.buffer].view_of()
+    let csz = component_byte_size(acc.component_type)
+    if csz == 0u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let stride = if bv.byte_stride > 0u64 { bv.byte_stride } else { csz }
+    let base = bv.byte_offset + acc.byte_offset
+    let out = Vec.with_capacity<f64>(acc.count)
+    let i: u64 = 0u64
+    while i < acc.count {
+        let p = base + i * stride
+        out.push(read_component_f64(buf, p, acc.component_type, acc.normalized)?)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn read_vec4_accessor(
+    acc: GltfAccessor,
+    views: Vec<GltfBufferView>,
+    buffers: Vec<Vec<u8>>,
+) -> Vec<[f64; 4]> fails { std.Malformed } {
+    if acc.buffer_view < 0i64 || acc.buffer_view.to_u64() >= views.len() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let bv = views[acc.buffer_view.to_u64()]
+    if bv.buffer >= buffers.len() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let buf = buffers[bv.buffer].view_of()
+    let csz = component_byte_size(acc.component_type)
+    let comps = type_components(acc.kind)
+    if csz == 0u64 || comps < 4u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let stride = if bv.byte_stride > 0u64 { bv.byte_stride } else { csz * comps }
+    let base = bv.byte_offset + acc.byte_offset
+    let out = Vec.with_capacity<[f64; 4]>(acc.count)
+    let i: u64 = 0u64
+    while i < acc.count {
+        let p = base + i * stride
+        let x = read_component_f64(buf, p, acc.component_type, acc.normalized)?
+        let y = read_component_f64(buf, p + csz, acc.component_type, acc.normalized)?
+        let z = read_component_f64(buf, p + csz * 2u64, acc.component_type, acc.normalized)?
+        let w = read_component_f64(buf, p + csz * 3u64, acc.component_type, acc.normalized)?
+        out.push([x, y, z, w])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn read_u16x4_accessor(
+    acc: GltfAccessor,
+    views: Vec<GltfBufferView>,
+    buffers: Vec<Vec<u8>>,
+) -> Vec<[u16; 4]> fails { std.Malformed } {
+    if acc.buffer_view < 0i64 || acc.buffer_view.to_u64() >= views.len() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let bv = views[acc.buffer_view.to_u64()]
+    if bv.buffer >= buffers.len() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let buf = buffers[bv.buffer].view_of()
+    let csz = component_byte_size(acc.component_type)
+    let comps = type_components(acc.kind)
+    if csz == 0u64 || comps < 4u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let stride = if bv.byte_stride > 0u64 { bv.byte_stride } else { csz * comps }
+    let base = bv.byte_offset + acc.byte_offset
+    let out = Vec.with_capacity<[u16; 4]>(acc.count)
+    let i: u64 = 0u64
+    while i < acc.count {
+        let p = base + i * stride
+        let j0 = read_component_u32(buf, p, acc.component_type)?.to_u16()
+        let j1 = read_component_u32(buf, p + csz, acc.component_type)?.to_u16()
+        let j2 = read_component_u32(buf, p + csz * 2u64, acc.component_type)?.to_u16()
+        let j3 = read_component_u32(buf, p + csz * 3u64, acc.component_type)?.to_u16()
+        out.push([j0, j1, j2, j3])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn read_mat4_accessor(
+    acc: GltfAccessor,
+    views: Vec<GltfBufferView>,
+    buffers: Vec<Vec<u8>>,
+) -> Vec<blender_blood.math3d.Mat4> fails { std.Malformed } {
+    if acc.buffer_view < 0i64 || acc.buffer_view.to_u64() >= views.len() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let bv = views[acc.buffer_view.to_u64()]
+    if bv.buffer >= buffers.len() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let buf = buffers[bv.buffer].view_of()
+    let csz = component_byte_size(acc.component_type)
+    let comps = type_components(acc.kind)
+    if csz == 0u64 || comps < 16u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let stride = if bv.byte_stride > 0u64 { bv.byte_stride } else { csz * 16u64 }
+    let base = bv.byte_offset + acc.byte_offset
+    let out = Vec.with_capacity<blender_blood.math3d.Mat4>(acc.count)
+    let i: u64 = 0u64
+    while i < acc.count {
+        let p = base + i * stride
+        let m: [f64; 16] = [0.0; 16]
+        let k: u64 = 0u64
+        while k < 16u64 {
+            m[k] = read_component_f64(buf, p + k * csz, acc.component_type, acc.normalized)?
+            k = k + 1u64
+        }
+        out.push(blender_blood.math3d.Mat4 { m })
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn find_key_segment(times: Vec<f64>, t: f64) -> (u64, u64, f64) {
+    let n = times.len()
+    if n <= 1u64 { return (0u64, 0u64, 0.0) }
+    if t <= times[0u64] { return (0u64, 0u64, 0.0) }
+    if t >= times[n - 1u64] { return (n - 1u64, n - 1u64, 0.0) }
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        let t0 = times[i]
+        let t1 = times[i + 1u64]
+        if t <= t1 {
+            let span = t1 - t0
+            let frac = if span > 1.0e-12 { blender_blood.math3d.clamp_f64((t - t0) / span, 0.0, 1.0) } else { 0.0 }
+            return (i, i + 1u64, frac)
+        }
+        i = i + 1u64
+    }
+    (n - 1u64, n - 1u64, 0.0)
+}
+
 priv fn read_f64_array_cursor(mut c: std.json.Cursor) -> Vec<f64> fails { std.json.Bad } {
     let out = Vec.new<f64>()
     while c.next_elem()? is .Some(el) {
@@ -235,6 +415,7 @@ priv fn decode_data_uri_base64(uri: str) -> Option<Vec<u8>> {
 priv fn append_mesh_with_transform(
     mdef: GltfMeshDef,
     world_mat: blender_blood.math3d.Mat4,
+    skin_mats: Vec<blender_blood.math3d.Mat4>,
     accessors: Vec<GltfAccessor>,
     views: Vec<GltfBufferView>,
     buffers: Vec<Vec<u8>>,
@@ -242,7 +423,7 @@ priv fn append_mesh_with_transform(
     mut saw_uvs: bool,
     mut saw_normals: bool,
 ) fails { std.Malformed } {
-    // Material batches may share all three vertex accessors. Load them
+    // Material batches may share all vertex accessors. Load them
     // once per instance instead of duplicating the entire vertex buffer.
     let loaded = Map.new<str,u64>()
     for prim in mdef.primitives {
@@ -253,7 +434,12 @@ priv fn append_mesh_with_transform(
         let pos_id = prim.pos_acc
         let nrm_id = prim.nrm_acc
         let uv_id = prim.uv_acc
-        let key = "$pos_id/$nrm_id/$uv_id"
+        let jnt_id = prim.joints_acc
+        let wgt_id = prim.weights_acc
+        let use_skin = !skin_mats.is_empty()
+            && jnt_id >= 0i64 && jnt_id.to_u64() < accessors.len()
+            && wgt_id >= 0i64 && wgt_id.to_u64() < accessors.len()
+        let key = if use_skin { "$pos_id/$nrm_id/$uv_id/$jnt_id/$wgt_id" } else { "$pos_id/$nrm_id/$uv_id" }
         let base_v = 0u32
         let vcount = accessors[pos_id.to_u64()].count
         if loaded.lookup(key) is .Some(offset) {
@@ -279,14 +465,61 @@ priv fn append_mesh_with_transform(
                 Vec.new<blender_blood.math3d.Vec2>()
             }
 
+            let jnt_vec = if use_skin {
+                read_u16x4_accessor(accessors[jnt_id.to_u64()], views, buffers)?
+            } else {
+                Vec.new<[u16; 4]>()
+            }
+            let wgt_vec = if use_skin {
+                read_vec4_accessor(accessors[wgt_id.to_u64()], views, buffers)?
+            } else {
+                Vec.new<[f64; 4]>()
+            }
+            let skin_valid = use_skin && jnt_vec.len() == vcount && wgt_vec.len() == vcount
+
             base_v = out.positions.len().to_u32()
             let vi: u64 = 0u64
             while vi < vcount {
-                out.positions.push(world_mat.transform_point(pos_vec[vi]))
-                if vi < nrm_vec.len() {
-                    out.normals.push(world_mat.transform_dir(nrm_vec[vi]))
+                let p_in = pos_vec[vi]
+                let n_in = if vi < nrm_vec.len() { nrm_vec[vi] } else { blender_blood.math3d.VEC3_ZERO }
+                if skin_valid {
+                    let js = jnt_vec[vi]
+                    let ws = wgt_vec[vi]
+                    let wsum = ws[0u64] + ws[1u64] + ws[2u64] + ws[3u64]
+                    if wsum > 1.0e-9 {
+                        let acc_p = blender_blood.math3d.VEC3_ZERO
+                        let acc_n = blender_blood.math3d.VEC3_ZERO
+                        let k: u64 = 0u64
+                        while k < 4u64 {
+                            let w = ws[k] / wsum
+                            let ji = js[k].to_u64()
+                            if w > 1.0e-9 && ji < skin_mats.len() {
+                                let sm = skin_mats[ji]
+                                acc_p = acc_p.add(sm.transform_point(p_in).scale(w))
+                                if vi < nrm_vec.len() {
+                                    acc_n = acc_n.add(blender_blood.author.transform_normal_cofactor(sm, n_in).scale(w))
+                                }
+                            }
+                            k = k + 1u64
+                        }
+                        out.positions.push(acc_p)
+                        if vi < nrm_vec.len() {
+                            let nn = acc_n.normalize()
+                            out.normals.push(if nn.length_sq() > 1.0e-12 { nn } else { n_in })
+                        } else {
+                            out.normals.push(blender_blood.math3d.VEC3_ZERO)
+                        }
+                    } else {
+                        out.positions.push(world_mat.transform_point(p_in))
+                        out.normals.push(if vi < nrm_vec.len() { world_mat.transform_dir(n_in) } else { blender_blood.math3d.VEC3_ZERO })
+                    }
                 } else {
-                    out.normals.push(blender_blood.math3d.VEC3_ZERO)
+                    out.positions.push(world_mat.transform_point(p_in))
+                    if vi < nrm_vec.len() {
+                        out.normals.push(world_mat.transform_dir(n_in))
+                    } else {
+                        out.normals.push(blender_blood.math3d.VEC3_ZERO)
+                    }
                 }
                 if vi < uv_vec.len() {
                     out.uvs.push(uv_vec[vi])
@@ -376,11 +609,46 @@ priv fn append_mesh_with_transform(
     }
 }
 
+priv fn compute_skin_mats(
+    skin_idx: i64,
+    skin_defs: Vec<GltfSkinDef>,
+    node_worlds: Vec<blender_blood.math3d.Mat4>,
+    accessors: Vec<GltfAccessor>,
+    views: Vec<GltfBufferView>,
+    buffers: Vec<Vec<u8>>,
+) -> Vec<blender_blood.math3d.Mat4> {
+    let out = Vec.new<blender_blood.math3d.Mat4>()
+    if skin_idx < 0i64 || skin_idx.to_u64() >= skin_defs.len() {
+        return out
+    }
+    let sd = skin_defs[skin_idx.to_u64()]
+    let ibms = Vec.new<blender_blood.math3d.Mat4>()
+    if sd.ibm_acc >= 0i64 && sd.ibm_acc.to_u64() < accessors.len() {
+        ibms = try {
+            read_mat4_accessor(accessors[sd.ibm_acc.to_u64()], views, buffers)?
+        } catch {
+            std.Malformed { .. } => Vec.new<blender_blood.math3d.Mat4>()
+        }
+    }
+    let ji: u64 = 0u64
+    while ji < sd.joints.len() {
+        let jn = sd.joints[ji]
+        let nw = if jn < node_worlds.len() { node_worlds[jn] } else { blender_blood.math3d.Mat4.identity() }
+        let ibm = if ji < ibms.len() { ibms[ji] } else { blender_blood.math3d.Mat4.identity() }
+        out.push(blender_blood.math3d.Mat4.mul(nw, ibm))
+        ji = ji + 1u64
+    }
+    out
+}
+
 priv fn traverse_node(
     node_idx: u64,
     parent_mat: blender_blood.math3d.Mat4,
     nodes: Vec<GltfNodeDef>,
     meshes: Vec<GltfMeshDef>,
+    skin_defs: Vec<GltfSkinDef>,
+    node_worlds: Vec<blender_blood.math3d.Mat4>,
+    use_skinning: bool,
     accessors: Vec<GltfAccessor>,
     views: Vec<GltfBufferView>,
     buffers: Vec<Vec<u8>>,
@@ -395,9 +663,15 @@ priv fn traverse_node(
     let nd = nodes[node_idx]
     let world = parent_mat.mul(nd.local_mat)
     if nd.mesh >= 0i64 && nd.mesh.to_u64() < meshes.len() {
+        let smats = if use_skinning && nd.skin >= 0i64 {
+            compute_skin_mats(nd.skin, skin_defs, node_worlds, accessors, views, buffers)
+        } else {
+            Vec.new<blender_blood.math3d.Mat4>()
+        }
         append_mesh_with_transform(
             meshes[nd.mesh.to_u64()],
             world,
+            smats,
             accessors,
             views,
             buffers,
@@ -407,14 +681,18 @@ priv fn traverse_node(
         )?
     }
     for ch in nd.children {
-        traverse_node(ch, world, nodes, meshes, accessors, views, buffers, mut out, mut saw_uvs, mut saw_normals, depth + 1u64)?
+        traverse_node(ch, world, nodes, meshes, skin_defs, node_worlds, use_skinning, accessors, views, buffers, mut out, mut saw_uvs, mut saw_normals, depth + 1u64)?
     }
 }
 
-priv fn parse_gltf_json_and_buffers(
+priv fn parse_gltf_json_and_buffers_ex(
     json_bytes: [u8],
     move initial_buffers: Vec<Vec<u8>>,
     source_format: str,
+    anim_name: str,
+    has_frame: bool,
+    frame: f64,
+    fps: f64,
 ) -> blender_blood.mesh.Mesh fails { std.Malformed } {
     let root = std.json.Cursor.new(json_bytes)
     let buffers = move initial_buffers
@@ -561,16 +839,20 @@ priv fn parse_gltf_json_and_buffers(
                     let pos_acc: i64 = -1i64
                     let nrm_acc: i64 = -1i64
                     let uv_acc: i64 = -1i64
+                    let joints_acc: i64 = -1i64
+                    let weights_acc: i64 = -1i64
                     let attrs_opt: Option<std.json.Cursor> = try { po.opt_field("attributes")? } catch { std.json.Bad { .. } => Option.None }
                     if attrs_opt is .Some(at) {
                         pos_acc = try { at.i64_or("POSITION", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
                         nrm_acc = try { at.i64_or("NORMAL", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
                         uv_acc = try { at.i64_or("TEXCOORD_0", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
+                        joints_acc = try { at.i64_or("JOINTS_0", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
+                        weights_acc = try { at.i64_or("WEIGHTS_0", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
                     }
                     let idx_acc = try { po.i64_or("indices", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
                     let mat_idx = try { po.i64_or("material", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
                     let mode = try { po.u64_or("mode", 4u64)? } catch { std.json.Bad { .. } => 4u64 }
-                    prims.push(GltfPrimitive { pos_acc, nrm_acc, uv_acc, idx_acc, mat_idx, mode })
+                    prims.push(GltfPrimitive { pos_acc, nrm_acc, uv_acc, joints_acc, weights_acc, idx_acc, mat_idx, mode })
                 }
             }
             mesh_defs.push(GltfMeshDef { name, primitives: prims })
@@ -604,7 +886,10 @@ priv fn parse_gltf_json_and_buffers(
             }
 
             let local_mat = blender_blood.math3d.Mat4.identity()
+            let has_matrix = false
             let trans = blender_blood.math3d.VEC3_ZERO
+            let rot = blender_blood.math3d.QUAT_IDENTITY
+            let scl = blender_blood.math3d.VEC3_ONE
             let mat_opt: Option<std.json.Cursor> = try { no.opt_field("matrix")? } catch { std.json.Bad { .. } => Option.None }
             if mat_opt is .Some(mc_in) {
                 let mc = mc_in
@@ -618,10 +903,9 @@ priv fn parse_gltf_json_and_buffers(
                     ]
                     local_mat = blender_blood.math3d.Mat4 { m: arr }
                     trans = blender_blood.math3d.Vec3.new(mv[12u64], mv[13u64], mv[14u64])
+                    has_matrix = true
                 }
             } else {
-                let rot = blender_blood.math3d.QUAT_IDENTITY
-                let scl = blender_blood.math3d.VEC3_ONE
                 let t_opt: Option<std.json.Cursor> = try { no.opt_field("translation")? } catch { std.json.Bad { .. } => Option.None }
                 if t_opt is .Some(tc_in) {
                     let tc = tc_in
@@ -635,7 +919,7 @@ priv fn parse_gltf_json_and_buffers(
                     let rc = rc_in
                     let rv = try { read_f64_array_cursor(mut rc)? } catch { std.json.Bad { .. } => Vec.new<f64>() }
                     if rv.len() >= 4u64 {
-                        rot = blender_blood.math3d.Quat { x: rv[0u64], y: rv[1u64], z: rv[2u64], w: rv[3u64] }
+                        rot = blender_blood.math3d.Quat { x: rv[0u64], y: rv[1u64], z: rv[2u64], w: rv[3u64] }.normalize()
                     }
                 }
                 let s_opt: Option<std.json.Cursor> = try { no.opt_field("scale")? } catch { std.json.Bad { .. } => Option.None }
@@ -654,8 +938,11 @@ priv fn parse_gltf_json_and_buffers(
                 mesh: mesh_i,
                 skin: skin_i,
                 children,
+                has_matrix,
                 local_mat,
                 translation: trans,
+                rotation: rot,
+                scale: scl,
             })
             ni = ni + 1u64
         }
@@ -673,14 +960,16 @@ priv fn parse_gltf_json_and_buffers(
         pni = pni + 1u64
     }
 
-    // Parse skins[] -> Bone hierarchy
+    // Parse skins[] -> Bone hierarchy + full skin defs for LBS evaluation
+    let skin_defs = Vec.new<GltfSkinDef>()
     let skins_opt: Option<std.json.Cursor> = try { root.opt_field("skins")? } catch { std.json.Bad { .. } => Option.None }
     if skins_opt is .Some(scur_in) {
         let scur = scur_in
         while true {
             let elem = try { scur.next_elem()? } catch { std.json.Bad { .. } => break }
             let .Some(so) = elem else { break }
-            let has_ibm = (try { so.i64_or("inverseBindMatrices", -1i64)? } catch { std.json.Bad { .. } => -1i64 }) >= 0i64
+            let ibm_acc = try { so.i64_or("inverseBindMatrices", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
+            let has_ibm = ibm_acc >= 0i64
             let joints = Vec.new<u64>()
             let j_opt: Option<std.json.Cursor> = try { so.opt_field("joints")? } catch { std.json.Bad { .. } => Option.None }
             if j_opt is .Some(jcur_in) {
@@ -719,10 +1008,12 @@ priv fn parse_gltf_json_and_buffers(
                 })
                 ji2 = ji2 + 1u64
             }
+            skin_defs.push(GltfSkinDef { joints, ibm_acc })
         }
     }
 
     // Parse animations[]
+    let anim_defs = Vec.new<GltfAnimDef>()
     let anims_opt: Option<std.json.Cursor> = try { root.opt_field("animations")? } catch { std.json.Bad { .. } => Option.None }
     if anims_opt is .Some(acur_in) {
         let acur = acur_in
@@ -731,16 +1022,25 @@ priv fn parse_gltf_json_and_buffers(
             let elem = try { acur.next_elem()? } catch { std.json.Bad { .. } => break }
             let .Some(ao) = elem else { break }
             let aname = try { ao.str_or("name", "Anim_$ai")? } catch { std.json.Bad { .. } => "Anim_$ai" }
-            let ch_cnt: u64 = 0u64
+            let ch_defs = Vec.new<GltfAnimChannelDef>()
             let ch_opt: Option<std.json.Cursor> = try { ao.opt_field("channels")? } catch { std.json.Bad { .. } => Option.None }
             if ch_opt is .Some(ccur_in) {
                 let ccur = ccur_in
                 while true {
                     let ce = try { ccur.next_elem()? } catch { std.json.Bad { .. } => break }
-                    if ce.is_none() { break }
-                    ch_cnt = ch_cnt + 1u64
+                    let .Some(co) = ce else { break }
+                    let sidx = try { co.u64_or("sampler", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+                    let tnode: i64 = -1i64
+                    let tpath = ""
+                    let tgt_opt: Option<std.json.Cursor> = try { co.opt_field("target")? } catch { std.json.Bad { .. } => Option.None }
+                    if tgt_opt is .Some(to) {
+                        tnode = try { to.i64_or("node", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
+                        tpath = try { to.str_or("path", "")? } catch { std.json.Bad { .. } => "" }
+                    }
+                    ch_defs.push(GltfAnimChannelDef { sampler_idx: sidx, target_node: tnode, path: tpath })
                 }
             }
+            let smp_defs = Vec.new<GltfAnimSamplerDef>()
             let dur = 0.0
             let smp_opt: Option<std.json.Cursor> = try { ao.opt_field("samplers")? } catch { std.json.Bad { .. } => Option.None }
             if smp_opt is .Some(scur_in) {
@@ -749,21 +1049,137 @@ priv fn parse_gltf_json_and_buffers(
                     let se = try { scur.next_elem()? } catch { std.json.Bad { .. } => break }
                     let .Some(so) = se else { break }
                     let in_acc = try { so.i64_or("input", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
+                    let out_acc = try { so.i64_or("output", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
+                    let interp = try { so.str_or("interpolation", "LINEAR")? } catch { std.json.Bad { .. } => "LINEAR" }
                     if in_acc >= 0i64 && in_acc.to_u64() < accessors.len() {
                         let a = accessors[in_acc.to_u64()]
                         if a.has_max && a.max_scalar > dur {
                             dur = a.max_scalar
                         }
                     }
+                    smp_defs.push(GltfAnimSamplerDef { input_acc: in_acc, output_acc: out_acc, interpolation: interp })
                 }
             }
+            let ch_cnt = ch_defs.len()
             out.animations.push(blender_blood.mesh.AnimationClip {
-                name: aname,
+                name: aname.clone(),
                 channel_count: ch_cnt,
                 duration_sec: dur,
             })
+            anim_defs.push(GltfAnimDef {
+                name: aname,
+                samplers: smp_defs,
+                channels: ch_defs,
+            })
             ai = ai + 1u64
         }
+    }
+
+    // Optional animation evaluation at (anim_name, frame, fps)
+    let use_skinning = false
+    if has_frame && !anim_defs.is_empty() {
+        let sel_idx: i64 = -1i64
+        if anim_name.is_empty() {
+            sel_idx = 0i64
+        } else {
+            let ai: u64 = 0u64
+            while ai < anim_defs.len() {
+                if anim_defs[ai].name == anim_name {
+                    sel_idx = ai.to_i64()
+                    break
+                }
+                ai = ai + 1u64
+            }
+            if sel_idx < 0i64 {
+                fail std.Malformed { at: 0u64 }
+            }
+        }
+        let eff_fps = if fps > 0.0 { fps } else { 30.0 }
+        let t_sec = frame / eff_fps
+        let ad = anim_defs[sel_idx.to_u64()]
+        let ci: u64 = 0u64
+        while ci < ad.channels.len() {
+            let ch = ad.channels[ci]
+            if ch.target_node >= 0i64 && ch.target_node.to_u64() < nodes.len() && ch.sampler_idx < ad.samplers.len() {
+                let ni = ch.target_node.to_u64()
+                let smp = ad.samplers[ch.sampler_idx]
+                if smp.input_acc >= 0i64 && smp.input_acc.to_u64() < accessors.len()
+                    && smp.output_acc >= 0i64 && smp.output_acc.to_u64() < accessors.len()
+                {
+                    let times = read_scalar_accessor(accessors[smp.input_acc.to_u64()], views, buffers)?
+                    if !times.is_empty() {
+                        let (k0, k1, frac) = find_key_segment(times, t_sec)
+                        let is_step = smp.interpolation == "STEP"
+                        let is_cubic = smp.interpolation == "CUBICSPLINE"
+                        let stride_k: u64 = if is_cubic { 3u64 } else { 1u64 }
+                        let val_off: u64 = if is_cubic { 1u64 } else { 0u64 }
+                        let i0 = k0 * stride_k + val_off
+                        let i1 = k1 * stride_k + val_off
+                        if ch.path == "translation" || ch.path == "scale" {
+                            let vals = read_vec3_accessor(accessors[smp.output_acc.to_u64()], views, buffers)?
+                            if i0 < vals.len() && i1 < vals.len() {
+                                let v = if is_step || i0 == i1 { vals[i0] } else { blender_blood.math3d.Vec3.lerp(vals[i0], vals[i1], frac) }
+                                if ch.path == "translation" {
+                                    nodes[ni].translation = v
+                                } else {
+                                    nodes[ni].scale = v
+                                }
+                                nodes[ni].has_matrix = false
+                            }
+                        } else if ch.path == "rotation" {
+                            let vals = read_vec4_accessor(accessors[smp.output_acc.to_u64()], views, buffers)?
+                            if i0 < vals.len() && i1 < vals.len() {
+                                let r0 = vals[i0]
+                                let r1 = vals[i1]
+                                let q0 = blender_blood.math3d.Quat { x: r0[0u64], y: r0[1u64], z: r0[2u64], w: r0[3u64] }.normalize()
+                                let q1 = blender_blood.math3d.Quat { x: r1[0u64], y: r1[1u64], z: r1[2u64], w: r1[3u64] }.normalize()
+                                let q = if is_step || i0 == i1 { q0 } else { blender_blood.math3d.Quat.slerp(q0, q1, frac) }
+                                nodes[ni].rotation = q
+                                nodes[ni].has_matrix = false
+                            }
+                        }
+                    }
+                }
+            }
+            ci = ci + 1u64
+        }
+        // Refresh local_mat for any animated TRS nodes
+        let ni: u64 = 0u64
+        while ni < nodes.len() {
+            if !nodes[ni].has_matrix {
+                nodes[ni].local_mat = blender_blood.math3d.Mat4.from_trs(nodes[ni].translation, nodes[ni].rotation, nodes[ni].scale)
+            }
+            ni = ni + 1u64
+        }
+        use_skinning = !skin_defs.is_empty()
+    } else if has_frame && !anim_name.is_empty() {
+        fail std.Malformed { at: 0u64 }
+    }
+
+    // Compute world matrices for all nodes (needed for joint skinning)
+    let node_worlds = Vec.filled<blender_blood.math3d.Mat4>(nodes.len(), blender_blood.math3d.Mat4.identity())
+    let nw_done = Vec.filled<bool>(nodes.len(), false)
+    let nw_pass: u64 = 0u64
+    while nw_pass < nodes.len() {
+        let progressed = false
+        let ni: u64 = 0u64
+        while ni < nodes.len() {
+            if !nw_done[ni] {
+                let par = node_parent[ni]
+                if par < 0i64 {
+                    node_worlds[ni] = blender_blood.math3d.Mat4 { m: nodes[ni].local_mat.m }
+                    nw_done[ni] = true
+                    progressed = true
+                } else if par.to_u64() < nodes.len() && nw_done[par.to_u64()] {
+                    node_worlds[ni] = blender_blood.math3d.Mat4.mul(node_worlds[par.to_u64()], nodes[ni].local_mat)
+                    nw_done[ni] = true
+                    progressed = true
+                }
+            }
+            ni = ni + 1u64
+        }
+        if !progressed { break }
+        nw_pass = nw_pass + 1u64
     }
 
     // Traverse active scene roots (or all root nodes, or fallback to raw meshes[] if no nodes)
@@ -796,19 +1212,19 @@ priv fn parse_gltf_json_and_buffers(
 
     if !root_nodes.is_empty() {
         for rn in root_nodes {
-            traverse_node(rn, blender_blood.math3d.Mat4.identity(), nodes, mesh_defs, accessors, views, buffers, mut out, mut saw_uvs, mut saw_normals, 0u64)?
+            traverse_node(rn, blender_blood.math3d.Mat4.identity(), nodes, mesh_defs, skin_defs, node_worlds, use_skinning, accessors, views, buffers, mut out, mut saw_uvs, mut saw_normals, 0u64)?
         }
     } else if !nodes.is_empty() {
         let ni: u64 = 0u64
         while ni < nodes.len() {
             if node_parent[ni] < 0i64 {
-                traverse_node(ni, blender_blood.math3d.Mat4.identity(), nodes, mesh_defs, accessors, views, buffers, mut out, mut saw_uvs, mut saw_normals, 0u64)?
+                traverse_node(ni, blender_blood.math3d.Mat4.identity(), nodes, mesh_defs, skin_defs, node_worlds, use_skinning, accessors, views, buffers, mut out, mut saw_uvs, mut saw_normals, 0u64)?
             }
             ni = ni + 1u64
         }
     } else {
         for md in mesh_defs {
-            append_mesh_with_transform(md, blender_blood.math3d.Mat4.identity(), accessors, views, buffers, mut out, mut saw_uvs, mut saw_normals)?
+            append_mesh_with_transform(md, blender_blood.math3d.Mat4.identity(), Vec.new<blender_blood.math3d.Mat4>(), accessors, views, buffers, mut out, mut saw_uvs, mut saw_normals)?
         }
     }
 
@@ -822,8 +1238,22 @@ priv fn parse_gltf_json_and_buffers(
     out
 }
 
-// Parse a binary GLB 2.0 byte buffer.
-pub fn parse_glb_bytes(data: [u8]) -> blender_blood.mesh.Mesh fails { std.Malformed } {
+priv fn parse_gltf_json_and_buffers(
+    json_bytes: [u8],
+    move initial_buffers: Vec<Vec<u8>>,
+    source_format: str,
+) -> blender_blood.mesh.Mesh fails { std.Malformed } {
+    parse_gltf_json_and_buffers_ex(json_bytes, move initial_buffers, source_format, "", false, 0.0, 30.0)?
+}
+
+// Parse a binary GLB 2.0 byte buffer, optionally evaluating an animation clip at a frame.
+priv fn parse_glb_bytes_ex(
+    data: [u8],
+    anim_name: str,
+    has_frame: bool,
+    frame: f64,
+    fps: f64,
+) -> blender_blood.mesh.Mesh fails { std.Malformed } {
     if data.len() < 20u64 {
         fail std.Malformed { at: 0u64 }
     }
@@ -863,7 +1293,22 @@ pub fn parse_glb_bytes(data: [u8]) -> blender_blood.mesh.Mesh fails { std.Malfor
         fail std.Malformed { at: 12u64 }
     }
 
-    parse_gltf_json_and_buffers(data[json_start..json_end], move buffers, "glb")?
+    parse_gltf_json_and_buffers_ex(data[json_start..json_end], move buffers, "glb", anim_name, has_frame, frame, fps)?
+}
+
+// Parse a binary GLB 2.0 byte buffer.
+pub fn parse_glb_bytes(data: [u8]) -> blender_blood.mesh.Mesh fails { std.Malformed } {
+    parse_glb_bytes_ex(data, "", false, 0.0, 30.0)?
+}
+
+// Parse a binary GLB 2.0 byte buffer posed at (anim_name, frame, fps).
+pub fn parse_glb_bytes_posed(
+    data: [u8],
+    anim_name: str,
+    frame: f64,
+    fps: f64,
+) -> blender_blood.mesh.Mesh fails { std.Malformed } {
+    parse_glb_bytes_ex(data, anim_name, true, frame, fps)?
 }
 
 // Parse JSON .gltf bytes (with embedded data: URIs or optional preloaded external buffers).
@@ -875,7 +1320,13 @@ pub fn parse_gltf_bytes(data: [u8], move external_buffers: Vec<Vec<u8>>) -> blen
 }
 
 // Load .gltf file from disk, resolving external relative `.bin` buffer URIs automatically.
-pub fn load_gltf_file(path: str) -> blender_blood.mesh.Mesh needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn load_gltf_file_ex(
+    path: str,
+    anim_name: str,
+    has_frame: bool,
+    frame: f64,
+    fps: f64,
+) -> blender_blood.mesh.Mesh needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let raw = std.sys.Fs.read(path)?
     let parent_dir = try { std.path.parent(path)? } catch { std.NotFound => "." }
     let root = std.json.Cursor.new(raw.view_of())
@@ -900,7 +1351,20 @@ pub fn load_gltf_file(path: str) -> blender_blood.mesh.Mesh needs { std.sys.Fs }
             }
         }
     }
-    parse_gltf_json_and_buffers(raw.view_of(), move buffers, "gltf")?
+    parse_gltf_json_and_buffers_ex(raw.view_of(), move buffers, "gltf", anim_name, has_frame, frame, fps)?
+}
+
+pub fn load_gltf_file(path: str) -> blender_blood.mesh.Mesh needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    load_gltf_file_ex(path, "", false, 0.0, 30.0)?
+}
+
+pub fn load_gltf_file_posed(
+    path: str,
+    anim_name: str,
+    frame: f64,
+    fps: f64,
+) -> blender_blood.mesh.Mesh needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    load_gltf_file_ex(path, anim_name, true, frame, fps)?
 }
 
 // Extract and decode embedded/URI baseColor images (PNG or JPEG) from a GLB or glTF JSON+buffers.
@@ -1164,12 +1628,60 @@ pub struct GlbSkinData {
     pub inverse_bind_mats: Vec<blender_blood.math3d.Mat4>,
 }
 
+// Single glTF 2.0 keyframe animation channel targeting a bone node (0-based into Mesh.bones).
+pub struct GlbAnimChannel {
+    pub joint_index: u64,
+    pub path: str,         // "translation", "rotation", or "scale"
+    pub times: Vec<f64>,   // strictly increasing timestamps in seconds
+    pub values: Vec<f64>,  // packed flat: 3 * len for translation/scale, 4 * len for rotation (xyzw)
+}
+
+// Named glTF 2.0 animation clip.
+pub struct GlbAnimClip {
+    pub name: str,
+    pub channels: Vec<GlbAnimChannel>,
+}
+
+priv struct ExportedAnimSampler {
+    in_bv: u64,
+    in_len: u64,
+    in_off: u64,
+    in_min: f64,
+    in_max: f64,
+    in_acc: u64,
+    out_bv: u64,
+    out_len: u64,
+    out_off: u64,
+    out_comps: u64,
+    out_min: [f64; 4],
+    out_max: [f64; 4],
+    out_acc: u64,
+    count: u64,
+    target_node: u64,
+    path: str,
+}
+
+priv struct ExportedAnimClip {
+    name: str,
+    samplers: Vec<ExportedAnimSampler>,
+}
+
 // Export canonical Mesh + embedded PNG textures, clearcoat, emissive, alphaMode,
 // authored normals, and optional skeletal skinning / bone node hierarchy into a valid GLB 2.0 buffer.
 pub fn encode_glb_with_ext(
     m: blender_blood.mesh.Mesh,
     mat_exts: Vec<GlbMaterialExt>,
     skin_opt: Option<GlbSkinData>,
+) -> Vec<u8> {
+    encode_glb_with_ext_and_anims(m, mat_exts, skin_opt, Vec.new<GlbAnimClip>())
+}
+
+// Export canonical Mesh + materials + optional skinning + optional glTF 2.0 animations[] into GLB 2.0.
+pub fn encode_glb_with_ext_and_anims(
+    m: blender_blood.mesh.Mesh,
+    mat_exts: Vec<GlbMaterialExt>,
+    skin_opt: Option<GlbSkinData>,
+    anims: Vec<GlbAnimClip>,
 ) -> Vec<u8> {
     let vcount = m.positions.len()
     let has_nrm = m.normals.len() == vcount && vcount > 0u64
@@ -1186,6 +1698,16 @@ pub fn encode_glb_with_ext(
             has_skin = true
         }
     }
+    let has_anims = false
+    for ac in anims {
+        for ch in ac.channels {
+            let comps = if ch.path == "rotation" { 4u64 } else if ch.path == "translation" || ch.path == "scale" { 3u64 } else { 0u64 }
+            if comps > 0u64 && ch.joint_index < skin_joint_cnt && !ch.times.is_empty() && ch.values.len() >= ch.times.len() * comps {
+                has_anims = true
+            }
+        }
+    }
+    let export_joints = has_skin || (has_anims && skin_joint_cnt > 0u64)
 
     let bounds = blender_blood.mesh.compute_aabb(m)
     let bmin = if bounds.valid { bounds.min } else { blender_blood.math3d.VEC3_ZERO }
@@ -1349,7 +1871,7 @@ pub fn encode_glb_with_ext(
     // Scene & Nodes: Node 0 = MeshNode; optional Nodes 1..=N = bone hierarchy
     let scene_roots = Vec.new<u64>()
     scene_roots.push(0u64)
-    if has_skin {
+    if export_joints {
         let bi: u64 = 0u64
         while bi < skin_joint_cnt {
             if m.bones[bi].parent < 0i64 {
@@ -1368,7 +1890,7 @@ pub fn encode_glb_with_ext(
     js.push_str("]}],\"nodes\":[{\"name\":\"Root\",\"mesh\":0")
     if has_skin { js.push_str(",\"skin\":0") }
     js.push_byte(125u8)
-    if has_skin {
+    if export_joints {
         let bi: u64 = 0u64
         while bi < skin_joint_cnt {
             let b = m.bones[bi]
@@ -1515,6 +2037,113 @@ pub fn encode_glb_with_ext(
     }
     js.push_str("]}],")
 
+    // Write animation keyframe buffers into BIN chunk (4-byte aligned f32)
+    let anim_bv_count: u64 = 1u64
+    if has_nrm { anim_bv_count = anim_bv_count + 1u64 }
+    if has_uv { anim_bv_count = anim_bv_count + 1u64 }
+    if has_skin { anim_bv_count = anim_bv_count + 2u64 }
+    if idx_len > 0u64 { anim_bv_count = anim_bv_count + 1u64 }
+    if has_skin { anim_bv_count = anim_bv_count + 1u64 }
+    anim_bv_count = anim_bv_count + img_offs.len()
+
+    let anim_acc_cursor: u64 = 1u64
+    if has_nrm { anim_acc_cursor = anim_acc_cursor + 1u64 }
+    if has_uv { anim_acc_cursor = anim_acc_cursor + 1u64 }
+    if has_skin { anim_acc_cursor = anim_acc_cursor + 2u64 }
+    if idx_len > 0u64 { anim_acc_cursor = anim_acc_cursor + batches.len() }
+    if has_skin { anim_acc_cursor = anim_acc_cursor + 1u64 }
+
+    let exported_anims = Vec.new<ExportedAnimClip>()
+    if has_anims {
+        for ac in anims {
+            let samplers = Vec.new<ExportedAnimSampler>()
+            for ch in ac.channels {
+                let comps: u64 = if ch.path == "rotation" {
+                    4u64
+                } else if ch.path == "translation" || ch.path == "scale" {
+                    3u64
+                } else {
+                    0u64
+                }
+                if comps == 0u64 || ch.joint_index >= skin_joint_cnt || ch.times.is_empty() || ch.values.len() < ch.times.len() * comps {
+                    continue
+                }
+                let cnt = ch.times.len()
+                while bin.len() % 4u64 != 0u64 { bin.push_byte(0u8) }
+                let in_off = bin.len()
+                let t_min = ch.times[0u64]
+                let t_max = ch.times[0u64]
+                let ki: u64 = 0u64
+                while ki < cnt {
+                    let tv = ch.times[ki]
+                    if tv < t_min { t_min = tv }
+                    if tv > t_max { t_max = tv }
+                    blender_blood.math3d.push_f32_le(mut bin, tv)
+                    ki = ki + 1u64
+                }
+                let in_len = cnt * 4u64
+
+                while bin.len() % 4u64 != 0u64 { bin.push_byte(0u8) }
+                let out_off = bin.len()
+                let v_min: [f64; 4] = [1.0e30, 1.0e30, 1.0e30, 1.0e30]
+                let v_max: [f64; 4] = [-1.0e30, -1.0e30, -1.0e30, -1.0e30]
+                let kj: u64 = 0u64
+                while kj < cnt {
+                    let base = kj * comps
+                    if comps == 4u64 {
+                        let q = blender_blood.math3d.Quat {
+                            x: ch.values[base],
+                            y: ch.values[base + 1u64],
+                            z: ch.values[base + 2u64],
+                            w: ch.values[base + 3u64],
+                        }.normalize()
+                        let vals4: [f64; 4] = [q.x, q.y, q.z, q.w]
+                        let ci: u64 = 0u64
+                        while ci < 4u64 {
+                            if vals4[ci] < v_min[ci] { v_min[ci] = vals4[ci] }
+                            if vals4[ci] > v_max[ci] { v_max[ci] = vals4[ci] }
+                            blender_blood.math3d.push_f32_le(mut bin, vals4[ci])
+                            ci = ci + 1u64
+                        }
+                    } else {
+                        let ci: u64 = 0u64
+                        while ci < 3u64 {
+                            let val = ch.values[base + ci]
+                            if val < v_min[ci] { v_min[ci] = val }
+                            if val > v_max[ci] { v_max[ci] = val }
+                            blender_blood.math3d.push_f32_le(mut bin, val)
+                            ci = ci + 1u64
+                        }
+                    }
+                    kj = kj + 1u64
+                }
+                let out_len = cnt * comps * 4u64
+
+                let in_bv = anim_bv_count; anim_bv_count = anim_bv_count + 1u64
+                let out_bv = anim_bv_count; anim_bv_count = anim_bv_count + 1u64
+                let in_acc = anim_acc_cursor; anim_acc_cursor = anim_acc_cursor + 1u64
+                let out_acc = anim_acc_cursor; anim_acc_cursor = anim_acc_cursor + 1u64
+
+                samplers.push(ExportedAnimSampler {
+                    in_bv, in_len, in_off, in_min: t_min, in_max: t_max, in_acc,
+                    out_bv, out_len, out_off, out_comps: comps, out_min: v_min, out_max: v_max, out_acc,
+                    count: cnt,
+                    target_node: ch.joint_index + 1u64,
+                    path: ch.path.clone(),
+                })
+            }
+            if !samplers.is_empty() {
+                exported_anims.push(ExportedAnimClip {
+                    name: ac.name.clone(),
+                    samplers,
+                })
+            }
+        }
+    }
+    while bin.len() % 4u64 != 0u64 {
+        bin.push_byte(0u8)
+    }
+
     // Buffers
     js.push_str("\"buffers\":[{\"byteLength\":"); js.push_u64(bin.len()); js.push_str("}],")
 
@@ -1562,6 +2191,14 @@ pub fn encode_glb_with_ext(
         js.push_str(",\"byteLength\":"); js.push_u64(img_lens[ii_bv]); js.push_byte(125u8)
         next_bv = next_bv + 1u64
         ii_bv = ii_bv + 1u64
+    }
+    for ea in exported_anims {
+        for s in ea.samplers {
+            js.push_str(",{\"buffer\":0,\"byteOffset\":"); js.push_u64(s.in_off)
+            js.push_str(",\"byteLength\":"); js.push_u64(s.in_len); js.push_byte(125u8)
+            js.push_str(",{\"buffer\":0,\"byteOffset\":"); js.push_u64(s.out_off)
+            js.push_str(",\"byteLength\":"); js.push_u64(s.out_len); js.push_byte(125u8)
+        }
     }
     js.push_str("],")
 
@@ -1624,7 +2261,71 @@ pub fn encode_glb_with_ext(
         js.push_str(",{\"bufferView\":"); js.push_u64(ibm_bv)
         js.push_str(",\"componentType\":5126,\"count\":"); js.push_u64(skin_joint_cnt); js.push_str(",\"type\":\"MAT4\"}")
     }
-    js.push_str("]}")
+    for ea in exported_anims {
+        for s in ea.samplers {
+            js.push_str(",{\"bufferView\":"); js.push_u64(s.in_bv)
+            js.push_str(",\"componentType\":5126,\"count\":"); js.push_u64(s.count)
+            js.push_str(",\"type\":\"SCALAR\",\"min\":[")
+            blender_blood.math3d.push_f64_fixed(mut js, s.in_min, 6u64)
+            js.push_str("],\"max\":[")
+            blender_blood.math3d.push_f64_fixed(mut js, s.in_max, 6u64)
+            js.push_str("]}")
+
+            js.push_str(",{\"bufferView\":"); js.push_u64(s.out_bv)
+            js.push_str(",\"componentType\":5126,\"count\":"); js.push_u64(s.count)
+            js.push_str(",\"type\":\""); js.push_str(if s.out_comps == 4u64 { "VEC4" } else { "VEC3" })
+            js.push_str("\",\"min\":[")
+            let ci: u64 = 0u64
+            while ci < s.out_comps {
+                if ci > 0u64 { js.push_byte(44u8) }
+                blender_blood.math3d.push_f64_fixed(mut js, s.out_min[ci], 6u64)
+                ci = ci + 1u64
+            }
+            js.push_str("],\"max\":[")
+            let ci2: u64 = 0u64
+            while ci2 < s.out_comps {
+                if ci2 > 0u64 { js.push_byte(44u8) }
+                blender_blood.math3d.push_f64_fixed(mut js, s.out_max[ci2], 6u64)
+                ci2 = ci2 + 1u64
+            }
+            js.push_str("]}")
+        }
+    }
+    js.push_byte(93u8)
+    if !exported_anims.is_empty() {
+        js.push_str(",\"animations\":[")
+        let ai: u64 = 0u64
+        while ai < exported_anims.len() {
+            if ai > 0u64 { js.push_byte(44u8) }
+            let ea = exported_anims[ai]
+            js.push_str("{\"name\":"); push_json_str(mut js, ea.name)
+            js.push_str(",\"samplers\":[")
+            let si: u64 = 0u64
+            while si < ea.samplers.len() {
+                if si > 0u64 { js.push_byte(44u8) }
+                let s = ea.samplers[si]
+                js.push_str("{\"input\":"); js.push_u64(s.in_acc)
+                js.push_str(",\"interpolation\":\"LINEAR\",\"output\":"); js.push_u64(s.out_acc)
+                js.push_byte(125u8)
+                si = si + 1u64
+            }
+            js.push_str("],\"channels\":[")
+            let ci: u64 = 0u64
+            while ci < ea.samplers.len() {
+                if ci > 0u64 { js.push_byte(44u8) }
+                let s = ea.samplers[ci]
+                js.push_str("{\"sampler\":"); js.push_u64(ci)
+                js.push_str(",\"target\":{\"node\":"); js.push_u64(s.target_node)
+                js.push_str(",\"path\":"); push_json_str(mut js, s.path)
+                js.push_str("}}")
+                ci = ci + 1u64
+            }
+            js.push_str("]}")
+            ai = ai + 1u64
+        }
+        js.push_byte(93u8)
+    }
+    js.push_byte(125u8)
 
     while js.len() % 4u64 != 0u64 {
         js.push_byte(32u8)

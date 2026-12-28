@@ -33,6 +33,7 @@ pub struct AuditReport {
     pub budget_passed: bool,
     pub material_names: Vec<str>,
     pub bone_names: Vec<str>,
+    pub animation_names: Vec<str>,
 }
 
 priv fn undirected_edge_key(a: u32, b: u32) -> u64 {
@@ -162,6 +163,11 @@ pub fn audit_mesh(m: blender_blood.mesh.Mesh, max_tris_budget: Option<u64>) -> A
         bone_names.push(b.name.clone())
     }
 
+    let animation_names = Vec.with_capacity<str>(m.animations.len())
+    for a in m.animations {
+        animation_names.push(a.name.clone())
+    }
+
     let is_watertight = tris > 0u64 && boundary_edges == 0u64 && non_manifold_edges == 0u64
     let budget_passed = if max_tris_budget is .Some(limit) {
         tris <= limit
@@ -196,6 +202,7 @@ pub fn audit_mesh(m: blender_blood.mesh.Mesh, max_tris_budget: Option<u64>) -> A
         budget_passed,
         material_names: mat_names,
         bone_names,
+        animation_names,
     }
 }
 
@@ -264,7 +271,8 @@ pub fn format_audit_json(r: AuditReport) -> str {
     }
     out.push_str("  \"budget_passed\": "); out.push_str(if r.budget_passed { "true" } else { "false" }); out.push_str(",\n")
     out.push_str("  \"material_names\": "); push_str_arr(mut out, r.material_names); out.push_str(",\n")
-    out.push_str("  \"bone_names\": "); push_str_arr(mut out, r.bone_names); out.push_str("\n")
+    out.push_str("  \"bone_names\": "); push_str_arr(mut out, r.bone_names); out.push_str(",\n")
+    out.push_str("  \"animation_names\": "); push_str_arr(mut out, r.animation_names); out.push_str("\n")
     out.push_str("}\n")
     try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
 }

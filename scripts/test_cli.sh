@@ -501,4 +501,81 @@ EOF
     pass "JPEG inspect/GLB/.blend render & reel --fast-mobile skips redundant mobile-video"
 fi
 
+# 15. Declarative keyframe animations, glTF 2.0 animations[] export, inspect, and --anim/--frame posed build/render/shots
+cat > "$TMP/anim_scene.json" << 'EOF'
+{
+  "name": "AnimRigDemo",
+  "bones": [
+    { "name": "Root", "parent": -1, "translation": [0, 0, 0] },
+    { "name": "Upper", "parent": 0, "translation": [0, 1.0, 0] }
+  ],
+  "materials": [
+    { "name": "ArmMat", "base_color": [0.85, 0.35, 0.25, 1.0], "metallic": 0.1, "roughness": 0.4 }
+  ],
+  "objects": [
+    {
+      "name": "ArmBar",
+      "kind": "box",
+      "size": [0.4, 2.0, 0.4],
+      "material_idx": 0,
+      "joints": [
+        [1,0,0,0], [1,0,0,0], [1,0,0,0], [1,0,0,0],
+        [1,0,0,0], [1,0,0,0], [1,0,0,0], [1,0,0,0]
+      ],
+      "weights": [
+        [1,0,0,0], [1,0,0,0], [1,0,0,0], [1,0,0,0],
+        [1,0,0,0], [1,0,0,0], [1,0,0,0], [1,0,0,0]
+      ]
+    }
+  ],
+  "animations": [
+    {
+      "name": "Wave",
+      "fps": 30,
+      "channels": [
+        {
+          "bone": "Upper",
+          "pos_keys": [[0, 0.0, 1.0, 0.0], [15, 0.5, 1.2, 0.0], [30, 0.0, 1.0, 0.0]],
+          "rot_keys": [[0, 0, 0, 0], [15, 0, 0, 90], [30, 0, 0, 0]],
+          "scale_keys": [[0, 1, 1, 1], [15, 1.0, 1.0, 1.0], [30, 1, 1, 1]]
+        }
+      ]
+    }
+  ]
+}
+EOF
+"$BIN" build "$TMP/anim_scene.json" "$TMP/anim.glb" --summary > "$TMP/anim_build.json"
+grep -q '"animations": 1' "$TMP/anim_build.json" || fail "animated GLB build summary missing animations: 1"
+"$BIN" inspect "$TMP/anim.glb" > "$TMP/anim_inspect.json"
+grep -q '"animations": 1' "$TMP/anim_inspect.json" || fail "inspect anim.glb missing animations: 1"
+grep -q '"animation_names": \["Wave"\]' "$TMP/anim_inspect.json" || fail "inspect anim.glb missing animation_names Wave"
+
+"$BIN" build "$TMP/anim_scene.json" "$TMP/anim_f0.glb" --anim Wave --frame 0 --summary > "$TMP/anim_f0_build.json"
+"$BIN" build "$TMP/anim_scene.json" "$TMP/anim_f15.glb" --anim Wave --frame 15 --summary > "$TMP/anim_f15_build.json"
+grep -q '"pose_evaluated": true' "$TMP/anim_f15_build.json" || fail "anim_f15 build did not evaluate pose"
+grep -q '"animations": 0' "$TMP/anim_f15_build.json" || fail "baked anim_f15.glb should not carry duplicate animations"
+BBOX_F0="$("$BIN" inspect "$TMP/anim_f0.glb" | grep '"bbox_max"')"
+BBOX_F15="$("$BIN" inspect "$TMP/anim_f15.glb" | grep '"bbox_max"')"
+[ "$BBOX_F0" != "$BBOX_F15" ] || fail "baked frame 0 and frame 15 bbox_max matched unexpectedly: $BBOX_F0"
+"$BIN" build "$TMP/anim_scene.json" "$TMP/anim_f15.obj" --anim Wave --frame 15 --summary | grep -q '"pose_evaluated": true' || fail "OBJ baked frame 15 pose_evaluated"
+
+"$BIN" render "$TMP/anim.glb" "$TMP/anim_r0.png" --anim Wave --frame 0 --width 128 --height 128 --angle 0 --elevation 10
+"$BIN" render "$TMP/anim.glb" "$TMP/anim_r15.png" --anim Wave --frame 15 --width 128 --height 128 --angle 0 --elevation 10
+"$BIN" inspect "$TMP/anim_r0.png" | grep -q '"format": "png"' || fail "anim_r0.png invalid"
+"$BIN" inspect "$TMP/anim_r15.png" | grep -q '"format": "png"' || fail "anim_r15.png invalid"
+if cmp -s "$TMP/anim_r0.png" "$TMP/anim_r15.png"; then fail "rendered frame 0 and frame 15 PNGs are identical"; fi
+
+"$BIN" render "$TMP/anim_scene.json" "$TMP/anim_json_r15.png" --anim Wave --frame 15 --width 128 --height 128 --angle 0 --elevation 10
+"$BIN" inspect "$TMP/anim_json_r15.png" | grep -q '"format": "png"' || fail "anim_json_r15.png invalid"
+
+mkdir -p "$TMP/anim_shots"
+"$BIN" shots "$TMP/anim.glb" "$TMP/anim_shots" --preset six --anim Wave --frame 15 --width 96 --height 96
+for v in front back left right top bottom; do
+    [ -s "$TMP/anim_shots/$v.png" ] || fail "missing anim shot $v.png"
+done
+
+if "$BIN" build "$TMP/anim_scene.json" "$TMP/bad_anim.glb" --anim NoSuchClip --frame 5 >/dev/null 2>&1; then fail "build accepted nonexistent anim"; fi
+if "$BIN" render "$TMP/anim.glb" "$TMP/bad_anim.png" --anim NoSuchClip --frame 5 >/dev/null 2>&1; then fail "render accepted nonexistent anim"; fi
+pass "keyframe animation export (glTF 2.0 animations[]), inspect, and --anim/--frame posed build/render/shots"
+
 echo "==> ALL $PASS CLI E2E TESTS PASSED!"
