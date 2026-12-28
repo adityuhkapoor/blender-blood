@@ -1,0 +1,188 @@
+#ifndef BLENDER_BLOOD_RENDER_MT_H
+#define BLENDER_BLOOD_RENDER_MT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Packed flat ABI structures shared across CPU (pthreads/Win32), CUDA PTX, and Vulkan SPIR-V.
+//
+// BVH node (8 x f32 = 32 bytes):
+//   [0..2] min.xyz
+//   [3]    left_or_first (int32 bitcast to f32)
+//   [4..6] max.xyz
+//   [7]    right_or_count (int32 bitcast to f32):
+//          if > 0:  leaf node with `first = left_or_first`, `count = right_or_count`
+//          if <= 0: internal node with `left = left_or_first`, `right = -right_or_count`
+//
+// Triangle (24 x f32 = 96 bytes):
+//   [0..2]   p0.xyz
+//   [3..5]   e1.xyz (p1 - p0)
+//   [6..8]   e2.xyz (p2 - p0)
+//   [9..11]  n0.xyz
+//   [12..14] n1.xyz
+//   [15..17] n2.xyz
+//   [18..19] uv0.xy
+//   [20..21] uv1.xy
+//   [22..23] uv2.xy
+//
+// Material (12 x f32 = 48 bytes):
+//   [0..3]   base_color.rgba
+//   [4]      metallic
+//   [5]      roughness
+//   [6]      coat_weight
+//   [7]      coat_roughness
+//   [8..10]  emissive.rgb
+//   [11]     tex_idx (reserved, -1 if untextured)
+//
+// AreaLight (20 x f32 = 80 bytes):
+//   [0..2]   pos.xyz
+//   [3]      half_w
+//   [4..6]   dir.xyz (unit surface normal pointing away from light face)
+//   [7]      half_h
+//   [8..10]  u.xyz (unit tangent along width)
+//   [11]     intensity
+//   [12..14] v.xyz (unit tangent along height)
+//   [15..17] color.rgb
+//   [18..19] reserved
+//
+// Scene Params (28 x f32 = 112 bytes):
+//   [0..2]   eye.xyz
+//   [3]      fov_deg
+//   [4..6]   target.xyz
+//   [7]      exposure
+//   [8..10]  up.xyz
+//   [11]     env_strength
+//   [12]     env_rot_rad
+//   [13]     floor_y
+//   [14]     floor_roughness
+//   [15]     floor_reflect
+//   [16]     width (float)
+//   [17]     height (float)
+//   [18]     samples (float)
+//   [19]     bounces (float)
+//   [20]     seed (float)
+//   [21]     flags (uint32 bitcast to f32):
+//            bit 0 = transparent_bg
+//            bit 1 = enable_denoise
+//            bit 2 = enable_floor
+//   [22]     env_w (float)
+//   [23]     env_h (float)
+//   [24..26] bg_rgb (linear 0..1)
+//   [27]     reserved
+
+#define BB_PT_NODE_FLOATS 8u
+#define BB_PT_TRI_FLOATS 24u
+#define BB_PT_MAT_FLOATS 12u
+#define BB_PT_LIGHT_FLOATS 20u
+#define BB_PT_PARAM_FLOATS 28u
+
+#define BB_PT_FLAG_TRANSPARENT 1u
+#define BB_PT_FLAG_DENOISE     2u
+#define BB_PT_FLAG_FLOOR       4u
+
+#define BB_BACKEND_AUTO   0
+#define BB_BACKEND_CPU    1
+#define BB_BACKEND_CUDA   2
+#define BB_BACKEND_VULKAN 3
+
+typedef void (*bb_row_cb)(uint32_t y0, uint32_t y1, void *ctx);
+typedef void (*bb_tile_cb)(
+    uint32_t tx, uint32_t ty,
+    uint32_t x0, uint32_t y0,
+    uint32_t x1, uint32_t y1,
+    void *ctx
+);
+
+typedef struct {
+    const float *nodes;
+    size_t node_count;
+    const float *tris;
+    const int32_t *tri_mats;
+    size_t tri_count;
+    const float *mats;
+    size_t mat_count;
+    const float *lights;
+    size_t light_count;
+    const float *env_rgb;
+    uint32_t env_w;
+    uint32_t env_h;
+    const float *params;
+    uint32_t width;
+    uint32_t height;
+    uint32_t samples;
+    uint32_t bounces;
+    uint32_t seed;
+    uint32_t flags;
+    uint8_t *out_rgba;
+} bb_pt_job;
+
+// Portable thread pool / tile scheduler
+uint32_t bb_mt_cpu_count(void);
+int32_t bb_mt_backend_id(void);
+int32_t bb_mt_parallel_for_rows(
+    uint32_t total_rows,
+    uint32_t chunk_rows,
+    uint32_t requested_threads,
+    uint64_t cb_fn_addr,
+    uint64_t ctx_addr
+);
+int32_t bb_mt_dispatch_tiles(
+    uint32_t width,
+    uint32_t height,
+    uint32_t tile_size,
+    uint32_t requested_threads,
+    uint64_t cb_fn_addr,
+    uint64_t ctx_addr
+);
+
+// C-internal helpers
+int32_t bb_mt_run_rows_c(uint32_t total_rows, uint32_t chunk_rows, uint32_t threads, bb_row_cb cb, void *ctx);
+int32_t bb_mt_run_tiles_c(uint32_t width, uint32_t height, uint32_t tile_size, uint32_t threads, bb_tile_cb cb, void *ctx);
+
+// Multi-threaded CPU BVH path-tracer kernel
+int32_t bb_cpu_trace_pt(const bb_pt_job *job, uint32_t requested_threads);
+
+// Build a flat BVH from raw indexed mesh buffers and trace with the selected backend.
+int32_t bb_backend_trace_pt(
+    const float *nodes, size_t nodes_len,
+    const float *tris, size_t tris_len,
+    const int32_t *tri_mats, size_t tri_mats_len,
+    const float *mats, size_t mats_len,
+    const float *lights, size_t lights_len,
+    const float *env_rgb, size_t env_len,
+    const float *params, size_t params_len,
+    int32_t backend_req,
+    uint32_t requested_threads,
+    uint8_t *out_rgba, size_t out_len
+);
+
+// High-level helper: build BVH on CPU from raw mesh triangles and run path tracer.
+// Used directly by multi-core benchmark and optional CLI fast path.
+int32_t bb_backend_render_mesh_pt(
+    const float *positions, size_t pos_len,
+    const float *normals, size_t nrm_len,
+    const uint32_t *indices, size_t idx_len,
+    const int32_t *tri_mats, size_t tri_mats_len,
+    const float *mats, size_t mats_len,
+    const float *params, size_t params_len,
+    int32_t backend_req,
+    uint32_t requested_threads,
+    uint8_t *out_rgba, size_t out_len
+);
+
+// GPU backend probe/dispatch hooks (c/gpu_backend.c)
+int32_t bb_gpu_cuda_available(void);
+int32_t bb_gpu_vulkan_available(void);
+int32_t bb_gpu_active_backend_id(int32_t backend_req);
+int32_t bb_gpu_dispatch_pt(const bb_pt_job *job, int32_t backend_req);
+int32_t bb_gpu_probe_json(uint8_t *out_buf, size_t out_cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // BLENDER_BLOOD_RENDER_MT_H

@@ -5,8 +5,18 @@ Package {
     ffi: Ffi {
         symbols: ["bb_*"]
         common: Link {
-            c_sources: ["c/sys_shim.c"]
+            c_sources: ["c/sys_shim.c", "c/render_mt.c", "c/gpu_backend.c"]
+            include_dirs: ["c"]
             c_flags: ["-O3"]
+        }
+        macos: Link {
+            ld_flags: ["-pthread"]
+        }
+        linux: Link {
+            libs: ["dl", "m"]
+            ld_flags: ["-pthread"]
+        }
+        windows: Link {
         }
     }
 }

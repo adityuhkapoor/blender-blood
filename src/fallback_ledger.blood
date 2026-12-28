@@ -76,6 +76,24 @@ pub fn resolve_log_path() -> Option<str> needs { std.sys.Env } {
             return .Some("$t/.cache/blender-blood/fallbacks.jsonl")
         }
     }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local_app) {
+        let t = local_app.trim()
+        if !t.is_empty() {
+            return .Some("$t\\blender-blood\\fallbacks.jsonl")
+        }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(profile) {
+        let t = profile.trim()
+        if !t.is_empty() {
+            return .Some("$t\\.cache\\blender-blood\\fallbacks.jsonl")
+        }
+    }
+    if std.sys.Env.var("TEMP") is .Some(temp_dir) {
+        let t = temp_dir.trim()
+        if !t.is_empty() {
+            return .Some("$t\\blender-blood-cache\\fallbacks.jsonl")
+        }
+    }
     .Some("/tmp/blender-blood-cache/fallbacks.jsonl")
 }
 
@@ -83,7 +101,8 @@ priv fn parent_dir(path: str) -> str {
     let last_slash: i64 = -1i64
     let i: u64 = 0u64
     while i < path.len() {
-        if path.byte(i) == 47u8 { // '/'
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 { // '/' or '\'
             last_slash = i.to_i64()
         }
         i = i + 1u64

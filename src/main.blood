@@ -18,11 +18,14 @@ priv fn write_out_quiet(s: str) -> i32 needs { std.sys.Stdio } {
 }
 
 priv fn run_info() -> i32
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Process, blender_blood.sys_native.NativeSys }
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Process, blender_blood.sys_native.NativeSys, blender_blood.render_backend.NativeBackend }
 {
     let plat = blender_blood.sys_native.platform_name(blender_blood.sys_native.platform())
-    let arch = if blender_blood.sys_native.is_arm64() { "arm64" } else { "other" }
+    let arch = blender_blood.sys_native.arch_name()
     let cpus = blender_blood.sys_native.cpu_count()
+    let mt_name = blender_blood.render_backend.thread_backend()
+    let mt_cpus = blender_blood.render_backend.cpu_threads()
+    let gpu_active = blender_blood.render_backend.backend_name(blender_blood.render_backend.active_backend(blender_blood.render_backend.GpuBackend.Auto))
     let real_bin = blender_blood.sys_native.discover_real_blender() ?? "not found"
     let self_bin = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "unknown" }
     let ver = blender_blood.cli.VERSION
@@ -31,10 +34,10 @@ priv fn run_info() -> i32
     let msg = "blender-blood v$ver (Blood 0.0.24)\n"
     msg.push("repo: $repo\n")
     msg.push("binary: $self_bin\n")
-    msg.push("platform: $plat/$arch (cpus=$cpus)\n")
+    msg.push("platform: $plat/$arch (cpus=$cpus, threads=$mt_name/$mt_cpus, gpu=$gpu_active)\n")
     msg.push("upstream_blender: $real_bin\n")
     msg.push("formats: glb, gltf, obj+mtl, stl (bin/ascii), ply (bin/ascii), fbx (binary 7.x), blend (raw/gzip/zstd + SDNA)\n")
-    msg.push("features: inspect, audit (--max-tris), convert (incl. .blend in/out, .gltf, axis/rotate/translate), merge, modify (mirror/array/solidify/subdivide/bevel), decimate (weighted QEM), sweep, lod, build (author/bevel/UV/normals/materials/pose), render (PBR+shadow+SSAO), turntable, fallback-stats/gaps, safe execv fallback\n")
+    msg.push("features: inspect, audit (--max-tris), convert (incl. .blend in/out, .gltf, axis/rotate/translate), merge, modify (mirror/array/solidify/subdivide/bevel), decimate (weighted QEM), sweep, lod, build (author/bevel/UV/normals/materials/pose), render (PBR+shadow+SSAO), mt-render (pthreads/Win32 BVH PT + optional CUDA/Vulkan), gpu-info, turntable, fallback-stats/gaps, safe execv fallback\n")
     write_out_quiet(msg)
 }
 
@@ -44,7 +47,7 @@ priv fn elapsed_us_since(start_ns: u64) -> u64 needs { std.sys.Clock } {
 }
 
 priv fn dispatch(mut args: Vec<str>) -> i32
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, blender_blood.sys_native.NativeSys }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, blender_blood.sys_native.NativeSys, blender_blood.render_backend.NativeBackend }
 {
     let start_ns = std.sys.Clock.now()
     let requested = !args.is_empty() && args[0u64] == "--allow-upstream"
@@ -94,6 +97,10 @@ priv fn dispatch(mut args: Vec<str>) -> i32
                 blender_blood.cli.run_lod(args)
             } else if cmd == "render" {
                 blender_blood.cli.run_render_or_turntable(args, false)
+            } else if cmd == "mt-render" {
+                blender_blood.render_backend.run_mt_render(args)
+            } else if cmd == "gpu-info" {
+                blender_blood.render_backend.run_gpu_info(args)
             } else if cmd == "turntable" {
                 blender_blood.cli.run_render_or_turntable(args, true)
             } else if cmd == "build" {
@@ -138,7 +145,7 @@ priv fn dispatch(mut args: Vec<str>) -> i32
 }
 
 pub fn main() {
-    provide { std.sys.Host, blender_blood.sys_native.NativeSys } {
+    provide { std.sys.Host, blender_blood.sys_native.NativeSys, blender_blood.render_backend.NativeBackend } {
         let args = std.os.args()
         let code = dispatch(mut args)
         if code != 0i32 {

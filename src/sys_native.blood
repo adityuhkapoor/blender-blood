@@ -11,6 +11,7 @@ pub enum Platform {
 pub shareable extern service NativeSys {
     fn platform_id() -> i32 = "bb_platform_id";
     fn is_arm64() -> i32 = "bb_is_arm64";
+    fn is_x86_64() -> i32 = "bb_is_x86_64";
     fn cpu_count() -> u64 = "bb_cpu_count";
     fn exec_packed(prog: [u8], argv_buf: [u8], argc: u64) -> i32 = "bb_exec_packed";
     fn is_executable_file(path: [u8]) -> i32 = "bb_is_executable_file";
@@ -42,12 +43,32 @@ pub fn is_arm64() -> bool needs { NativeSys } {
     NativeSys.is_arm64() != 0i32
 }
 
+pub fn is_x86_64() -> bool needs { NativeSys } {
+    NativeSys.is_x86_64() != 0i32
+}
+
+pub fn arch_name() -> str needs { NativeSys } {
+    if is_arm64() { "arm64" } else if is_x86_64() { "x86_64" } else { "other" }
+}
+
 pub fn cpu_count() -> u64 needs { NativeSys } {
     NativeSys.cpu_count()
 }
 
 pub fn is_executable(path: str) -> bool needs { NativeSys } {
     NativeSys.is_executable_file(path) != 0i32
+}
+
+pub fn path_list_sep(p: Platform) -> str {
+    if p == Platform.Windows { ";" } else { ":" }
+}
+
+pub fn path_join(p: Platform, dir: str, name: str) -> str {
+    if dir.ends_with("/") || dir.ends_with("\\") {
+        return "$dir$name"
+    }
+    let sep = if p == Platform.Windows { "\\" } else { "/" }
+    "$dir$sep$name"
 }
 
 pub fn pack_argv(prog: str, args: Vec<str>) -> std.bytes.Bytes {
@@ -92,18 +113,36 @@ pub fn close_stdin_pipe(handle: u64) -> i32 needs { NativeSys } {
 }
 
 pub fn discover_binary(name: str, extra_candidates: Vec<str>) -> Option<str> needs { std.sys.Env, NativeSys } {
+    let plat = platform()
     for cand in extra_candidates {
         if is_executable(cand) {
             return .Some(cand.clone())
         }
     }
-    if std.sys.Env.var("PATH") is .Some(path_env) {
-        for dir in path_env.split(":") {
+    let env_path: Option<str> = if std.sys.Env.var("PATH") is .Some(v) {
+        .Some(v)
+    } else if plat == Platform.Windows {
+        std.sys.Env.var("Path")
+    } else {
+        .None
+    }
+    if env_path is .Some(path_env) {
+        let sep = path_list_sep(plat)
+        let has_ext = name.contains(".")
+        for dir in path_env.split(sep) {
             let d = dir.trim()
             if !d.is_empty() {
-                let full = "$d/$name"
+                let full = path_join(plat, d, name)
                 if is_executable(full) {
                     return .Some(full)
+                }
+                if plat == Platform.Windows && !has_ext {
+                    for ext in [".exe", ".cmd", ".bat"] {
+                        let cand = "$full$ext"
+                        if is_executable(cand) {
+                            return .Some(cand)
+                        }
+                    }
                 }
             }
         }
@@ -116,6 +155,24 @@ pub fn discover_real_blender() -> Option<str> needs { std.sys.Env, NativeSys } {
         if !p.is_empty() && is_executable(p) {
             return .Some(p)
         }
+    }
+    if platform() == Platform.Windows {
+        let win_candidates: Vec<str> = [
+            "C:\\Program Files\\Blender Foundation\\Blender 5.2\\blender.exe",
+            "C:\\Program Files\\Blender Foundation\\Blender 5.1\\blender.exe",
+            "C:\\Program Files\\Blender Foundation\\Blender 5.0\\blender.exe",
+            "C:\\Program Files\\Blender Foundation\\Blender 4.5\\blender.exe",
+            "C:\\Program Files\\Blender Foundation\\Blender 4.4\\blender.exe",
+            "C:\\Program Files\\Blender Foundation\\Blender 4.3\\blender.exe",
+            "C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe",
+            "C:\\Program Files\\Blender Foundation\\Blender\\blender.exe",
+        ]
+        for cand in win_candidates {
+            if is_executable(cand) {
+                return .Some(cand.clone())
+            }
+        }
+        return discover_binary("blender.exe", [])
     }
     let candidates: Vec<str> = [
         "/Applications/Blender.app/Contents/MacOS/Blender",

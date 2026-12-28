@@ -1,0 +1,509 @@
+namespace blender_blood.render_backend
+
+// Portable multi-threaded tile scheduler (POSIX pthreads / Win32 threads)
+// and optional runtime-loaded GPU compute backend (CUDA PTX / Vulkan probe)
+// with automatic multi-threaded CPU fallback.
+
+@derive(Copy, Eq, Show)
+pub enum GpuBackend {
+    Auto,
+    Cpu,
+    Cuda,
+    Vulkan,
+}
+
+pub const NODE_FLOATS: u64 = 8u64
+pub const TRI_FLOATS: u64 = 24u64
+pub const MAT_FLOATS: u64 = 12u64
+pub const LIGHT_FLOATS: u64 = 20u64
+pub const PARAM_FLOATS: u64 = 28u64
+
+pub const FLAG_TRANSPARENT: u32 = 1u32
+pub const FLAG_DENOISE: u32 = 2u32
+pub const FLAG_FLOOR: u32 = 4u32
+
+pub shareable extern service NativeBackend {
+    fn mt_cpu_count() -> u32 = "bb_mt_cpu_count";
+    fn mt_backend_id() -> i32 = "bb_mt_backend_id";
+    fn mt_parallel_for_rows(total_rows: u32, chunk_rows: u32, threads: u32, cb_fn: u64, ctx: u64) -> i32 = "bb_mt_parallel_for_rows";
+    fn mt_dispatch_tiles(width: u32, height: u32, tile_size: u32, threads: u32, cb_fn: u64, ctx: u64) -> i32 = "bb_mt_dispatch_tiles";
+    fn gpu_cuda_available() -> i32 = "bb_gpu_cuda_available";
+    fn gpu_vulkan_available() -> i32 = "bb_gpu_vulkan_available";
+    fn gpu_active_backend_id(backend_req: i32) -> i32 = "bb_gpu_active_backend_id";
+    fn gpu_probe_json(mut out_buf: [u8]) -> i32 = "bb_gpu_probe_json";
+    fn backend_trace_pt(
+        nodes: [f32],
+        tris: [f32],
+        tri_mats: [i32],
+        mats: [f32],
+        lights: [f32],
+        env_rgb: [f32],
+        params: [f32],
+        backend_req: i32,
+        threads: u32,
+        mut out_rgba: [u8],
+    ) -> i32 = "bb_backend_trace_pt";
+    fn backend_render_mesh_pt(
+        positions: [f32],
+        normals: [f32],
+        indices: [u32],
+        tri_mats: [i32],
+        mats: [f32],
+        params: [f32],
+        backend_req: i32,
+        threads: u32,
+        mut out_rgba: [u8],
+    ) -> i32 = "bb_backend_render_mesh_pt";
+}
+
+pub fn backend_id(b: GpuBackend) -> i32 {
+    match b {
+        GpuBackend.Auto => 0i32,
+        GpuBackend.Cpu => 1i32,
+        GpuBackend.Cuda => 2i32,
+        GpuBackend.Vulkan => 3i32,
+    }
+}
+
+pub fn backend_from_id(id: i32) -> GpuBackend {
+    match id {
+        1i32 => GpuBackend.Cpu,
+        2i32 => GpuBackend.Cuda,
+        3i32 => GpuBackend.Vulkan,
+        _ => GpuBackend.Auto,
+    }
+}
+
+pub fn backend_name(b: GpuBackend) -> str {
+    match b {
+        GpuBackend.Auto => "auto",
+        GpuBackend.Cpu => "cpu",
+        GpuBackend.Cuda => "cuda",
+        GpuBackend.Vulkan => "vulkan",
+    }
+}
+
+pub fn parse_gpu_backend(raw: str) -> Option<GpuBackend> {
+    let low = blender_blood.cli.to_ascii_lower(raw.trim())
+    if low == "auto" { return .Some(GpuBackend.Auto) }
+    if low == "cpu" { return .Some(GpuBackend.Cpu) }
+    if low == "cuda" || low == "ptx" { return .Some(GpuBackend.Cuda) }
+    if low == "vulkan" || low == "vk" { return .Some(GpuBackend.Vulkan) }
+    .None
+}
+
+pub fn cpu_threads() -> u32 needs { NativeBackend } {
+    let n = NativeBackend.mt_cpu_count()
+    if n == 0u32 { 1u32 } else { n }
+}
+
+pub fn thread_backend() -> str needs { NativeBackend } {
+    match NativeBackend.mt_backend_id() {
+        2i32 => "win32",
+        1i32 => "pthreads",
+        _ => "serial",
+    }
+}
+
+pub fn resolve_threads(requested: u32) -> u32 needs { NativeBackend } {
+    let cpus = cpu_threads()
+    let n = if requested == 0u32 { cpus } else { requested }
+    if n == 0u32 { 1u32 } else if n > 256u32 { 256u32 } else { n }
+}
+
+pub fn resolve_threads_env(requested: u32) -> u32 needs { std.sys.Env, NativeBackend } {
+    if requested > 0u32 {
+        return resolve_threads(requested)
+    }
+    if std.sys.Env.var("BLENDER_BLOOD_THREADS") is .Some(v) {
+        let parsed: Option<u64> = try {
+            Option.Some(std.num.parse_u64(v.trim())?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => Option.None
+        }
+        if parsed is .Some(n) && n > 0u64 {
+            return resolve_threads(n.to_u32())
+        }
+    }
+    resolve_threads(0u32)
+}
+
+pub fn resolve_backend_env(requested: Option<GpuBackend>) -> GpuBackend needs { std.sys.Env } {
+    if requested is .Some(b) {
+        return b
+    }
+    if std.sys.Env.var("BLENDER_BLOOD_GPU") is .Some(v) {
+        if parse_gpu_backend(v) is .Some(b) {
+            return b
+        }
+    }
+    GpuBackend.Auto
+}
+
+pub fn active_backend(req: GpuBackend) -> GpuBackend needs { NativeBackend } {
+    backend_from_id(NativeBackend.gpu_active_backend_id(backend_id(req)))
+}
+
+pub fn cuda_available() -> bool needs { NativeBackend } {
+    NativeBackend.gpu_cuda_available() != 0i32
+}
+
+pub fn vulkan_available() -> bool needs { NativeBackend } {
+    NativeBackend.gpu_vulkan_available() != 0i32
+}
+
+pub fn dispatch_rows(total_rows: u32, chunk_rows: u32, threads: u32, cb_fn: u64, ctx: u64) -> i32 needs { NativeBackend } {
+    NativeBackend.mt_parallel_for_rows(total_rows, chunk_rows, threads, cb_fn, ctx)
+}
+
+pub fn dispatch_tiles(width: u32, height: u32, tile_size: u32, threads: u32, cb_fn: u64, ctx: u64) -> i32 needs { NativeBackend } {
+    NativeBackend.mt_dispatch_tiles(width, height, tile_size, threads, cb_fn, ctx)
+}
+
+pub fn gpu_probe_json() -> str needs { NativeBackend } {
+    let buf = Vec.filled<u8>(2048u64, 0u8)
+    let n = NativeBackend.gpu_probe_json(mut buf.view_of_mut())
+    if n <= 0i32 {
+        return "{\"cpu_threads\":1,\"thread_backend\":\"serial\",\"active_backend\":\"cpu\"}"
+    }
+    let out = std.bytes.Bytes.with_capacity(n.to_u64())
+    let i: u64 = 0u64
+    let end = n.to_u64()
+    while i < end && i < buf.len() {
+        out.push_byte(buf[i])
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+// High-level flat C-ABI path-tracer dispatch matching the shared PtBvh / AreaLight / PtEnv layout.
+// Returns the active backend id (1 = cpu, 2 = cuda, 3 = vulkan) or negative error code.
+pub fn trace_pt_flat(
+    nodes: [f32],
+    tris: [f32],
+    tri_mats: [i32],
+    mats: [f32],
+    lights: [f32],
+    env_rgb: [f32],
+    params: [f32],
+    backend: GpuBackend,
+    threads: u32,
+    mut out_rgba: [u8],
+) -> i32 needs { NativeBackend } {
+    NativeBackend.backend_trace_pt(
+        nodes, tris, tri_mats, mats, lights, env_rgb, params,
+        backend_id(backend), threads, mut out_rgba,
+    )
+}
+
+pub fn pack_pt_params(
+    eye: blender_blood.math3d.Vec3,
+    target: blender_blood.math3d.Vec3,
+    up: blender_blood.math3d.Vec3,
+    fov_deg: f64,
+    width: u32,
+    height: u32,
+    samples: u32,
+    bounces: u32,
+    seed: u32,
+    exposure: f64,
+    env_strength: f64,
+    env_rot_rad: f64,
+    floor_y: f64,
+    floor_roughness: f64,
+    floor_reflect: f64,
+    flags: u32,
+    env_w: u32,
+    env_h: u32,
+) -> Vec<f32> {
+    let p = Vec.filled<f32>(PARAM_FLOATS, 0.0f32)
+    p[0u64] = eye.x.to_f32()
+    p[1u64] = eye.y.to_f32()
+    p[2u64] = eye.z.to_f32()
+    p[3u64] = fov_deg.to_f32()
+    p[4u64] = target.x.to_f32()
+    p[5u64] = target.y.to_f32()
+    p[6u64] = target.z.to_f32()
+    p[7u64] = exposure.to_f32()
+    p[8u64] = up.x.to_f32()
+    p[9u64] = up.y.to_f32()
+    p[10u64] = up.z.to_f32()
+    p[11u64] = env_strength.to_f32()
+    p[12u64] = env_rot_rad.to_f32()
+    p[13u64] = floor_y.to_f32()
+    p[14u64] = floor_roughness.to_f32()
+    p[15u64] = floor_reflect.to_f32()
+    p[16u64] = width.to_f32()
+    p[17u64] = height.to_f32()
+    p[18u64] = samples.to_f32()
+    p[19u64] = bounces.to_f32()
+    p[20u64] = seed.to_f32()
+    p[21u64] = std.f32.from_bits(flags)
+    p[22u64] = env_w.to_f32()
+    p[23u64] = env_h.to_f32()
+    p
+}
+
+// Render a Mesh using the multi-threaded C BVH path tracer (or CUDA PTX when available).
+pub fn render_mesh_pt_mt(
+    m: blender_blood.mesh.Mesh,
+    width: u32,
+    height: u32,
+    azimuth_deg: f64,
+    elevation_deg: f64,
+    fov_deg: f64,
+    samples: u32,
+    bounces: u32,
+    backend: GpuBackend,
+    threads: u32,
+    enable_floor: bool,
+    denoise: bool,
+    transparent: bool,
+) -> (blender_blood.render.Framebuffer, GpuBackend) needs { NativeBackend } {
+    let w = if width == 0u32 { 1u32 } else { width }
+    let h = if height == 0u32 { 1u32 } else { height }
+    let fb = blender_blood.render.Framebuffer.new(w, h)
+    let bounds = blender_blood.mesh.compute_aabb(m)
+    if !bounds.valid || m.indices.is_empty() {
+        return (fb, GpuBackend.Cpu)
+    }
+
+    let center = bounds.center()
+    let radius = std.f64.max(bounds.radius(), 0.05)
+    let fov_rad = blender_blood.math3d.deg_to_rad(fov_deg)
+    let dist = (radius / std.f64.sin(fov_rad * 0.5)) * 1.25
+    let az = blender_blood.math3d.deg_to_rad(azimuth_deg)
+    let el = blender_blood.math3d.deg_to_rad(elevation_deg)
+    let cos_el = std.f64.cos(el)
+    let eye = blender_blood.math3d.Vec3.new(
+        center.x + dist * cos_el * std.f64.sin(az),
+        center.y + dist * std.f64.sin(el),
+        center.z + dist * cos_el * std.f64.cos(az),
+    )
+
+    let pos_f32 = Vec.with_capacity<f32>(m.positions.len() * 3u64)
+    for p in m.positions {
+        pos_f32.push(p.x.to_f32())
+        pos_f32.push(p.y.to_f32())
+        pos_f32.push(p.z.to_f32())
+    }
+    let has_nrm = m.normals.len() == m.positions.len()
+    let nrm_f32 = if has_nrm { Vec.with_capacity<f32>(m.normals.len() * 3u64) } else { Vec.new<f32>() }
+    if has_nrm {
+        for n in m.normals {
+            nrm_f32.push(n.x.to_f32())
+            nrm_f32.push(n.y.to_f32())
+            nrm_f32.push(n.z.to_f32())
+        }
+    }
+    let mats_f32 = Vec.with_capacity<f32>(m.materials.len() * MAT_FLOATS)
+    for mat in m.materials {
+        mats_f32.push(mat.base_color[0u64].to_f32())
+        mats_f32.push(mat.base_color[1u64].to_f32())
+        mats_f32.push(mat.base_color[2u64].to_f32())
+        mats_f32.push(mat.base_color[3u64].to_f32())
+        mats_f32.push(mat.metallic.to_f32())
+        mats_f32.push(mat.roughness.to_f32())
+        mats_f32.push(0.0f32)
+        mats_f32.push(0.2f32)
+        mats_f32.push(mat.emissive[0u64].to_f32())
+        mats_f32.push(mat.emissive[1u64].to_f32())
+        mats_f32.push(mat.emissive[2u64].to_f32())
+        mats_f32.push(-1.0f32)
+    }
+
+    let flags: u32 = 0u32
+    if transparent { flags = flags | FLAG_TRANSPARENT }
+    if denoise { flags = flags | FLAG_DENOISE }
+    if enable_floor { flags = flags | FLAG_FLOOR }
+
+    let floor_y = bounds.min.y - radius * 0.002
+    let params = pack_pt_params(
+        eye, center, blender_blood.math3d.VEC3_Y, fov_deg,
+        w, h, samples, bounces, 1337u32,
+        1.0, 1.0, 0.0,
+        floor_y, 0.25, 0.35,
+        flags, 0u32, 0u32,
+    )
+
+    let used_id = NativeBackend.backend_render_mesh_pt(
+        pos_f32.view_of(),
+        nrm_f32.view_of(),
+        m.indices.view_of(),
+        m.tri_materials.view_of(),
+        mats_f32.view_of(),
+        params.view_of(),
+        backend_id(backend),
+        threads,
+        mut fb.pixels.view_of_mut(),
+    )
+    (fb, backend_from_id(used_id))
+}
+
+priv fn write_stdout(s: str) -> i32 needs { std.sys.Stdio } {
+    let ok = try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok { 0i32 } else { 1i32 }
+}
+
+pub fn run_gpu_info(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, NativeBackend } {
+    let as_json = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+        } else {
+            return blender_blood.cli.unknown_flag(a)
+        }
+        i = i + 1u64
+    }
+    let json = gpu_probe_json()
+    if as_json {
+        return write_stdout("$json\n")
+    }
+    let cpus = cpu_threads()
+    let mt = thread_backend()
+    let active = backend_name(active_backend(GpuBackend.Auto))
+    let cuda_ok = if cuda_available() { "yes" } else { "no" }
+    let vk_ok = if vulkan_available() { "yes" } else { "no" }
+    let msg = "blender-blood compute backends\n"
+    msg.push("  cpu_threads:    $cpus ($mt)\n")
+    msg.push("  active_backend: $active\n")
+    msg.push("  cuda:           $cuda_ok\n")
+    msg.push("  vulkan:         $vk_ok\n")
+    msg.push("  probe:          $json\n")
+    write_stdout(msg)
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try { Option.Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    try { Option.Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+// Multi-threaded BVH path-trace render command (with optional CUDA PTX dispatch).
+// Usage: blender-blood mt-render <in> <out.png> [--width W] [--height H] [--samples S]
+//        [--bounces B] [--threads N] [--gpu auto|cpu|cuda|vulkan] [--angle DEG]
+//        [--elevation DEG] [--fov DEG] [--no-floor] [--no-denoise] [--transparent]
+pub fn run_mt_render(args: Vec<str>) -> i32
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, NativeBackend }
+{
+    let in_path = ""
+    let out_path = ""
+    let width: u32 = 512u32
+    let height: u32 = 512u32
+    let samples: u32 = 16u32
+    let bounces: u32 = 3u32
+    let req_threads: u32 = 0u32
+    let req_gpu: Option<GpuBackend> = .None
+    let angle_deg = 35.0
+    let elev_deg = 20.0
+    let fov_deg = 38.0
+    let enable_floor = true
+    let denoise = true
+    let transparent = false
+    let print_timing = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--width" || a == "-w") && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v > 0u64 { width = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if (a == "--height" || a == "-h") && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v > 0u64 { height = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--samples" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v > 0u64 { samples = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--bounces" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v > 0u64 { bounces = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--threads" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { req_threads = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--gpu" && i + 1u64 < args.len() {
+            let .Some(b) = parse_gpu_backend(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("blender-blood mt-render: invalid --gpu value (expected auto|cpu|cuda|vulkan)")
+                return 2i32
+            }
+            req_gpu = .Some(b)
+            i = i + 2u64; continue
+        }
+        if a == "--angle" && i + 1u64 < args.len() {
+            if parse_f64_opt(args[i + 1u64]) is .Some(v) { angle_deg = v }
+            i = i + 2u64; continue
+        }
+        if a == "--elevation" && i + 1u64 < args.len() {
+            if parse_f64_opt(args[i + 1u64]) is .Some(v) { elev_deg = v }
+            i = i + 2u64; continue
+        }
+        if a == "--fov" && i + 1u64 < args.len() {
+            if parse_f64_opt(args[i + 1u64]) is .Some(v) { fov_deg = v }
+            i = i + 2u64; continue
+        }
+        if a == "--no-floor" { enable_floor = false; i = i + 1u64; continue }
+        if a == "--no-denoise" { denoise = false; i = i + 1u64; continue }
+        if a == "--transparent" { transparent = true; i = i + 1u64; continue }
+        if a == "--timing" { print_timing = true; i = i + 1u64; continue }
+        if a.starts_with("-") { return blender_blood.cli.unknown_flag(a) }
+        if in_path.is_empty() { in_path = a.clone() }
+        else if out_path.is_empty() { out_path = a.clone() }
+        i = i + 1u64
+    }
+
+    if in_path.is_empty() || out_path.is_empty() {
+        std.sys.Stdio.eprintln("blender-blood mt-render: usage: blender-blood mt-render <in> <out.png> [--width W] [--height H] [--samples S] [--bounces B] [--threads N] [--gpu auto|cpu|cuda|vulkan]")
+        return 2i32
+    }
+
+    let mesh_opt: Option<blender_blood.mesh.Mesh> = try {
+        Option.Some(blender_blood.cli.load_mesh_file(in_path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+    }
+    let .Some(mesh) = mesh_opt else {
+        std.sys.Stdio.eprintln("blender-blood mt-render: failed to load input: $in_path")
+        return 1i32
+    }
+
+    let threads = resolve_threads_env(req_threads)
+    let gpu = resolve_backend_env(req_gpu)
+    let t0 = std.sys.Clock.now()
+    let (fb, used) = render_mesh_pt_mt(
+        mesh, width, height, angle_deg, elev_deg, fov_deg,
+        samples, bounces, gpu, threads, enable_floor, denoise, transparent,
+    )
+    let t1 = std.sys.Clock.now()
+    let elapsed_ms = if t1 >= t0 { (t1 - t0) / 1000000u64 } else { 0u64 }
+
+    let png = blender_blood.render.encode_png(fb)
+    let wrote = try {
+        std.sys.Fs.write(out_path, png)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        std.sys.Stdio.eprintln("blender-blood mt-render: failed to write output: $out_path")
+        return 1i32
+    }
+    if print_timing {
+        let used_name = backend_name(used)
+        let mt_name = thread_backend()
+        let _ = write_stdout("{\"backend\":\"$used_name\",\"thread_backend\":\"$mt_name\",\"threads\":$threads,\"width\":$width,\"height\":$height,\"samples\":$samples,\"bounces\":$bounces,\"elapsed_ms\":$elapsed_ms}\n")
+    }
+    0i32
+}
