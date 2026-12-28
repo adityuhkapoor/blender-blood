@@ -482,3 +482,93 @@ test "cli dispatch planner enforces side-effect-safe pre-run fallback for bpy sc
     assert blender_blood.cli.plan_dispatch(["inspect", "mesh.glb"], true)
         == blender_blood.cli.DispatchMode.FallbackUpstream
 }
+
+test "BVH excludes incident triangles and counts coincident duplicates once" {
+    let m = blender_blood.mesh.make_box(2.0, 2.0, 2.0)
+    let tree = blender_blood.spatial.prepare(m)
+    assert blender_blood.spatial.inspect(tree, 0.01).pairs == 0u64
+    assert blender_blood.spatial.clearance(tree, tree, 0.0) > 0u64
+    m.indices.push(m.indices[0u64])
+    m.indices.push(m.indices[1u64])
+    m.indices.push(m.indices[2u64])
+    assert blender_blood.spatial.inspect(blender_blood.spatial.prepare(m), 0.01).pairs == 1u64
+}
+
+test "orthographic views distinguish exterior, reversed winding and through holes" {
+    let m = blender_blood.mesh.make_box(1.0, 1.0, 1.0)
+    let a = blender_blood.sweep.measure(m, 64u64, 0.2, 0.3)
+    assert a.covered_pixels > 0u64
+    assert a.backface_pixels == 0u64 && a.hole_pixels == 0u64
+    blender_blood.mesh.flip_winding(mut m)
+    let b = blender_blood.sweep.measure(m, 64u64, 0.2, 0.3)
+    assert b.backface_pixels == a.covered_pixels
+    let ring = blender_blood.mesh.make_torus(1.0, 0.3, 32u32, 16u32)
+    let c = blender_blood.sweep.measure(ring, 64u64, 0.0, blender_blood.math3d.PI * 0.5)
+    assert c.hole_pixels > 0u64
+}
+
+priv fn fixture(obj: str) -> blender_blood.mesh.Mesh fails { std.Malformed } {
+    blender_blood.fmt_obj.parse_obj_bytes(obj, Vec.new<blender_blood.mesh.Material>())?
+}
+
+test "proper crossings require connectivity and coplanar overlap excludes mere incidence" {
+    let points = "v 0 0 0\nv 2 0 0\nv 0 2 0\nv 0.5 0.5 -1\nv 0.5 0.5 1\nv 1 0.5 1\nf 1 2 3\nf 4 5 6\n"
+    let split = fixture(points)?
+    assert blender_blood.spatial.inspect(blender_blood.spatial.prepare(split),0.01).pairs == 0u64
+    points.push("f 1 4 6\n")
+    let joined = fixture(points)?
+    let stats = blender_blood.spatial.inspect(blender_blood.spatial.prepare(joined),0.01)
+    // The bridge also cuts the first face beyond its shared corner.
+    assert stats.pairs == 2u64
+    let flat = fixture("v 0 0 0\nv 2 0 0\nv 0 2 0\nv 1 0.5 0\nv 0.5 1 0\nv -1 0 0\nv 0 -1 0\nf 1 2 3\nf 1 4 5\nf 1 6 7\n")?
+    assert blender_blood.spatial.inspect(blender_blood.spatial.prepare(flat),0.01).pairs == 1u64
+}
+
+test "sliver repair removes only folded narrow faces and degenerates" {
+    let m = fixture("v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0.5 0.001 0\nv 2 0 0\nf 1 2 3\nf 2 1 4\nf 1 2 5\n")?
+    let tree = blender_blood.spatial.prepare(m)
+    let report = blender_blood.spatial.inspect(tree,0.01)
+    assert report.pairs == 1u64 && report.folded == 1u64 && tree.zero_area == 1u64
+    let (clean, _) = blender_blood.mesh.select_faces(m, 0u64, m.tri_count(), report.remove)
+    assert clean.tri_count() == 1u64 && clean.vertex_count() == 3u64
+    m.positions[0u64].x = std.f64.from_bits(0x7ff8000000000000u64)
+    let bad = blender_blood.spatial.prepare(m)
+    assert bad.nan_vertices == 1u64 && bad.invalid[0u64]
+}
+
+test "clearance uses triangle distance including edge interiors" {
+    let a = fixture("v -1 0 0\nv 1 0 0\nv 0 -1 0\nf 1 2 3\n")?
+    let b = fixture("v 0 0 -1\nv 0 0 1\nv 0 1 0\nf 1 2 3\n")?
+    let tree = blender_blood.spatial.prepare(a)
+    assert blender_blood.spatial.clearance(tree,blender_blood.spatial.obstacle(b),0.0) == 1u64
+    for i in [0u64,1u64,2u64] { b.positions[i].y = b.positions[i].y + 0.125 }
+    let obstacle = blender_blood.spatial.obstacle(b)
+    assert blender_blood.spatial.clearance(tree,obstacle,0.124) == 0u64
+    assert blender_blood.spatial.clearance(tree,obstacle,0.125) == 1u64
+}
+
+test "corner normals survive opposite caps and GLB retains distinct material assignments" {
+    let m = fixture("v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nvt 0.5 0.5\nvn 0.6 0 0.8\nvn 0 -0.6 -0.8\nusemtl A\nf 1/1/1 2/2/1 3/3/1\nusemtl B\nf 1/4/2 3/3/2 2/2/1\n")?
+    assert blender_blood.spatial.reversed(m) == 1u64
+    let dec = blender_blood.decimate.decimate_to_tris(m, 2u64)
+    assert dec.normals[dec.indices[0u64].to_u64()].x == m.normals[0u64].x
+    assert dec.normals[dec.indices[3u64].to_u64()].y < -0.5
+    assert dec.uvs[dec.indices[3u64].to_u64()].x == 0.5
+    assert blender_blood.spatial.reversed(dec) == 0u64
+    let glb = blender_blood.fmt_gltf.encode_glb_bytes(dec)
+    let saved = blender_blood.fmt_gltf.parse_glb_bytes(glb.view_of())?
+    assert saved.tri_materials[0u64] == 0i32 && saved.tri_materials[1u64] == 1i32
+    assert blender_blood.spatial.reversed(saved) == 0u64
+}
+
+test "weighted QEM retains protected positions under reduction and no reversed corners" {
+    let m = blender_blood.mesh.make_uv_sphere(1.0,16u32,24u32)
+    let weights = Vec.filled<f64>(m.vertex_count(),0.0)
+    weights[9u64] = 1.0e8
+    let result = blender_blood.decimate.weighted(m, 150u64, weights, 2.0, blender_blood.math3d.Vec3.new(0.0,0.0,1.0))
+    let closest = 100.0
+    for p in result.positions { closest = std.f64.min(closest,p.sub(m.positions[9u64]).length()) }
+    assert closest < 1.0e-5
+    assert result.tri_count() <= 150u64
+    assert blender_blood.spatial.reversed(result) == 0u64
+}

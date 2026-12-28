@@ -449,10 +449,17 @@ pub fn encode_obj_bytes(m: blender_blood.mesh.Mesh) -> Vec<u8> {
         }
     }
 
+    let group = 0u64
     let last_mat: i32 = -2i32
     let tris = m.indices.len() / 3u64
     let t: u64 = 0u64
     while t < tris {
+        if group < m.submeshes.len() && m.submeshes[group].tri_start == t {
+            out.push_str("g ")
+            out.push_str(m.submeshes[group].name)
+            out.push_byte(10u8)
+            group = group + 1u64
+        }
         if t < m.tri_materials.len() {
             let mid = m.tri_materials[t]
             if mid != last_mat && mid >= 0i32 && mid.to_u64() < m.materials.len() {
