@@ -3653,6 +3653,8 @@ pub fn run_film(args: Vec<str>) -> i32
     let run_mobile = false
     let fast_mobile = false
     let quiet = false
+    let crf_val: u32 = 16u32
+    let audio_br: str = "192k"
 
     let i: u64 = 1u64
     while i < args.len() {
@@ -3709,6 +3711,14 @@ pub fn run_film(args: Vec<str>) -> i32
         }
         if a == "--frame" && i + 1u64 < args.len() {
             if parse_u64_opt(args[i + 1u64]) is .Some(v) { ov_frame = .Some(v) }
+            i = i + 2u64; continue
+        }
+        if a == "--crf" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v <= 51u64 { crf_val = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--audio-bitrate" && i + 1u64 < args.len() {
+            audio_br = args[i + 1u64].clone()
             i = i + 2u64; continue
         }
         if a == "--mobile" { run_mobile = true; i = i + 1u64; continue }
@@ -3853,13 +3863,16 @@ pub fn run_film(args: Vec<str>) -> i32
             ff_args.push("-movflags"); ff_args.push("+faststart")
         } else {
             ff_args.push("-c:v"); ff_args.push("libx264")
-            ff_args.push("-crf"); ff_args.push("18")
+            ff_args.push("-crf"); ff_args.push("$crf_val")
             ff_args.push("-preset"); ff_args.push("fast")
+            ff_args.push("-colorspace"); ff_args.push("bt709")
+            ff_args.push("-color_primaries"); ff_args.push("bt709")
+            ff_args.push("-color_trc"); ff_args.push("bt709")
             ff_args.push("-movflags"); ff_args.push("+faststart")
         }
         if !audio_path.is_empty() {
             ff_args.push("-c:a"); ff_args.push("aac")
-            ff_args.push("-b:a"); ff_args.push("128k")
+            ff_args.push("-b:a"); ff_args.push(audio_br.clone())
             ff_args.push("-shortest")
         } else {
             ff_args.push("-an")

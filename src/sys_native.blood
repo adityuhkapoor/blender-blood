@@ -114,11 +114,6 @@ pub fn close_stdin_pipe(handle: u64) -> i32 needs { NativeSys } {
 
 pub fn discover_binary(name: str, extra_candidates: Vec<str>) -> Option<str> needs { std.sys.Env, NativeSys } {
     let plat = platform()
-    for cand in extra_candidates {
-        if is_executable(cand) {
-            return .Some(cand.clone())
-        }
-    }
     let env_path: Option<str> = if std.sys.Env.var("PATH") is .Some(v) {
         .Some(v)
     } else if plat == Platform.Windows {
@@ -145,6 +140,11 @@ pub fn discover_binary(name: str, extra_candidates: Vec<str>) -> Option<str> nee
                     }
                 }
             }
+        }
+    }
+    for cand in extra_candidates {
+        if is_executable(cand) {
+            return .Some(cand.clone())
         }
     }
     .None
