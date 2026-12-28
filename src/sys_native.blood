@@ -150,7 +150,103 @@ pub fn discover_binary(name: str, extra_candidates: Vec<str>) -> Option<str> nee
     .None
 }
 
-pub fn discover_real_blender() -> Option<str> needs { std.sys.Env, NativeSys } {
+priv fn normalize_win_path(p: str) -> str {
+    let n = p.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let prev_sep = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = p.byte(i)
+        let ch = if b == 47u8 { 92u8 } else if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if ch == 92u8 {
+            if !prev_sep {
+                out.push_byte(ch)
+            }
+            prev_sep = true
+        } else {
+            out.push_byte(ch)
+            prev_sep = false
+        }
+        i = i + 1u64
+    }
+    let len = out.len()
+    let view = out.view_of()
+    while len > 3u64 && view[len - 1u64] == 92u8 {
+        len = len - 1u64
+    }
+    std.text.from_utf8_lossy(view[0u64..len])
+}
+
+priv fn win_dir_of(p: str) -> str {
+    let norm = normalize_win_path(p)
+    let n = norm.len()
+    let last_sep: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        if norm.byte(i) == 92u8 {
+            last_sep = .Some(i)
+        }
+        i = i + 1u64
+    }
+    if last_sep is .Some(pos) {
+        if pos > 0u64 {
+            let bytes = std.bytes.of_str(norm)
+            return std.text.from_utf8_lossy(bytes.view_of()[0u64..pos])
+        }
+    }
+    ""
+}
+
+pub fn discover_binary_excluding_self(name: str, extra_candidates: Vec<str>, self_bin: str) -> Option<str> needs { std.sys.Env, NativeSys } {
+    let plat = platform()
+    let self_norm = if plat == Platform.Windows { normalize_win_path(self_bin) } else { self_bin.clone() }
+    let self_dir = if plat == Platform.Windows { win_dir_of(self_bin) } else { "" }
+    for cand in extra_candidates {
+        let cand_norm = if plat == Platform.Windows { normalize_win_path(cand) } else { cand.clone() }
+        if !self_norm.is_empty() && cand_norm == self_norm {
+            continue
+        }
+        if is_executable(cand) {
+            return .Some(cand.clone())
+        }
+    }
+    let env_path: Option<str> = if std.sys.Env.var("PATH") is .Some(v) {
+        .Some(v)
+    } else if plat == Platform.Windows {
+        std.sys.Env.var("Path")
+    } else {
+        .None
+    }
+    if env_path is .Some(path_env) {
+        let sep = path_list_sep(plat)
+        let has_ext = name.contains(".")
+        for dir in path_env.split(sep) {
+            let d = dir.trim()
+            if !d.is_empty() {
+                if plat == Platform.Windows && !self_dir.is_empty() && normalize_win_path(d) == self_dir {
+                    continue
+                }
+                let full = path_join(plat, d, name)
+                let full_norm = if plat == Platform.Windows { normalize_win_path(full) } else { full.clone() }
+                if (self_norm.is_empty() || full_norm != self_norm) && is_executable(full) {
+                    return .Some(full)
+                }
+                if plat == Platform.Windows && !has_ext {
+                    for ext in [".exe", ".cmd", ".bat"] {
+                        let cand = "$full$ext"
+                        if (self_norm.is_empty() || normalize_win_path(cand) != self_norm) && is_executable(cand) {
+                            return .Some(cand)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn discover_real_blender() -> Option<str> needs { std.sys.Env, std.sys.Process, NativeSys } {
+    let self_bin = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
     if std.sys.Env.var("BLENDER_BLOOD_REAL_BIN") is .Some(p) {
         if !p.is_empty() && is_executable(p) {
             return .Some(p)
@@ -167,12 +263,7 @@ pub fn discover_real_blender() -> Option<str> needs { std.sys.Env, NativeSys } {
             "C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe",
             "C:\\Program Files\\Blender Foundation\\Blender\\blender.exe",
         ]
-        for cand in win_candidates {
-            if is_executable(cand) {
-                return .Some(cand.clone())
-            }
-        }
-        return discover_binary("blender.exe", [])
+        return discover_binary_excluding_self("blender.exe", win_candidates, self_bin)
     }
     let candidates: Vec<str> = [
         "/Applications/Blender.app/Contents/MacOS/Blender",
@@ -181,7 +272,7 @@ pub fn discover_real_blender() -> Option<str> needs { std.sys.Env, NativeSys } {
         "/usr/bin/blender",
     ]
     for cand in candidates {
-        if is_executable(cand) {
+        if (self_bin.is_empty() || cand != self_bin) && is_executable(cand) {
             return .Some(cand.clone())
         }
     }
