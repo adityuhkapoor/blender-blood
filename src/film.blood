@@ -2419,7 +2419,7 @@ priv fn load_film_assets(spec: FilmSpec, base_dir: str) -> Vec<LoadedAsset> need
                 let raw = std.sys.Fs.read(full)?
                 let bs = blender_blood.fmt_blend.load_blend_scene_bytes(raw.view_of())?
                 let (m, exts) = blender_blood.fmt_blend.blend_scene_to_mesh_filtered(
-                    bs, true, false, a.include_objects, a.exclude_objects,
+                    bs, true, true, a.include_objects, a.exclude_objects,
                 )
                 let (texs, midx) = decode_ext_textures(exts)
                 loaded.push(LoadedAsset {

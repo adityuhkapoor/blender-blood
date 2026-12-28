@@ -2815,3 +2815,139 @@ test "film fast separable bloom downsampled halo" {
     let halo_p = (24u64 * 64u64 + 32u64) * 4u64
     assert fb.pixels[halo_p] > 10u8
 }
+
+test "fmt_blend principled bsdf emission strength gates emission color" {
+    let mat_off = blender_blood.fmt_blend.BlendMaterial {
+        name: "DefaultNonEmissive",
+        base_color: [0.8, 0.8, 0.8, 1.0],
+        metallic: 0.0,
+        roughness: 0.5,
+        emissive: [1.0, 1.0, 1.0], // Blender 4.0+/5.x default Emission Color socket
+        emission_strength: 0.0,
+        base_color_image_name: "",
+        metallic_image_name: "",
+        roughness_image_name: "",
+        normal_image_name: "",
+        coat_weight: 0.0,
+        coat_roughness: 0.08,
+    }
+    let eff_off = blender_blood.fmt_blend.effective_blend_emissive(mat_off)
+    assert eff_off[0u64] == 0.0 && eff_off[1u64] == 0.0 && eff_off[2u64] == 0.0
+
+    let mat_on = blender_blood.fmt_blend.BlendMaterial {
+        name: "LampMat",
+        base_color: [1.0, 1.0, 1.0, 1.0],
+        metallic: 0.0,
+        roughness: 0.3,
+        emissive: [0.5, 0.25, 1.0],
+        emission_strength: 2.0,
+        base_color_image_name: "",
+        metallic_image_name: "",
+        roughness_image_name: "",
+        normal_image_name: "",
+        coat_weight: 0.0,
+        coat_roughness: 0.08,
+    }
+    let eff_on = blender_blood.fmt_blend.effective_blend_emissive(mat_on)
+    assert std.f64.abs(eff_on[0u64] - 1.0) < 1.0e-6
+    assert std.f64.abs(eff_on[1u64] - 0.5) < 1.0e-6
+    assert std.f64.abs(eff_on[2u64] - 2.0) < 1.0e-6
+
+    let box_m = blender_blood.mesh.make_box(1.0, 1.0, 1.0)
+    let tc = box_m.tri_count()
+    let bmesh = blender_blood.fmt_blend.BlendMesh {
+        name: "M",
+        positions: box_m.positions,
+        indices: box_m.indices,
+        corner_normals: Vec.new<blender_blood.math3d.Vec3>(),
+        corner_uvs: Vec.new<blender_blood.math3d.Vec2>(),
+        uv_layer_name: "",
+        tri_materials: Vec.filled<i32>(tc, 0i32),
+        material_names: ["DefaultNonEmissive"],
+        has_custom_normals: false,
+        custom_normal_count: 0u64,
+        raw_vert_count: 8u64,
+        raw_face_count: tc,
+        sharp_face_count: 0u64,
+        sharp_edge_count: 0u64,
+        nonfinite_vertices: 0u64,
+        nan_vertices: 0u64,
+        tri_sharp_face: Vec.new<bool>(),
+    }
+    let box_m2 = blender_blood.mesh.make_box(1.0, 1.0, 1.0)
+    let tc2 = box_m2.tri_count()
+    let bmesh2 = blender_blood.fmt_blend.BlendMesh {
+        name: "M2",
+        positions: box_m2.positions,
+        indices: box_m2.indices,
+        corner_normals: Vec.new<blender_blood.math3d.Vec3>(),
+        corner_uvs: Vec.new<blender_blood.math3d.Vec2>(),
+        uv_layer_name: "",
+        tri_materials: Vec.filled<i32>(tc2, 0i32),
+        material_names: ["LampMat"],
+        has_custom_normals: false,
+        custom_normal_count: 0u64,
+        raw_vert_count: 8u64,
+        raw_face_count: tc2,
+        sharp_face_count: 0u64,
+        sharp_edge_count: 0u64,
+        nonfinite_vertices: 0u64,
+        nan_vertices: 0u64,
+        tri_sharp_face: Vec.new<bool>(),
+    }
+    let mesh_idx = Map.new<str, u64>()
+    mesh_idx.insert("M", 0u64)
+    mesh_idx.insert("M2", 1u64)
+    let mat_idx = Map.new<str, u64>()
+    mat_idx.insert("DefaultNonEmissive", 0u64)
+    mat_idx.insert("LampMat", 1u64)
+    let obj_idx = Map.new<str, u64>()
+    obj_idx.insert("O1", 0u64)
+    obj_idx.insert("O2", 1u64)
+    let bscene = blender_blood.fmt_blend.BlendScene {
+        blender_version: "5.0",
+        compression: "none",
+        objects: [
+            blender_blood.fmt_blend.BlendObject {
+                name: "O1", obj_type: 1i32, parent_name: "", mesh_name: "M",
+                loc: blender_blood.math3d.VEC3_ZERO, rot: blender_blood.math3d.VEC3_ZERO,
+                quat: blender_blood.math3d.QUAT_IDENTITY, rot_mode: 1i32,
+                scale: blender_blood.math3d.VEC3_ONE,
+                local_mat: blender_blood.math3d.Mat4.identity(), world_mat: blender_blood.math3d.Mat4.identity(),
+                hide_render: false, material_slots: Vec.new<str>(), props: Map.new<str, str>(),
+            },
+            blender_blood.fmt_blend.BlendObject {
+                name: "O2", obj_type: 1i32, parent_name: "", mesh_name: "M2",
+                loc: blender_blood.math3d.VEC3_ZERO, rot: blender_blood.math3d.VEC3_ZERO,
+                quat: blender_blood.math3d.QUAT_IDENTITY, rot_mode: 1i32,
+                scale: blender_blood.math3d.VEC3_ONE,
+                local_mat: blender_blood.math3d.Mat4.identity(), world_mat: blender_blood.math3d.Mat4.identity(),
+                hide_render: false, material_slots: Vec.new<str>(), props: Map.new<str, str>(),
+            },
+        ],
+        meshes: [bmesh, bmesh2],
+        materials: [mat_off, mat_on],
+        images: Vec.new<blender_blood.fmt_blend.BlendImage>(),
+        cameras: Vec.new<blender_blood.fmt_blend.BlendCamera>(),
+        lights: Vec.new<blender_blood.fmt_blend.BlendLight>(),
+        mesh_index: mesh_idx,
+        material_index: mat_idx,
+        image_index: Map.new<str, u64>(),
+        object_index: obj_idx,
+    }
+    let single_m = blender_blood.fmt_blend.blend_mesh_to_mesh(bscene.meshes[0u64], bscene, blender_blood.math3d.Mat4.identity(), false)
+    assert single_m.materials[0u64].emissive[0u64] == 0.0
+    assert single_m.materials[0u64].emissive[1u64] == 0.0
+    assert single_m.materials[0u64].emissive[2u64] == 0.0
+
+    let (scene_m, exts) = blender_blood.fmt_blend.blend_scene_to_mesh_filtered(bscene, false, false, Vec.new<str>(), Vec.new<str>())
+    assert scene_m.materials.len() == 2u64
+    assert scene_m.materials[0u64].emissive[0u64] == 0.0
+    assert scene_m.materials[0u64].emissive[1u64] == 0.0
+    assert scene_m.materials[0u64].emissive[2u64] == 0.0
+    assert std.f64.abs(scene_m.materials[1u64].emissive[0u64] - 1.0) < 1.0e-6
+    assert std.f64.abs(scene_m.materials[1u64].emissive[1u64] - 0.5) < 1.0e-6
+    assert std.f64.abs(scene_m.materials[1u64].emissive[2u64] - 2.0) < 1.0e-6
+    assert std.f64.abs(exts[0u64].emissive_strength - 1.0) < 1.0e-6
+    assert std.f64.abs(exts[1u64].emissive_strength - 1.0) < 1.0e-6
+}
