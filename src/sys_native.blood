@@ -14,6 +14,10 @@ pub shareable extern service NativeSys {
     fn cpu_count() -> u64 = "bb_cpu_count";
     fn exec_packed(prog: [u8], argv_buf: [u8], argc: u64) -> i32 = "bb_exec_packed";
     fn is_executable_file(path: [u8]) -> i32 = "bb_is_executable_file";
+    fn spawn_wait(prog: [u8], argv_buf: [u8], argc: u64) -> i32 = "bb_spawn_wait";
+    fn pipe_open(prog: [u8], argv_buf: [u8], argc: u64) -> u64 = "bb_pipe_open";
+    fn pipe_write(handle: u64, data: [u8]) -> i32 = "bb_pipe_write";
+    fn pipe_close(handle: u64) -> i32 = "bb_pipe_close";
 }
 
 pub fn platform() -> Platform needs { NativeSys } {
@@ -65,6 +69,46 @@ pub fn exec_in_place(prog: str, args: Vec<str>) -> i32 needs { NativeSys } {
     let packed = pack_argv(prog, args)
     let argc: u64 = args.len() + 1u64
     NativeSys.exec_packed(prog, packed.view_of(), argc)
+}
+
+pub fn run_program(prog: str, args: Vec<str>) -> i32 needs { NativeSys } {
+    let packed = pack_argv(prog, args)
+    let argc: u64 = args.len() + 1u64
+    NativeSys.spawn_wait(prog, packed.view_of(), argc)
+}
+
+pub fn open_stdin_pipe(prog: str, args: Vec<str>) -> u64 needs { NativeSys } {
+    let packed = pack_argv(prog, args)
+    let argc: u64 = args.len() + 1u64
+    NativeSys.pipe_open(prog, packed.view_of(), argc)
+}
+
+pub fn write_stdin_pipe(handle: u64, data: [u8]) -> bool needs { NativeSys } {
+    NativeSys.pipe_write(handle, data) == 0i32
+}
+
+pub fn close_stdin_pipe(handle: u64) -> i32 needs { NativeSys } {
+    NativeSys.pipe_close(handle)
+}
+
+pub fn discover_binary(name: str, extra_candidates: Vec<str>) -> Option<str> needs { std.sys.Env, NativeSys } {
+    for cand in extra_candidates {
+        if is_executable(cand) {
+            return .Some(cand.clone())
+        }
+    }
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            let d = dir.trim()
+            if !d.is_empty() {
+                let full = "$d/$name"
+                if is_executable(full) {
+                    return .Some(full)
+                }
+            }
+        }
+    }
+    .None
 }
 
 pub fn discover_real_blender() -> Option<str> needs { std.sys.Env, NativeSys } {

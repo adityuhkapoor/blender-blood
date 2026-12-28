@@ -93,6 +93,10 @@ pub fn is_native_subcmd(arg: str) -> bool {
         || arg == "render"
         || arg == "turntable"
         || arg == "build"
+        || arg == "shots"
+        || arg == "compare"
+        || arg == "sheet"
+        || arg == "reel"
         || arg == "info"
         || arg == "demo"
 }
@@ -243,6 +247,13 @@ pub fn help_text() -> str {
     s.push("                          [--width W] [--height H] [--views N] [--angles 0,90,180,35] [--elevation DEG] [--bg RRGGBB]\n")
     s.push("  blender-blood build     <scene.json> <out> [options]          Author scene natively (GLB/OBJ+MTL/STL/PLY/.blend)\n")
     s.push("                          [--pose pose.json] [--bake-pose] [--format FMT] [--mtl out.mtl] [--write-textures dir] [--summary]\n")
+    s.push("  blender-blood shots     <in> <out_dir> [options]              6-face + 3/4 + close-up PNG suite (+ optional --sheet)\n")
+    s.push("                          [--preset six|full|closeups] [--width W] [--height H] [--sheet OUT.png] [--no-shadows] [--no-ssao]\n")
+    s.push("  blender-blood compare   <before.png> <after.png> <out.png>    Side-by-side comparison sheet PNG\n")
+    s.push("                          [--title T] [--left L] [--right R] [--width W] [--height H] [--gap G]\n")
+    s.push("  blender-blood sheet     <out.png> <img1.png> ... [options]    Contact-sheet grid PNG [--cols N] [--width W] [--height H] [--labels A,B,...]\n")
+    s.push("  blender-blood reel      <in> <out.mp4> [options]              Orbit turnaround video via ffmpeg (+ optional mobile-video)\n")
+    s.push("                          [--frames N] [--fps F] [--width W] [--height H] [--elevation DEG] [--mobile|--no-mobile]\n")
     s.push("  blender-blood demo      <out.glb|obj> [--shape sphere|torus|box] [--rings N] [--sectors N]\n")
     s.push("                                                                Generate a clean procedural 3D test mesh\n")
     s.push("  blender-blood info                                            Print build, CPU, and upstream Blender info\n\n")
@@ -679,15 +690,13 @@ pub fn run_render_or_turntable(args: Vec<str>, is_turntable: bool) -> i32 needs 
         return 2i32
     }
 
-    let mesh_opt: Option<blender_blood.mesh.Mesh> = try {
-        Option.Some(load_mesh_file(in_path)?)
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => Option.None
-    }
-    let .Some(mesh) = mesh_opt else {
+    let .Some(scene) = blender_blood.shoot.load_render_scene(in_path, "", "", "") else {
         std.sys.Stdio.eprintln("blender-blood render: failed to load input: $in_path")
         return 1i32
     }
+    let bounds = scene.compute_aabb()
+    let bg_t: [u8; 3] = if opts.bg_rgb is .Some(rgb) { rgb } else { [28u8, 32u8, 42u8] }
+    let bg_b: [u8; 3] = if opts.bg_rgb is .Some(rgb) { rgb } else { [14u8, 16u8, 22u8] }
 
     let fb = if is_turntable {
         let angles = Vec.new<f64>()
@@ -707,9 +716,28 @@ pub fn run_render_or_turntable(args: Vec<str>, is_turntable: bool) -> i32 needs 
                 k = k + 1u64
             }
         }
-        blender_blood.render.render_turntable(mesh, angles, opts)
+        let tiles = Vec.new<blender_blood.render.Framebuffer>()
+        let ai: u64 = 0u64
+        while ai < angles.len() {
+            let cam = blender_blood.render.CameraSpec.orbit(bounds, angles[ai], opts.elevation_deg, opts.fov_deg, 1.18)
+            cam.enable_shadows = opts.enable_shadows
+            cam.enable_ssao = opts.enable_ssao
+            cam.enable_ground = opts.enable_ground
+            cam.bg_top = bg_t
+            cam.bg_bot = bg_b
+            tiles.push(blender_blood.render.render_scene(scene, cam, opts.width, opts.height))
+            ai = ai + 1u64
+        }
+        let cols: u32 = if tiles.len() <= 1u64 { 1u32 } else if tiles.len() <= 4u64 { 2u32 } else if tiles.len() <= 6u64 { 3u32 } else { 4u32 }
+        blender_blood.shoot.compose_grid(tiles, Vec.new<str>(), cols, opts.width, opts.height, 2u32, 0u32, "")
     } else {
-        blender_blood.render.render_mesh(mesh, opts)
+        let cam = blender_blood.render.CameraSpec.orbit(bounds, opts.azimuth_deg, opts.elevation_deg, opts.fov_deg, 1.18)
+        cam.enable_shadows = opts.enable_shadows
+        cam.enable_ssao = opts.enable_ssao
+        cam.enable_ground = opts.enable_ground
+        cam.bg_top = bg_t
+        cam.bg_bot = bg_b
+        blender_blood.render.render_scene(scene, cam, opts.width, opts.height)
     }
 
     let png_bytes = blender_blood.render.encode_png(fb)

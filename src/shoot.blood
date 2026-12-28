@@ -1,0 +1,871 @@
+namespace blender_blood.shoot
+
+// Pure-Blood Multi-View Shooting, Before/After Sheet Compositor, and Turnaround Video Reel Pipeline.
+// Renders 6-face + 3/4 + close-up PNG sets, side-by-side comparison sheets, contact-sheet grids,
+// and streams raw RGB24 frames straight to ffmpeg (+ optional mobile-video faststart pass).
+// Supports GLB/glTF/OBJ/STL/PLY/FBX and native Blender .blend scenes (with packed PNG textures & corner normals).
+
+priv fn matches_filter(
+    obj: blender_blood.fmt_blend.BlendObject,
+    prop_filter: str,
+    include_prefix: str,
+    excludes: Vec<str>,
+) -> bool {
+    if obj.obj_type != 1i32 || obj.hide_render || obj.mesh_name.is_empty() {
+        return false
+    }
+    if !prop_filter.is_empty() && !obj.props.contains(prop_filter) {
+        return false
+    }
+    if !include_prefix.is_empty() && !obj.name.starts_with(include_prefix) {
+        return false
+    }
+    for ex in excludes {
+        if !ex.is_empty() && obj.name == ex {
+            return false
+        }
+    }
+    true
+}
+
+priv fn should_skip_backdrop_default(name: str) -> bool {
+    name == "Cyc" || name == "Stage" || name == "Backdrop" || name == "StudioFloor"
+}
+
+// Convert a parsed BlendScene (Z-up) into a textured Y-up RenderScene with authored corner normals.
+pub fn blend_scene_to_render_scene(
+    bscene: blender_blood.fmt_blend.BlendScene,
+    prop_filter: str,
+    include_prefix: str,
+    exclude_csv: str,
+) -> blender_blood.render.RenderScene {
+    let rs = blender_blood.render.RenderScene.new()
+    let excludes = Vec.new<str>()
+    if !exclude_csv.is_empty() {
+        for tok in exclude_csv.split(",") {
+            let t = tok.trim()
+            if !t.is_empty() { excludes.push(t.clone()) }
+        }
+    }
+    let has_explicit_filter = !prop_filter.is_empty() || !include_prefix.is_empty() || !excludes.is_empty()
+
+    // Decode packed PNG images lazily only when referenced by a visible material
+    let img_cache = Map.new<str, i64>()
+    let mat_cache = Map.new<str, i32>()
+
+    let oi: u64 = 0u64
+    while oi < bscene.objects.len() {
+        let obj = bscene.objects[oi]
+        oi = oi + 1u64
+        if !has_explicit_filter {
+            if obj.obj_type != 1i32 || obj.hide_render || obj.mesh_name.is_empty() {
+                continue
+            }
+            if should_skip_backdrop_default(obj.name) {
+                continue
+            }
+        } else if !matches_filter(obj, prop_filter, include_prefix, excludes) {
+            continue
+        }
+        let .Some(mi) = bscene.find_mesh(obj.mesh_name) else { continue }
+        if mi >= bscene.meshes.len() { continue }
+        let bm = bscene.meshes[mi]
+        if bm.indices.is_empty() || bm.positions.is_empty() { continue }
+
+        // Resolve materials for this object's slots (object override slots take priority over mesh slots)
+        let slot_count = std.f64.max(obj.material_slots.len().to_f64(), bm.material_names.len().to_f64()).to_u64()
+        let slot_map = Vec.new<i32>()
+        let si: u64 = 0u64
+        while si < slot_count {
+            let mname = if si < obj.material_slots.len() && !obj.material_slots[si].is_empty() {
+                obj.material_slots[si]
+            } else if si < bm.material_names.len() {
+                bm.material_names[si]
+            } else {
+                ""
+            }
+            if mname.is_empty() {
+                slot_map.push(-1i32)
+            } else if mat_cache.lookup(mname) is .Some(cached_idx) {
+                slot_map.push(cached_idx)
+            } else {
+                let new_idx = rs.materials.len().to_i32()
+                let rmat = blender_blood.render.RenderMaterial.default_named(mname)
+                if bscene.find_material(mname) is .Some(bmat_i) && bmat_i < bscene.materials.len() {
+                    let bmat = bscene.materials[bmat_i]
+                    rmat.base_color = bmat.base_color
+                    rmat.metallic = bmat.metallic
+                    rmat.roughness = bmat.roughness
+                    let em = bmat.emission_strength
+                    rmat.emissive = [bmat.emissive[0u64] * em, bmat.emissive[1u64] * em, bmat.emissive[2u64] * em]
+                    if !bmat.base_color_image_name.is_empty() {
+                        let iname = bmat.base_color_image_name
+                        if img_cache.lookup(iname) is .Some(ti) {
+                            rmat.tex_idx = ti
+                        } else if bscene.find_image(iname) is .Some(bimg_i) && bimg_i < bscene.images.len() {
+                            let bimg = bscene.images[bimg_i]
+                            if !bimg.packed_bytes.is_empty() {
+                                let dec_opt: Option<blender_blood.png_decode.RgbaImage> = try {
+                                    Option.Some(blender_blood.png_decode.decode_png(bimg.packed_bytes.view_of())?)
+                                } catch {
+                                    std.Malformed { .. } => Option.None
+                                }
+                                if dec_opt is .Some(rgba) {
+                                    let ti = rs.textures.len().to_i64()
+                                    rs.textures.push(rgba)
+                                    img_cache.insert(iname.clone(), ti)
+                                    rmat.tex_idx = ti
+                                    // Modulate texture with pure white when Principled BSDF base color is linked
+                                    rmat.base_color = [1.0, 1.0, 1.0, 1.0]
+                                } else {
+                                    img_cache.insert(iname.clone(), -1i64)
+                                }
+                            } else {
+                                img_cache.insert(iname.clone(), -1i64)
+                            }
+                        } else {
+                            img_cache.insert(iname.clone(), -1i64)
+                        }
+                    }
+                }
+                rs.materials.push(move rmat)
+                mat_cache.insert(mname.clone(), new_idx)
+                slot_map.push(new_idx)
+            }
+            si = si + 1u64
+        }
+
+        let v_off = rs.positions.len().to_u32()
+        let wm = obj.world_mat
+        let vi: u64 = 0u64
+        while vi < bm.positions.len() {
+            let wp = wm.transform_point(bm.positions[vi])
+            rs.positions.push(blender_blood.fmt_blend.zup_to_yup(wp))
+            vi = vi + 1u64
+        }
+
+        let has_cn = bm.corner_normals.len() == bm.indices.len()
+        let has_cuv = bm.corner_uvs.len() == bm.indices.len()
+        let tris = bm.indices.len() / 3u64
+        let t: u64 = 0u64
+        while t < tris {
+            let base = t * 3u64
+            let k: u64 = 0u64
+            while k < 3u64 {
+                rs.indices.push(bm.indices[base + k] + v_off)
+                if has_cn {
+                    let wn = wm.transform_dir(bm.corner_normals[base + k])
+                    rs.corner_normals.push(blender_blood.fmt_blend.zup_to_yup(wn))
+                } else {
+                    rs.corner_normals.push(blender_blood.math3d.VEC3_ZERO)
+                }
+                if has_cuv {
+                    rs.corner_uvs.push(bm.corner_uvs[base + k])
+                } else {
+                    rs.corner_uvs.push(blender_blood.math3d.VEC2_ZERO)
+                }
+                k = k + 1u64
+            }
+            let raw_slot = if t < bm.tri_materials.len() { bm.tri_materials[t] } else { 0i32 }
+            let mapped = if raw_slot >= 0i32 && raw_slot.to_u64() < slot_map.len() {
+                slot_map[raw_slot.to_u64()]
+            } else {
+                -1i32
+            }
+            rs.tri_materials.push(mapped)
+            t = t + 1u64
+        }
+    }
+    rs.flip_v = true
+    rs.two_sided = true
+    rs
+}
+
+// Unified scene loader: handles .blend natively (with textures, corner normals, world transforms)
+// as well as GLB/glTF/OBJ/STL/PLY/FBX meshes.
+pub fn load_render_scene(
+    path: str,
+    prop_filter: str,
+    include_prefix: str,
+    exclude_csv: str,
+) -> Option<blender_blood.render.RenderScene> needs { std.sys.Fs, std.sys.Stdio } {
+    let ext = blender_blood.cli.detect_format_by_path(path)
+    if ext == blender_blood.cli.AssetFormat.Blend {
+        let raw_opt: Option<Vec<u8>> = try {
+            Option.Some(std.sys.Fs.read(path)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let .Some(raw) = raw_opt else { return .None }
+        let bs_opt: Option<blender_blood.fmt_blend.BlendScene> = try {
+            Option.Some(blender_blood.fmt_blend.load_blend_scene_bytes(raw.view_of())?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        let .Some(bs) = bs_opt else { return .None }
+        return .Some(blend_scene_to_render_scene(bs, prop_filter, include_prefix, exclude_csv))
+    }
+    let mesh_opt: Option<blender_blood.mesh.Mesh> = try {
+        Option.Some(blender_blood.cli.load_mesh_file(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+    }
+    let .Some(mesh) = mesh_opt else { return .None }
+    .Some(blender_blood.render.RenderScene.from_mesh(mesh))
+}
+
+pub struct ShotSpec {
+    pub name: str,
+    pub label: str,
+    pub cam: blender_blood.render.CameraSpec,
+    pub width: u32,
+    pub height: u32,
+}
+
+priv fn make_orbit_shot(
+    bounds: blender_blood.math3d.Aabb,
+    name: str,
+    label: str,
+    az: f64,
+    el: f64,
+    margin: f64,
+    w: u32,
+    h: u32,
+    enable_shadows: bool,
+    enable_ssao: bool,
+    bg_t: [u8; 3],
+    bg_b: [u8; 3],
+) -> ShotSpec {
+    let cam = blender_blood.render.CameraSpec.orbit(bounds, az, el, 36.0, margin)
+    cam.enable_shadows = enable_shadows
+    cam.enable_ssao = enable_ssao
+    cam.bg_top = bg_t
+    cam.bg_bot = bg_b
+    ShotSpec { name: name.clone(), label: label.clone(), cam, width: w, height: h }
+}
+
+priv fn make_closeup_shot(
+    name: str,
+    label: str,
+    tgt: blender_blood.math3d.Vec3,
+    az: f64,
+    el: f64,
+    dist: f64,
+    hi_r: f64,
+    w: u32,
+    h: u32,
+    enable_shadows: bool,
+    enable_ssao: bool,
+    bg_t: [u8; 3],
+    bg_b: [u8; 3],
+) -> ShotSpec {
+    let az_r = blender_blood.math3d.deg_to_rad(az)
+    let el_r = blender_blood.math3d.deg_to_rad(el)
+    let ce = std.f64.cos(el_r)
+    let eye = blender_blood.math3d.Vec3.new(
+        tgt.x + dist * ce * std.f64.sin(az_r),
+        tgt.y + dist * std.f64.sin(el_r),
+        tgt.z + dist * ce * std.f64.cos(az_r),
+    )
+    ShotSpec {
+        name: name.clone(),
+        label: label.clone(),
+        cam: blender_blood.render.CameraSpec {
+            eye,
+            target: tgt,
+            up: blender_blood.math3d.VEC3_Y,
+            fov_deg: 36.0,
+            is_ortho: false,
+            ortho_scale: hi_r * 2.0,
+            follow_camera_lights: true,
+            light_yaw_deg: az,
+            enable_ground: false,
+            enable_shadows,
+            enable_ssao,
+            bg_top: bg_t,
+            bg_bot: bg_b,
+        },
+        width: w,
+        height: h,
+    }
+}
+
+// Build standard 6-face + 3/4 studio shot suite (front, back, left, right, top ortho, bottom ortho, three-quarter).
+pub fn preset_six_shots(
+    bounds: blender_blood.math3d.Aabb,
+    width: u32,
+    height: u32,
+    preset: str,
+    enable_shadows: bool,
+    enable_ssao: bool,
+    bg_opt: Option<[u8; 3]>,
+) -> Vec<ShotSpec> {
+    let center = bounds.center()
+    let sz = bounds.size()
+    let radius = std.f64.max(bounds.radius(), 0.05)
+    let span_xz = std.f64.max(sz.x, sz.z)
+    let top_scale = std.f64.max(span_xz * 1.25, radius * 0.9)
+    let bg_t: [u8; 3] = if bg_opt is .Some(rgb) { rgb } else { [34u8, 46u8, 62u8] }
+    let bg_b: [u8; 3] = if bg_opt is .Some(rgb) { rgb } else { [18u8, 25u8, 36u8] }
+
+    let shots = Vec.new<ShotSpec>()
+    shots.push(make_orbit_shot(bounds, "front", "FRONT", 0.0, 6.0, 1.18, width, height, enable_shadows, enable_ssao, bg_t, bg_b))
+    shots.push(make_orbit_shot(bounds, "back", "BACK", 180.0, 6.0, 1.18, width, height, enable_shadows, enable_ssao, bg_t, bg_b))
+    shots.push(make_orbit_shot(bounds, "left", "LEFT", 90.0, 4.0, 1.18, width, height, enable_shadows, enable_ssao, bg_t, bg_b))
+    shots.push(make_orbit_shot(bounds, "right", "RIGHT", -90.0, 4.0, 1.18, width, height, enable_shadows, enable_ssao, bg_t, bg_b))
+
+    let top_cam = blender_blood.render.CameraSpec.ortho_from_dir(
+        center,
+        blender_blood.math3d.Vec3.new(0.0, 1.0, 0.001),
+        blender_blood.math3d.Vec3.new(0.0, 0.0, -1.0),
+        radius * 4.0,
+        top_scale,
+    )
+    top_cam.enable_ssao = enable_ssao
+    top_cam.bg_top = bg_t
+    top_cam.bg_bot = bg_b
+    shots.push(ShotSpec { name: "top", label: "TOP", cam: top_cam, width, height })
+
+    let bot_cam = blender_blood.render.CameraSpec.ortho_from_dir(
+        center,
+        blender_blood.math3d.Vec3.new(0.0, -1.0, 0.001),
+        blender_blood.math3d.Vec3.new(0.0, 0.0, 1.0),
+        radius * 4.0,
+        top_scale,
+    )
+    bot_cam.enable_ssao = enable_ssao
+    bot_cam.bg_top = bg_t
+    bot_cam.bg_bot = bg_b
+    shots.push(ShotSpec { name: "bottom", label: "BOTTOM", cam: bot_cam, width, height })
+
+    if preset == "full" || preset == "seven" || preset == "closeups" {
+        shots.push(make_orbit_shot(bounds, "three", "3/4", 35.0, 16.0, 1.20, width, height, enable_shadows, enable_ssao, bg_t, bg_b))
+    }
+
+    if preset == "full" || preset == "closeups" {
+        // Upper detail / crown / shoulder-level oblique views
+        let hi_target = blender_blood.math3d.Vec3.new(center.x, bounds.min.y + sz.y * 0.78, center.z)
+        let hi_r = std.f64.max(sz.y * 0.30, radius * 0.28)
+        let hi_dist = hi_r / std.f64.sin(blender_blood.math3d.deg_to_rad(18.0)) * 1.15
+        shots.push(make_closeup_shot("detail_upper_front", "UPPER FRONT", hi_target, 24.0, 14.0, hi_dist, hi_r, width, height, enable_shadows, enable_ssao, bg_t, bg_b))
+        shots.push(make_closeup_shot("detail_upper_back", "UPPER BACK", hi_target, 156.0, 16.0, hi_dist, hi_r, width, height, enable_shadows, enable_ssao, bg_t, bg_b))
+        let mid_target = blender_blood.math3d.Vec3.new(center.x, bounds.min.y + sz.y * 0.56, center.z)
+        shots.push(make_closeup_shot("detail_mid_front", "MID FRONT", mid_target, -22.0, 8.0, hi_dist * 1.1, hi_r, width, height, enable_shadows, enable_ssao, bg_t, bg_b))
+        let low_target = blender_blood.math3d.Vec3.new(center.x, bounds.min.y + sz.y * 0.16, center.z)
+        shots.push(make_closeup_shot("detail_lower", "LOWER", low_target, 35.0, 14.0, hi_dist * 1.1, hi_r, width, height, enable_shadows, enable_ssao, bg_t, bg_b))
+    }
+
+    shots
+}
+
+// Compose side-by-side before/after comparison sheet with header bar and crisp bitmap labels.
+pub fn compare_pair(
+    before: blender_blood.render.Framebuffer,
+    after: blender_blood.render.Framebuffer,
+    title: str,
+    left_label: str,
+    right_label: str,
+    cell_w: u32,
+    cell_h: u32,
+    gap: u32,
+    header_h: u32,
+) -> blender_blood.render.Framebuffer {
+    let tw = cell_w * 2u32 + gap
+    let th = header_h + cell_h
+    let out = blender_blood.render.Framebuffer.new(tw, th)
+    out.clear_gradient([16u8, 23u8, 34u8], [16u8, 23u8, 34u8])
+
+    let b_img = if before.width == cell_w && before.height == cell_h {
+        before
+    } else {
+        before.resize_bilinear(cell_w, cell_h)
+    }
+    let a_img = if after.width == cell_w && after.height == cell_h {
+        after
+    } else {
+        after.resize_bilinear(cell_w, cell_h)
+    }
+
+    out.blit(b_img, 0u32, header_h)
+    out.blit(a_img, cell_w + gap, header_h)
+
+    if header_h >= 16u32 {
+        let sc: u32 = if header_h >= 56u32 { 3u32 } else if header_h >= 36u32 { 2u32 } else { 1u32 }
+        let ty = (header_h - 7u32 * sc) / 2u32
+        if !title.is_empty() {
+            out.draw_text(title, 12u32, ty, sc, 245u8, 248u8, 255u8)
+        }
+        let r_tag = "$left_label / $right_label"
+        let r_sc: u32 = if sc > 1u32 { sc - 1u32 } else { 1u32 }
+        let r_w = r_tag.len().to_u32() * 6u32 * r_sc
+        let rx = if tw > r_w + 12u32 { tw - r_w - 12u32 } else { 12u32 }
+        let ry = (header_h - 7u32 * r_sc) / 2u32
+        out.draw_text(r_tag, rx, ry, r_sc, 178u8, 196u8, 217u8)
+    }
+
+    out
+}
+
+// Compose a cols x rows contact sheet from a list of framebuffers with optional per-cell labels and title.
+pub fn compose_grid(
+    tiles: Vec<blender_blood.render.Framebuffer>,
+    labels: Vec<str>,
+    cols_in: u32,
+    cell_w: u32,
+    cell_h: u32,
+    gap: u32,
+    header_h: u32,
+    title: str,
+) -> blender_blood.render.Framebuffer {
+    let count = tiles.len()
+    if count == 0u64 {
+        return blender_blood.render.Framebuffer.new(1u32, 1u32)
+    }
+    let cols = if cols_in == 0u32 {
+        if count <= 2u64 { count.to_u32() } else if count <= 4u64 { 2u32 } else if count <= 6u64 { 3u32 } else { 4u32 }
+    } else {
+        cols_in
+    }
+    let rows = ((count + cols.to_u64() - 1u64) / cols.to_u64()).to_u32()
+    let lbl_h: u32 = if labels.is_empty() { 0u32 } else { 24u32 }
+    let title_h: u32 = if title.is_empty() { 0u32 } else { header_h }
+    let tw = cols * cell_w + (cols + 1u32) * gap
+    let th = title_h + rows * (cell_h + lbl_h) + (rows + 1u32) * gap
+
+    let out = blender_blood.render.Framebuffer.new(tw, th)
+    out.clear_gradient([16u8, 23u8, 34u8], [16u8, 23u8, 34u8])
+
+    if title_h >= 16u32 {
+        let sc: u32 = if title_h >= 48u32 { 3u32 } else { 2u32 }
+        let ty = (title_h - 7u32 * sc) / 2u32
+        out.draw_text(title, gap + 8u32, ty, sc, 245u8, 248u8, 255u8)
+    }
+
+    let i: u64 = 0u64
+    while i < count {
+        let col = (i % cols.to_u64()).to_u32()
+        let row = (i / cols.to_u64()).to_u32()
+        let ox = gap + col * (cell_w + gap)
+        let oy = title_h + gap + row * (cell_h + lbl_h + gap)
+        if i < labels.len() && !labels[i].is_empty() {
+            out.draw_text(labels[i], ox + 6u32, oy + 5u32, 2u32, 199u8, 214u8, 231u8)
+        }
+        if tiles[i].width == cell_w && tiles[i].height == cell_h {
+            out.blit(tiles[i], ox, oy + lbl_h)
+        } else {
+            let scaled = tiles[i].resize_bilinear(cell_w, cell_h)
+            out.blit(scaled, ox, oy + lbl_h)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try { Option.Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    try { Option.Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+priv fn load_png_fb(path: str) -> Option<blender_blood.render.Framebuffer> needs { std.sys.Fs } {
+    let raw_opt: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let img_opt: Option<blender_blood.png_decode.RgbaImage> = try {
+        Option.Some(blender_blood.png_decode.decode_png(raw.view_of())?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    let .Some(img) = img_opt else { return .None }
+    .Some(blender_blood.render.Framebuffer.from_rgba(img))
+}
+
+priv fn save_png_fb(path: str, fb: blender_blood.render.Framebuffer) -> bool needs { std.sys.Fs } {
+    let bytes = blender_blood.render.encode_png(fb)
+    try {
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+// CLI: blender-blood compare <before.png> <after.png> <out.png> [--title T] [--left L] [--right R] [--width W] [--height H] [--gap G]
+pub fn run_compare(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+    let pos = Vec.new<str>()
+    let title = ""
+    let left_label = "BEFORE"
+    let right_label = "AFTER"
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let gap: u32 = 6u32
+    let header_h: u32 = 44u32
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--title" && i + 1u64 < args.len() { title = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--left" && i + 1u64 < args.len() { left_label = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--right" && i + 1u64 < args.len() { right_label = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--width" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { width = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--height" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { height = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--gap" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { gap = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--header" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { header_h = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a.starts_with("-") { return blender_blood.cli.unknown_flag(a) }
+        pos.push(a.clone())
+        i = i + 1u64
+    }
+    if pos.len() < 3u64 {
+        std.sys.Stdio.eprintln("blender-blood compare: usage: blender-blood compare <before.png> <after.png> <out.png> [--title T] [--left L] [--right R] [--width W] [--height H] [--gap G]")
+        return 2i32
+    }
+    let p0 = pos[0u64]
+    let p1 = pos[1u64]
+    let p2 = pos[2u64]
+    let .Some(b_fb) = load_png_fb(p0) else {
+        std.sys.Stdio.eprintln("blender-blood compare: failed to decode PNG: $p0")
+        return 1i32
+    }
+    let .Some(a_fb) = load_png_fb(p1) else {
+        std.sys.Stdio.eprintln("blender-blood compare: failed to decode PNG: $p1")
+        return 1i32
+    }
+    let cw = if width > 0u32 { width } else { b_fb.width }
+    let ch = if height > 0u32 { height } else { b_fb.height }
+    let sheet = compare_pair(b_fb, a_fb, title, left_label, right_label, cw, ch, gap, header_h)
+    if !save_png_fb(p2, sheet) {
+        std.sys.Stdio.eprintln("blender-blood compare: failed to write PNG: $p2")
+        return 1i32
+    }
+    0i32
+}
+
+// CLI: blender-blood sheet <out.png> <img1.png> <img2.png> ... [--cols N] [--width W] [--height H] [--gap G] [--title T] [--labels A,B,...]
+pub fn run_sheet(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+    let pos = Vec.new<str>()
+    let cols: u32 = 0u32
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let gap: u32 = 6u32
+    let header_h: u32 = 42u32
+    let title = ""
+    let labels_str = ""
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--cols" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { cols = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--width" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { width = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--height" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { height = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--gap" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { gap = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--title" && i + 1u64 < args.len() { title = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--labels" && i + 1u64 < args.len() { labels_str = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a.starts_with("-") { return blender_blood.cli.unknown_flag(a) }
+        pos.push(a.clone())
+        i = i + 1u64
+    }
+    if pos.len() < 2u64 {
+        std.sys.Stdio.eprintln("blender-blood sheet: usage: blender-blood sheet <out.png> <img1.png> ... [--cols N] [--width W] [--height H] [--title T] [--labels A,B,...]")
+        return 2i32
+    }
+    let out_path = pos[0u64]
+    let tiles = Vec.new<blender_blood.render.Framebuffer>()
+    let pi: u64 = 1u64
+    while pi < pos.len() {
+        let pp = pos[pi]
+        let .Some(fb) = load_png_fb(pp) else {
+            std.sys.Stdio.eprintln("blender-blood sheet: failed to decode PNG: $pp")
+            return 1i32
+        }
+        tiles.push(fb)
+        pi = pi + 1u64
+    }
+    let labels = Vec.new<str>()
+    if !labels_str.is_empty() {
+        for tok in labels_str.split(",") {
+            labels.push(tok.trim().clone())
+        }
+    }
+    let cw = if width > 0u32 { width } else { tiles[0u64].width }
+    let ch = if height > 0u32 { height } else { tiles[0u64].height }
+    let grid = compose_grid(tiles, labels, cols, cw, ch, gap, header_h, title)
+    if !save_png_fb(out_path, grid) {
+        std.sys.Stdio.eprintln("blender-blood sheet: failed to write PNG: $out_path")
+        return 1i32
+    }
+    0i32
+}
+
+// CLI: blender-blood shots <in> <out_dir> [--preset six|full|closeups] [--width W] [--height H] [--sheet OUT.png] [--prop-filter P] [--include PREFIX] [--exclude A,B] [--no-shadows] [--no-ssao] [--bg RRGGBB]
+pub fn run_shots(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+    let in_path = ""
+    let out_dir = ""
+    let sheet_path = ""
+    let prop_filter = ""
+    let include_prefix = ""
+    let exclude_csv = ""
+    let preset = "full"
+    let width: u32 = 512u32
+    let height: u32 = 512u32
+    let enable_shadows = true
+    let enable_ssao = true
+    let bg_opt: Option<[u8; 3]> = .None
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--preset" && i + 1u64 < args.len() { preset = blender_blood.cli.to_ascii_lower(args[i + 1u64]); i = i + 2u64; continue }
+        if a == "--prop-filter" && i + 1u64 < args.len() { prop_filter = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--include" && i + 1u64 < args.len() { include_prefix = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--exclude" && i + 1u64 < args.len() { exclude_csv = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if (a == "--width" || a == "-w") && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { width = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if (a == "--height" || a == "-h") && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) { height = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--sheet" && i + 1u64 < args.len() { sheet_path = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--bg" && i + 1u64 < args.len() { bg_opt = blender_blood.render.parse_hex_rgb(args[i + 1u64]); i = i + 2u64; continue }
+        if a == "--no-shadows" { enable_shadows = false; i = i + 1u64; continue }
+        if a == "--no-ssao" { enable_ssao = false; i = i + 1u64; continue }
+        if a.starts_with("-") { return blender_blood.cli.unknown_flag(a) }
+        if in_path.is_empty() { in_path = a.clone() }
+        else if out_dir.is_empty() { out_dir = a.clone() }
+        i = i + 1u64
+    }
+    if in_path.is_empty() || out_dir.is_empty() {
+        std.sys.Stdio.eprintln("blender-blood shots: usage: blender-blood shots <in> <out_dir> [--preset six|full|closeups] [--width W] [--height H] [--sheet OUT.png] [--prop-filter P]")
+        return 2i32
+    }
+
+    let .Some(scene) = load_render_scene(in_path, prop_filter, include_prefix, exclude_csv) else {
+        std.sys.Stdio.eprintln("blender-blood shots: failed to load input: $in_path")
+        return 1i32
+    }
+
+    let bounds = scene.compute_aabb()
+    let shots = preset_six_shots(bounds, width, height, preset, enable_shadows, enable_ssao, bg_opt)
+    let tiles = Vec.new<blender_blood.render.Framebuffer>()
+    let labels = Vec.new<str>()
+
+    let si: u64 = 0u64
+    while si < shots.len() {
+        let s = shots[si]
+        let fb = blender_blood.render.render_scene(scene, s.cam, s.width, s.height)
+        let sname = s.name
+        let fpath = "${out_dir}/${sname}.png"
+        if !save_png_fb(fpath, fb) {
+            std.sys.Stdio.eprintln("blender-blood shots: failed to write: $fpath")
+            return 1i32
+        }
+        if !sheet_path.is_empty() {
+            tiles.push(fb)
+            labels.push(s.label.clone())
+        }
+        si = si + 1u64
+    }
+
+    if !sheet_path.is_empty() {
+        let cols: u32 = if tiles.len() <= 6u64 { 3u32 } else { 4u32 }
+        let grid = compose_grid(tiles, labels, cols, width, height, 6u32, 42u32, "MULTI-VIEW SHEET")
+        if !save_png_fb(sheet_path, grid) {
+            std.sys.Stdio.eprintln("blender-blood shots: failed to write sheet: $sheet_path")
+            return 1i32
+        }
+    }
+    0i32
+}
+
+// CLI: blender-blood reel <in> <out.mp4> [--frames N] [--fps F] [--width W] [--height H] [--elevation DEG] [--prop-filter P] [--include PREFIX] [--exclude A,B] [--mobile|--fast-mobile|--no-mobile] [--no-shadows] [--ssao] [--bg RRGGBB]
+pub fn run_reel(args: Vec<str>) -> i32
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, blender_blood.sys_native.NativeSys }
+{
+    let in_path = ""
+    let out_path = ""
+    let prop_filter = ""
+    let include_prefix = ""
+    let exclude_csv = ""
+    let frames: u64 = 72u64
+    let fps: u32 = 30u32
+    let width: u32 = 540u32
+    let height: u32 = 674u32
+    let elevation: f64 = 12.0
+    let start_angle: f64 = 0.0
+    let span_deg: f64 = 360.0
+    let run_mobile = true
+    let fast_mobile = false
+    let enable_shadows = true
+    let enable_ssao = false
+    let bg_opt: Option<[u8; 3]> = .None
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--prop-filter" && i + 1u64 < args.len() { prop_filter = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--include" && i + 1u64 < args.len() { include_prefix = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--exclude" && i + 1u64 < args.len() { exclude_csv = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--frames" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v > 0u64 { frames = v }
+            i = i + 2u64; continue
+        }
+        if a == "--fps" && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v > 0u64 { fps = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if (a == "--width" || a == "-w") && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v >= 16u64 { width = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if (a == "--height" || a == "-h") && i + 1u64 < args.len() {
+            if parse_u64_opt(args[i + 1u64]) is .Some(v) && v >= 16u64 { height = v.to_u32() }
+            i = i + 2u64; continue
+        }
+        if a == "--elevation" && i + 1u64 < args.len() {
+            if parse_f64_opt(args[i + 1u64]) is .Some(v) { elevation = v }
+            i = i + 2u64; continue
+        }
+        if a == "--angle" && i + 1u64 < args.len() {
+            if parse_f64_opt(args[i + 1u64]) is .Some(v) { start_angle = v }
+            i = i + 2u64; continue
+        }
+        if a == "--span" && i + 1u64 < args.len() {
+            if parse_f64_opt(args[i + 1u64]) is .Some(v) { span_deg = v }
+            i = i + 2u64; continue
+        }
+        if a == "--bg" && i + 1u64 < args.len() { bg_opt = blender_blood.render.parse_hex_rgb(args[i + 1u64]); i = i + 2u64; continue }
+        if a == "--mobile" { run_mobile = true; i = i + 1u64; continue }
+        if a == "--fast-mobile" { fast_mobile = true; run_mobile = false; i = i + 1u64; continue }
+        if a == "--no-mobile" { run_mobile = false; fast_mobile = false; i = i + 1u64; continue }
+        if a == "--no-shadows" { enable_shadows = false; i = i + 1u64; continue }
+        if a == "--ssao" { enable_ssao = true; i = i + 1u64; continue }
+        if a == "--no-ssao" { enable_ssao = false; i = i + 1u64; continue }
+        if a.starts_with("-") { return blender_blood.cli.unknown_flag(a) }
+        if in_path.is_empty() { in_path = a.clone() }
+        else if out_path.is_empty() { out_path = a.clone() }
+        i = i + 1u64
+    }
+    if in_path.is_empty() || out_path.is_empty() {
+        std.sys.Stdio.eprintln("blender-blood reel: usage: blender-blood reel <in> <out.mp4> [--frames N] [--fps F] [--width W] [--height H] [--elevation DEG] [--mobile|--no-mobile]")
+        return 2i32
+    }
+
+    // Ensure even dimensions for H.264 yuv420p
+    let w = (width / 2u32) * 2u32
+    let h = (height / 2u32) * 2u32
+
+    let .Some(ffmpeg_bin) = blender_blood.sys_native.discover_binary("ffmpeg", ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]) else {
+        std.sys.Stdio.eprintln("blender-blood reel: ffmpeg not found on PATH")
+        return 127i32
+    }
+
+    let .Some(scene) = load_render_scene(in_path, prop_filter, include_prefix, exclude_csv) else {
+        std.sys.Stdio.eprintln("blender-blood reel: failed to load input: $in_path")
+        return 1i32
+    }
+
+    let bounds = scene.compute_aabb()
+    let bg_t: [u8; 3] = if bg_opt is .Some(rgb) { rgb } else { [34u8, 46u8, 62u8] }
+    let bg_b: [u8; 3] = if bg_opt is .Some(rgb) { rgb } else { [18u8, 25u8, 36u8] }
+
+    let ff_args: Vec<str> = if fast_mobile {
+        [
+            "-loglevel", "error", "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", "${w}x${h}",
+            "-r", "$fps",
+            "-i", "-",
+            "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-preset", "veryfast", "-profile:v", "main",
+            "-b:v", "520k", "-maxrate", "600k", "-bufsize", "1200k",
+            "-movflags", "+faststart",
+            "-an",
+            out_path.clone(),
+        ]
+    } else {
+        [
+            "-loglevel", "error", "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", "${w}x${h}",
+            "-r", "$fps",
+            "-i", "-",
+            "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-crf", "17", "-preset", "fast",
+            "-movflags", "+faststart",
+            "-an",
+            out_path.clone(),
+        ]
+    }
+    let pipe = blender_blood.sys_native.open_stdin_pipe(ffmpeg_bin, ff_args)
+    if pipe == 0u64 {
+        std.sys.Stdio.eprintln("blender-blood reel: failed to start ffmpeg pipe")
+        return 1i32
+    }
+
+    let f: u64 = 0u64
+    while f < frames {
+        let u = if frames > 1u64 { f.to_f64() / frames.to_f64() } else { 0.0 }
+        let az = start_angle + span_deg * u
+        let el = elevation + 5.0 * std.f64.sin(u * blender_blood.math3d.TAU)
+        let cam = blender_blood.render.CameraSpec.orbit(bounds, az, el, 36.0, 1.18)
+        cam.enable_shadows = enable_shadows
+        cam.enable_ssao = enable_ssao
+        cam.bg_top = bg_t
+        cam.bg_bot = bg_b
+        let fb = blender_blood.render.render_scene(scene, cam, w, h)
+        let rgb = fb.to_rgb24()
+        if !blender_blood.sys_native.write_stdin_pipe(pipe, rgb.view_of()) {
+            let _ = blender_blood.sys_native.close_stdin_pipe(pipe)
+            std.sys.Stdio.eprintln("blender-blood reel: ffmpeg pipe write failed on frame $f")
+            return 1i32
+        }
+        f = f + 1u64
+    }
+
+    let rc = blender_blood.sys_native.close_stdin_pipe(pipe)
+    if rc != 0i32 {
+        std.sys.Stdio.eprintln("blender-blood reel: ffmpeg exited with code $rc")
+        return rc
+    }
+
+    if run_mobile {
+        if blender_blood.sys_native.discover_binary("mobile-video", []) is .Some(mv_bin) {
+            let mrc = blender_blood.sys_native.run_program(mv_bin, [out_path.clone()])
+            if mrc != 0i32 {
+                std.sys.Stdio.eprintln("blender-blood reel: mobile-video exited with code $mrc")
+                return mrc
+            }
+        }
+    }
+    0i32
+}

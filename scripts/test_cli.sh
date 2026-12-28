@@ -341,4 +341,20 @@ if "$BIN" blend-audit "$TMP/bad.blend" --unsupported 2>"$TMP/err"; then fail "un
 grep -Fq "$HINT" "$TMP/err" || fail "blend-audit hint"
 pass "blend-audit help, validation and corrupt/missing rejection"
 
+mkdir -p "$TMP/shots"
+"$BIN" shots "$TMP/sphere.glb" "$TMP/shots" --preset full --width 128 --height 128 --sheet "$TMP/shots_sheet.png"
+for v in front back left right top bottom three detail_upper_front detail_upper_back detail_mid_front detail_lower; do
+    [ -s "$TMP/shots/$v.png" ] || fail "missing shot $v.png"
+done
+"$BIN" inspect "$TMP/shots_sheet.png" | grep -q '"format": "png"' || fail "shots sheet png"
+"$BIN" compare "$TMP/shots/front.png" "$TMP/shots/three.png" "$TMP/cmp.png" --title "TEST" --left "BEFORE" --right "AFTER"
+"$BIN" inspect "$TMP/cmp.png" | grep -q '"width": 262' || fail "compare png width"
+"$BIN" sheet "$TMP/grid.png" "$TMP/shots/front.png" "$TMP/shots/back.png" "$TMP/shots/top.png" "$TMP/shots/bottom.png" --cols 2 --title "SIX" --labels "FRONT,BACK,TOP,BOTTOM"
+"$BIN" inspect "$TMP/grid.png" | grep -q '"format": "png"' || fail "sheet png"
+if command -v ffmpeg >/dev/null 2>&1; then
+    "$BIN" reel "$TMP/sphere.glb" "$TMP/reel.mp4" --frames 12 --fps 12 --width 160 --height 160 --fast-mobile
+    [ -s "$TMP/reel.mp4" ] || fail "reel.mp4 empty"
+fi
+pass "multi-view shots, compare sheet, grid sheet and reel video"
+
 echo "==> ALL $PASS CLI E2E TESTS PASSED!"
