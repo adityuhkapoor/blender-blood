@@ -332,4 +332,13 @@ fi
 [ "$AFTER_BUILD_LOGS" -eq "$BEFORE_BUILD_LOGS" ] || fail "unexpected fallback log during native build ($BEFORE_BUILD_LOGS -> $AFTER_BUILD_LOGS)"
 pass "native build pipeline (GLB+PNG, OBJ+MTL+pose, .blend SDNA, zero fallback)"
 
+# 10. blend-audit CLI validation & corrupt/missing rejection
+"$BIN" --help | grep -q "blend-audit" || fail "--help missing blend-audit"
+if "$BIN" blend-audit "$TMP/bad.blend" >/dev/null 2>&1; then fail "blend-audit accepted corrupt .blend"; fi
+if "$BIN" blend-audit "$TMP/does_not_exist.blend" >/dev/null 2>&1; then fail "blend-audit accepted missing .blend"; fi
+if "$BIN" blend-audit "$TMP/bad.blend" --blank-threshold 2.0 >/dev/null 2>&1; then fail "blend-audit accepted bad threshold"; fi
+if "$BIN" blend-audit "$TMP/bad.blend" --unsupported 2>"$TMP/err"; then fail "unsupported blend-audit flag"; fi
+grep -Fq "$HINT" "$TMP/err" || fail "blend-audit hint"
+pass "blend-audit help, validation and corrupt/missing rejection"
+
 echo "==> ALL $PASS CLI E2E TESTS PASSED!"

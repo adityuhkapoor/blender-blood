@@ -85,6 +85,7 @@ pub fn detect_format_by_magic(data: [u8]) -> AssetFormat {
 pub fn is_native_subcmd(arg: str) -> bool {
     arg == "inspect"
         || arg == "audit"
+        || arg == "blend-audit"
         || arg == "convert"
         || arg == "decimate"
         || arg == "sweep"
@@ -225,6 +226,9 @@ pub fn help_text() -> str {
     s.push("USAGE:\n")
     s.push("  blender-blood inspect   <file> [--max-tris N]                 Inspect GLB/glTF/OBJ/STL/PLY/FBX/.blend (JSON)\n")
     s.push("  blender-blood audit     <file> [--max-tris N]                 Full mesh/rig/UV/manifold audit (exit 1 over budget)\n")
+    s.push("  blender-blood blend-audit <scene.blend> [options]             Native .blend geometry/normal/BVH/6-face texture audit\n")
+    s.push("                          [--prop-filter KEY] [--prefix P] [--no-tex-coverage] [--assembled]\n")
+    s.push("                          [--blank-threshold T] [--min-edge-density E] [--sliver R] [--strict] [--out FILE]\n")
     s.push("  blender-blood convert   <in> <out> [options]                  Convert between GLB/OBJ/STL/PLY (FBX input supported)\n")
     s.push("                          [--scale S] [--center] [--ground] [--recompute-normals] [--flip-winding] [--triangulate]\n")
     s.push("  blender-blood decimate  <in> <out> [--ratio R | --target-tris N]\n")
@@ -914,4 +918,119 @@ pub fn run_sweep(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
     let json = std.json.encode(reports)
     json.push("\n")
     if !write_out_checked(json) || (strict && !passed) { 1i32 } else { 0i32 }
+}
+
+pub fn run_blend_audit(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = ""
+    let out_path = ""
+    let prop_filter = ""
+    let prefix_filter = ""
+    let opts = blender_blood.blend_audit.AuditOptions.default()
+    let strict = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--prop-filter" && i + 1u64 < args.len() {
+            prop_filter = args[i + 1u64].clone()
+            i = i + 2u64
+            continue
+        }
+        if a == "--prefix" && i + 1u64 < args.len() {
+            prefix_filter = args[i + 1u64].clone()
+            i = i + 2u64
+            continue
+        }
+        if a == "--out" && i + 1u64 < args.len() {
+            out_path = args[i + 1u64].clone()
+            i = i + 2u64
+            continue
+        }
+        if a == "--blank-threshold" && i + 1u64 < args.len() {
+            if parse_f64_arg(args[i + 1u64]) is .Some(v) {
+                opts.blank_threshold = v
+            }
+            i = i + 2u64
+            continue
+        }
+        if a == "--min-edge-density" && i + 1u64 < args.len() {
+            if parse_f64_arg(args[i + 1u64]) is .Some(v) {
+                opts.min_edge_density = v
+            }
+            i = i + 2u64
+            continue
+        }
+        if a == "--sliver" && i + 1u64 < args.len() {
+            if parse_f64_arg(args[i + 1u64]) is .Some(v) {
+                opts.sliver_ratio = v
+            }
+            i = i + 2u64
+            continue
+        }
+        if a == "--no-tex-coverage" { opts.check_tex_coverage = false; opts.max_non_blank_faces = false; i = i + 1u64; continue }
+        if a == "--tex-coverage" { opts.check_tex_coverage = true; opts.max_non_blank_faces = true; i = i + 1u64; continue }
+        if a == "--assembled" { opts.check_assembled = true; i = i + 1u64; continue }
+        if a == "--strict" { strict = true; i = i + 1u64; continue }
+        if a == "--json" { i = i + 1u64; continue }
+        if a == "--all" { prop_filter = ""; prefix_filter = ""; i = i + 1u64; continue }
+        if a.starts_with("-") { return unknown_flag(a) }
+        if path.is_empty() { path = a.clone() }
+        i = i + 1u64
+    }
+
+    if path.is_empty() {
+        std.sys.Stdio.eprintln("blender-blood blend-audit: missing .blend file path")
+        return 2i32
+    }
+    if !std.f64.is_finite(opts.blank_threshold) || opts.blank_threshold < 0.0 || opts.blank_threshold > 1.0 {
+        return invalid("invalid --blank-threshold (must be in 0..1)")
+    }
+    if !std.f64.is_finite(opts.min_edge_density) || opts.min_edge_density < 0.0 || opts.min_edge_density > 1.0 {
+        return invalid("invalid --min-edge-density (must be in 0..1)")
+    }
+    if !std.f64.is_finite(opts.sliver_ratio) || opts.sliver_ratio < 0.0 || opts.sliver_ratio > 1.0 {
+        return invalid("invalid --sliver (must be in 0..1)")
+    }
+
+    let raw_res: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(raw) = raw_res else {
+        std.sys.Stdio.eprintln("blender-blood blend-audit: failed to read file: $path")
+        return 1i32
+    }
+
+    let scene_opt: Option<blender_blood.fmt_blend.BlendScene> = try {
+        Option.Some(blender_blood.fmt_blend.load_blend_scene_bytes(raw.view_of())?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    let .Some(scene) = scene_opt else {
+        std.sys.Stdio.eprintln("blender-blood blend-audit: failed to decode .blend scene: $path")
+        return 1i32
+    }
+
+    let report = blender_blood.blend_audit.audit_blend_scene(scene, prop_filter, prefix_filter, opts)
+    let passed = report.passed
+    let json = blender_blood.blend_audit.format_report_json(report)
+    if !out_path.is_empty() {
+        let jbytes = std.bytes.Bytes.new()
+        jbytes.push_str(json)
+        let wrote = try {
+            std.sys.Fs.write(out_path, jbytes.into_vec())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote {
+            std.sys.Stdio.eprintln("blender-blood blend-audit: failed to write output: $out_path")
+            return 1i32
+        }
+    }
+    if !write_out_checked(json) {
+        return 1i32
+    }
+    if strict && !passed { 1i32 } else { 0i32 }
 }

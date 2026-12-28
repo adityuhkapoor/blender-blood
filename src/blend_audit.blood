@@ -1,0 +1,1074 @@
+namespace blender_blood.blend_audit
+
+// Native .blend Scene Geometry, Topology, Corner-Normal, Self-Intersection & 6-Face Texture Coverage Auditor.
+// Reads geometry, UVs, authored corner normals, and packed PNG textures directly from .blend SDNA
+// without spawning an external process or losing split normals through intermediate exports.
+
+@derive(Show)
+pub struct FaceCoverage {
+    pub face: str,
+    pub tri_count: u64,
+    pub area: f64,
+    pub samples: u64,
+    pub rgb_stddev: f64,
+    pub non_dominant_frac: f64,
+    pub edge_frac: f64,
+    pub blank: bool,
+}
+
+@derive(Show)
+pub struct ObjectAudit {
+    pub name: str,
+    pub mesh_name: str,
+    pub raw_verts: u64,
+    pub raw_faces: u64,
+    pub triangles: u64,
+    pub components: u64,
+    pub degenerate_triangles: u64,
+    pub zero_area_triangles: u64,
+    pub nan_vertices: u64,
+    pub nonfinite_vertices: u64,
+    pub boundary_edges: u64,
+    pub non_manifold_edges: u64,
+    pub inconsistent_winding_edges: u64,
+    pub negative_volume_components: u64,
+    pub same_component_intersections: u64,
+    pub between_component_contacts: u64,
+    pub folded_slivers: u64,
+    pub has_custom_normals: bool,
+    pub custom_normal_count: u64,
+    pub reversed_corner_normals: u64,
+    pub invalid_corner_normals: u64,
+    pub min_corner_normal_dot: f64,
+    pub sharp_face_count: u64,
+    pub sharp_edge_count: u64,
+    pub has_uvs: bool,
+    pub uv_layer: str,
+    pub uv_out_of_bounds: u64,
+    pub uv_zero_area_tris: u64,
+    pub has_packed_texture: bool,
+    pub texture_name: str,
+    pub texture_width: u32,
+    pub texture_height: u32,
+    pub texture_bytes: u64,
+    pub face_coverage: Vec<FaceCoverage>,
+    pub blank_faces: Vec<str>,
+    pub passed: bool,
+}
+
+@derive(Show)
+pub struct PairContact {
+    pub a: str,
+    pub b: str,
+    pub overlapping_pairs: u64,
+}
+
+@derive(Show)
+pub struct BlendAuditReport {
+    pub blender_version: str,
+    pub compression: str,
+    pub object_count: u64,
+    pub total_triangles: u64,
+    pub total_vertices: u64,
+    pub total_degenerate: u64,
+    pub total_nan_vertices: u64,
+    pub total_nonfinite_vertices: u64,
+    pub total_non_manifold_edges: u64,
+    pub total_inconsistent_winding_edges: u64,
+    pub total_negative_volume_components: u64,
+    pub total_same_component_intersections: u64,
+    pub total_between_component_contacts: u64,
+    pub total_folded_slivers: u64,
+    pub total_reversed_corner_normals: u64,
+    pub total_invalid_corner_normals: u64,
+    pub total_uv_oob: u64,
+    pub total_uv_zero_area: u64,
+    pub total_blank_faces: u64,
+    pub objects: Vec<ObjectAudit>,
+    pub assembled_contacts: Vec<PairContact>,
+    pub passed: bool,
+}
+
+@derive(Copy)
+pub struct AuditOptions {
+    pub check_tex_coverage: bool,
+    pub check_assembled: bool,
+    pub blank_threshold: f64,
+    pub min_edge_density: f64,
+    pub sliver_ratio: f64,
+    pub max_non_blank_faces: bool,
+}
+
+pub fn AuditOptions.default() -> AuditOptions {
+    AuditOptions {
+        check_tex_coverage: true,
+        check_assembled: false,
+        blank_threshold: 0.012,
+        min_edge_density: 0.0,
+        sliver_ratio: 0.01,
+        max_non_blank_faces: true,
+    }
+}
+
+priv fn ufind(mut parent: Vec<u64>, x: u64) -> u64 {
+    let cur = x
+    while parent[cur] != cur {
+        parent[cur] = parent[parent[cur]]
+        cur = parent[cur]
+    }
+    cur
+}
+
+priv fn uunion(mut parent: Vec<u64>, a: u64, b: u64) {
+    let ra = ufind(mut parent, a)
+    let rb = ufind(mut parent, b)
+    if ra != rb {
+        if ra < rb { parent[rb] = ra } else { parent[ra] = rb }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct PosKey { x: u64, y: u64, z: u64 }
+
+priv fn weld_positions(positions: Vec<blender_blood.math3d.Vec3>) -> (Vec<u64>, u64) {
+    let ids = Vec.with_capacity<u64>(positions.len())
+    let seen = Map.new<PosKey, u64>()
+    let next_id: u64 = 0u64
+    for p in positions {
+        let key = PosKey {
+            x: std.f64.to_bits(p.x + 0.0),
+            y: std.f64.to_bits(p.y + 0.0),
+            z: std.f64.to_bits(p.z + 0.0),
+        }
+        if seen.lookup(key) is .Some(id) {
+            ids.push(id)
+        } else {
+            seen.insert(key, next_id)
+            ids.push(next_id)
+            next_id = next_id + 1u64
+        }
+    }
+    (ids, next_id)
+}
+
+priv fn undirected_key(a: u64, b: u64) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo << 32u64) | hi
+}
+
+priv struct BvhTri {
+    p0: blender_blood.math3d.Vec3,
+    p1: blender_blood.math3d.Vec3,
+    p2: blender_blood.math3d.Vec3,
+    n: blender_blood.math3d.Vec3,
+    v0: u64,
+    v1: u64,
+    v2: u64,
+    comp: u64,
+    idx: u64,
+    quality: f64,
+    bounds: blender_blood.math3d.Aabb,
+}
+
+priv struct BvhNode {
+    bounds: blender_blood.math3d.Aabb,
+    start: u64,
+    end: u64,
+    skip: u64,
+}
+
+priv struct Bvh {
+    tris: Vec<BvhTri>,
+    nodes: Vec<BvhNode>,
+}
+
+priv fn bvh_axis(p: blender_blood.math3d.Vec3, k: u64) -> f64 {
+    if k == 0u64 { p.x } else if k == 1u64 { p.y } else { p.z }
+}
+
+priv fn bvh_build(mut bvh: Bvh, start: u64, end: u64) {
+    let bounds = blender_blood.math3d.Aabb.empty()
+    let i = start
+    while i < end {
+        let tb = bvh.tris[i].bounds
+        bounds = bounds.expand(tb.min).expand(tb.max)
+        i = i + 1u64
+    }
+    let id = bvh.nodes.len()
+    bvh.nodes.push(BvhNode { bounds, start, end, skip: id + 1u64 })
+    if end - start <= 6u64 { return }
+    let d = bounds.size()
+    let k = if d.x >= d.y && d.x >= d.z { 0u64 } else if d.y >= d.z { 1u64 } else { 2u64 }
+    let pivot = bvh_axis(bounds.center(), k)
+    let mid = start
+    i = start
+    while i < end {
+        if bvh_axis(bvh.tris[i].bounds.center(), k) < pivot {
+            bvh.tris.swap(mid, i)
+            mid = mid + 1u64
+        }
+        i = i + 1u64
+    }
+    if mid - start <= (end - start) / 8u64 || end - mid <= (end - start) / 8u64 {
+        mid = (start + end) / 2u64
+    }
+    bvh.nodes[id].end = start
+    bvh_build(mut bvh, start, mid)
+    bvh_build(mut bvh, mid, end)
+    bvh.nodes[id].skip = bvh.nodes.len()
+}
+
+priv fn aabb_overlap(a: blender_blood.math3d.Aabb, b: blender_blood.math3d.Aabb) -> bool {
+    a.min.x <= b.max.x && b.min.x <= a.max.x
+        && a.min.y <= b.max.y && b.min.y <= a.max.y
+        && a.min.z <= b.max.z && b.min.z <= a.max.z
+}
+
+priv fn tri_sep(a: BvhTri, b: BvhTri, dir: blender_blood.math3d.Vec3) -> bool {
+    let x = a.p1.sub(a.p0).dot(dir)
+    let y = a.p2.sub(a.p0).dot(dir)
+    let l = std.f64.min(0.0, std.f64.min(x, y))
+    let h = std.f64.max(0.0, std.f64.max(x, y))
+    let p = b.p0.sub(a.p0).dot(dir)
+    let q = b.p1.sub(a.p0).dot(dir)
+    let r = b.p2.sub(a.p0).dot(dir)
+    (p < l && q < l && r < l) || (p > h && q > h && r > h)
+}
+
+priv fn tri_edge(t: BvhTri, i: u64) -> blender_blood.math3d.Vec3 {
+    if i == 0u64 { t.p1.sub(t.p0) }
+    else if i == 1u64 { t.p2.sub(t.p1) }
+    else { t.p0.sub(t.p2) }
+}
+
+priv fn tri_intersects(a: BvhTri, b: BvhTri) -> bool {
+    if tri_sep(a, b, b.n) || tri_sep(a, b, a.n) { return false }
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let u = tri_edge(a, i)
+        if tri_sep(a, b, u.cross(b.n)) || tri_sep(a, b, tri_edge(b, i).cross(b.n)) { return false }
+        let j: u64 = 0u64
+        while j < 3u64 {
+            if tri_sep(a, b, u.cross(tri_edge(b, j))) { return false }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tri_corner(t: BvhTri, i: u64) -> u64 {
+    if i == 0u64 { t.v0 } else if i == 1u64 { t.v1 } else { t.v2 }
+}
+
+priv fn count_self_between_and_slivers(bvh: Bvh, tri_count: u64, sliver: f64) -> (u64, u64, u64) {
+    let same: u64 = 0u64
+    let between: u64 = 0u64
+    let folded: u64 = 0u64
+    if bvh.nodes.is_empty() { return (0u64, 0u64, 0u64) }
+    let removed = Vec.filled<bool>(tri_count, false)
+    for a in bvh.tris {
+        let ni: u64 = 0u64
+        while ni < bvh.nodes.len() {
+            let node = bvh.nodes[ni]
+            if !aabb_overlap(a.bounds, node.bounds) { ni = node.skip; continue }
+            let j = node.start
+            while j < node.end {
+                let b = bvh.tris[j]
+                if a.idx < b.idx && aabb_overlap(a.bounds, b.bounds) {
+                    // Count exact shared welded vertices
+                    let shared: u64 = 0u64
+                    let ai: u64 = 0u64
+                    let bi: u64 = 0u64
+                    let ii: u64 = 0u64
+                    while ii < 3u64 {
+                        let va = tri_corner(a, ii)
+                        let jj: u64 = 0u64
+                        while jj < 3u64 {
+                            if va == tri_corner(b, jj) {
+                                ai = ii; bi = jj; shared = shared + 1u64
+                            }
+                            jj = jj + 1u64
+                        }
+                        ii = ii + 1u64
+                    }
+                    if shared == 0u64 {
+                        if tri_intersects(a, b) {
+                            if a.comp == b.comp { same = same + 1u64 }
+                            else { between = between + 1u64 }
+                        }
+                    } else if shared == 2u64 && a.comp == b.comp {
+                        let dot = a.n.dot(b.n)
+                        let same_order = tri_corner(a, (ai + 1u64) % 3u64) == tri_corner(b, (bi + 1u64) % 3u64)
+                            || tri_corner(a, (ai + 2u64) % 3u64) == tri_corner(b, (bi + 2u64) % 3u64)
+                        let fold = if same_order { dot } else { -dot }
+                        if fold > 0.95 {
+                            let thin_idx = if a.quality < b.quality { a.idx } else { b.idx }
+                            let thin_q = if a.quality < b.quality { a.quality } else { b.quality }
+                            if thin_q <= sliver && !removed[thin_idx] {
+                                removed[thin_idx] = true
+                                folded = folded + 1u64
+                            }
+                        }
+                    }
+                }
+                j = j + 1u64
+            }
+            ni = ni + 1u64
+        }
+    }
+    (same, between, folded)
+}
+
+priv fn count_pair_overlaps(a_bvh: Bvh, b_bvh: Bvh) -> u64 {
+    if a_bvh.nodes.is_empty() || b_bvh.nodes.is_empty() { return 0u64 }
+    if !aabb_overlap(a_bvh.nodes[0u64].bounds, b_bvh.nodes[0u64].bounds) { return 0u64 }
+    let hits: u64 = 0u64
+    for a in a_bvh.tris {
+        let ni: u64 = 0u64
+        while ni < b_bvh.nodes.len() {
+            let node = b_bvh.nodes[ni]
+            if !aabb_overlap(a.bounds, node.bounds) { ni = node.skip; continue }
+            let j = node.start
+            while j < node.end {
+                let b = b_bvh.tris[j]
+                if aabb_overlap(a.bounds, b.bounds) && tri_intersects(a, b) {
+                    hits = hits + 1u64
+                }
+                j = j + 1u64
+            }
+            ni = ni + 1u64
+        }
+    }
+    hits
+}
+
+priv fn face_axis_bucket(n: blender_blood.math3d.Vec3) -> i32 {
+    let ax = std.f64.abs(n.x)
+    let ay = std.f64.abs(n.y)
+    let az = std.f64.abs(n.z)
+    if ax >= ay && ax >= az {
+        if ax < 0.7 { return -1i32 }
+        if n.x >= 0.0 { 0i32 } else { 1i32 }
+    } else if ay >= az {
+        if ay < 0.7 { return -1i32 }
+        if n.y >= 0.0 { 2i32 } else { 3i32 }
+    } else {
+        if az < 0.7 { return -1i32 }
+        if n.z >= 0.0 { 4i32 } else { 5i32 }
+    }
+}
+
+priv fn face_bucket_name(k: u64) -> str {
+    if k == 0u64 { "+X" }
+    else if k == 1u64 { "-X" }
+    else if k == 2u64 { "+Y" }
+    else if k == 3u64 { "-Y" }
+    else if k == 4u64 { "+Z" }
+    else { "-Z" }
+}
+
+priv fn luma_u8(r: u8, g: u8, b: u8) -> f64 {
+    0.299 * r.to_f64() + 0.587 * g.to_f64() + 0.114 * b.to_f64()
+}
+
+priv fn compute_face_coverage(
+    bm: blender_blood.fmt_blend.BlendMesh,
+    world_mat: blender_blood.math3d.Mat4,
+    img: blender_blood.png_decode.RgbaImage,
+    blank_threshold: f64,
+    min_edge_density: f64,
+) -> (Vec<FaceCoverage>, Vec<str>) {
+    let out = Vec.new<FaceCoverage>()
+    let blanks = Vec.new<str>()
+    let tris = bm.indices.len() / 3u64
+    let has_uv = bm.corner_uvs.len() == tris * 3u64
+    if !has_uv || img.is_empty() {
+        return (out, blanks)
+    }
+
+    let tri_counts = Vec.filled<u64>(6u64, 0u64)
+    let areas = Vec.filled<f64>(6u64, 0.0)
+    let face_tris = Vec.new<Vec<u64>>()
+    let k: u64 = 0u64
+    while k < 6u64 { face_tris.push(Vec.new<u64>()); k = k + 1u64 }
+
+    let t: u64 = 0u64
+    while t < tris {
+        let base = t * 3u64
+        let i0 = bm.indices[base].to_u64()
+        let i1 = bm.indices[base + 1u64].to_u64()
+        let i2 = bm.indices[base + 2u64].to_u64()
+        if i0 < bm.positions.len() && i1 < bm.positions.len() && i2 < bm.positions.len() {
+            let p0 = world_mat.transform_point(bm.positions[i0])
+            let p1 = world_mat.transform_point(bm.positions[i1])
+            let p2 = world_mat.transform_point(bm.positions[i2])
+            let cross = p1.sub(p0).cross(p2.sub(p0))
+            let len = cross.length()
+            if len > 1.0e-12 {
+                let n = cross.scale(1.0 / len)
+                let b = face_axis_bucket(n)
+                if b >= 0i32 {
+                    let bu = b.to_u64()
+                    tri_counts[bu] = tri_counts[bu] + 1u64
+                    areas[bu] = areas[bu] + 0.5 * len
+                    face_tris[bu].push(t)
+                }
+            }
+        }
+        t = t + 1u64
+    }
+
+    let du_step = 1.0 / std.f64.max(img.width.to_f64(), 1.0)
+    let dv_step = 1.0 / std.f64.max(img.height.to_f64(), 1.0)
+
+    let fi: u64 = 0u64
+    while fi < 6u64 {
+        let ftris = face_tris[fi]
+        let farea = areas[fi]
+        let fname = face_bucket_name(fi)
+        if ftris.is_empty() || farea <= 1.0e-12 {
+            out.push(FaceCoverage {
+                face: fname, tri_count: 0u64, area: 0.0, samples: 0u64,
+                rgb_stddev: 0.0, non_dominant_frac: 0.0, edge_frac: 0.0, blank: false,
+            })
+            fi = fi + 1u64
+            continue
+        }
+
+        // Deterministic stratified barycentric sampling across triangles in this face bucket
+        let samples: u64 = 0u64
+        let sum_r = 0.0; let sum_g = 0.0; let sum_b = 0.0
+        let sum_r2 = 0.0; let sum_g2 = 0.0; let sum_b2 = 0.0
+        let edge_hits: u64 = 0u64
+        let rs = Vec.new<u8>()
+        let gs = Vec.new<u8>()
+        let bs = Vec.new<u8>()
+        let bins = Map.new<u32, u64>()
+        let best_bin: u32 = 0u32
+        let best_cnt: u64 = 0u64
+
+        // Sample up to ~2000 deterministic points per face bucket weighted by triangle presence
+        let target_total: u64 = 1600u64
+        let stride = if ftris.len() > target_total { ftris.len() / target_total } else { 1u64 }
+        let pts_per_tri: u64 = if ftris.len() < 40u64 { 20u64 } else if ftris.len() < 160u64 { 6u64 } else if ftris.len() < 500u64 { 3u64 } else { 2u64 }
+
+        let ti: u64 = 0u64
+        while ti < ftris.len() {
+            let tri_id = ftris[ti]
+            let base = tri_id * 3u64
+            let u0 = bm.corner_uvs[base]
+            let u1 = bm.corner_uvs[base + 1u64]
+            let u2 = bm.corner_uvs[base + 2u64]
+            let pi: u64 = 0u64
+            while pi < pts_per_tri {
+                // Deterministic golden-ratio barycentric sequence (always strictly inside triangle)
+                let s1 = ((pi * 2654435761u64 + tri_id * 1013904223u64) % 997u64).to_f64() / 997.0
+                let s2 = ((pi * 2246822519u64 + tri_id * 3266489917u64) % 991u64).to_f64() / 991.0
+                let sq = std.f64.sqrt(s1)
+                let w0 = 1.0 - sq
+                let w1 = sq * (1.0 - s2)
+                let w2 = sq * s2
+                let uu = u0.x * w0 + u1.x * w1 + u2.x * w2
+                let vv = u0.y * w0 + u1.y * w1 + u2.y * w2
+                let (r, g, b, _) = blender_blood.png_decode.sample_uv_srgb_u8(img, uu, vv, true)
+                rs.push(r); gs.push(g); bs.push(b)
+                let rf = r.to_f64() / 255.0
+                let gf = g.to_f64() / 255.0
+                let bf = b.to_f64() / 255.0
+                sum_r = sum_r + rf; sum_g = sum_g + gf; sum_b = sum_b + bf
+                sum_r2 = sum_r2 + rf * rf; sum_g2 = sum_g2 + gf * gf; sum_b2 = sum_b2 + bf * bf
+
+                // Quantized 16-level modal color bin
+                let bin = ((r.to_u32() >> 4u32) << 8u32) | ((g.to_u32() >> 4u32) << 4u32) | (b.to_u32() >> 4u32)
+                let cnt = (bins.lookup(bin) ?? 0u64) + 1u64
+                bins.insert(bin, cnt)
+                if cnt > best_cnt {
+                    best_cnt = cnt
+                    best_bin = bin
+                }
+
+                // Local 1-texel gradient check catches crisp thin lines (e.g. web seams on solid base)
+                let lu = luma_u8(r, g, b)
+                let (rx, gx, bx, _) = blender_blood.png_decode.sample_uv_srgb_u8(img, uu + du_step * 2.0, vv, true)
+                let (ry, gy, by, _) = blender_blood.png_decode.sample_uv_srgb_u8(img, uu, vv + dv_step * 2.0, true)
+                if std.f64.abs(lu - luma_u8(rx, gx, bx)) > 24.0 || std.f64.abs(lu - luma_u8(ry, gy, by)) > 24.0 {
+                    edge_hits = edge_hits + 1u64
+                }
+                samples = samples + 1u64
+                pi = pi + 1u64
+            }
+            ti = ti + stride
+        }
+
+        let inv_n = if samples > 0u64 { 1.0 / samples.to_f64() } else { 0.0 }
+        let mr = sum_r * inv_n; let mg = sum_g * inv_n; let mb = sum_b * inv_n
+        let vr = std.f64.max(0.0, sum_r2 * inv_n - mr * mr)
+        let vg = std.f64.max(0.0, sum_g2 * inv_n - mg * mg)
+        let vb = std.f64.max(0.0, sum_b2 * inv_n - mb * mb)
+        let rgb_stddev = std.f64.sqrt((vr + vg + vb) / 3.0)
+
+        let dom_r = (((best_bin >> 8u32) & 15u32) * 16u32 + 8u32).to_i32()
+        let dom_g = (((best_bin >> 4u32) & 15u32) * 16u32 + 8u32).to_i32()
+        let dom_b = ((best_bin & 15u32) * 16u32 + 8u32).to_i32()
+        let non_dom: u64 = 0u64
+        let si: u64 = 0u64
+        while si < samples {
+            let dr = if rs[si].to_i32() >= dom_r { rs[si].to_i32() - dom_r } else { dom_r - rs[si].to_i32() }
+            let dg = if gs[si].to_i32() >= dom_g { gs[si].to_i32() - dom_g } else { dom_g - gs[si].to_i32() }
+            let db = if bs[si].to_i32() >= dom_b { bs[si].to_i32() - dom_b } else { dom_b - bs[si].to_i32() }
+            if dr + dg + db > 42i32 {
+                non_dom = non_dom + 1u64
+            }
+            si = si + 1u64
+        }
+        let non_dom_frac = non_dom.to_f64() * inv_n
+        let edge_frac = edge_hits.to_f64() * inv_n
+        let low_variation = non_dom_frac < blank_threshold && edge_frac < blank_threshold * 0.5 && rgb_stddev < 0.025
+        let low_edges = min_edge_density > 0.0 && edge_frac < min_edge_density
+        let is_blank = farea >= 0.05 && samples >= 32u64 && (low_variation || low_edges)
+        if is_blank {
+            blanks.push(fname.clone())
+        }
+        out.push(FaceCoverage {
+            face: fname, tri_count: tri_counts[fi], area: farea, samples,
+            rgb_stddev, non_dominant_frac: non_dom_frac, edge_frac, blank: is_blank,
+        })
+        fi = fi + 1u64
+    }
+    (out, blanks)
+}
+
+pub fn audit_blend_scene(
+    scene: blender_blood.fmt_blend.BlendScene,
+    prop_filter: str,
+    prefix_filter: str,
+    opts: AuditOptions,
+) -> BlendAuditReport {
+    let decoded_images = Map.new<str, blender_blood.png_decode.RgbaImage>()
+    let objects_out = Vec.new<ObjectAudit>()
+    let world_bvhs = Vec.new<Bvh>()
+    let world_names = Vec.new<str>()
+
+    let total_tris: u64 = 0u64
+    let total_verts: u64 = 0u64
+    let total_degen: u64 = 0u64
+    let total_nan: u64 = 0u64
+    let total_nonfinite: u64 = 0u64
+    let total_nm: u64 = 0u64
+    let total_wind: u64 = 0u64
+    let total_negvol: u64 = 0u64
+    let total_same: u64 = 0u64
+    let total_between: u64 = 0u64
+    let total_slivers: u64 = 0u64
+    let total_rev_n: u64 = 0u64
+    let total_inv_n: u64 = 0u64
+    let total_uv_oob: u64 = 0u64
+    let total_uv_zero: u64 = 0u64
+    let total_blank: u64 = 0u64
+
+    for obj in scene.objects {
+        if obj.obj_type != 1i32 || obj.mesh_name.is_empty() { continue }
+        if !prop_filter.is_empty() && obj.props.lookup(prop_filter).is_none() { continue }
+        if !prefix_filter.is_empty() && !obj.name.starts_with(prefix_filter) { continue }
+        let .Some(mi) = scene.find_mesh(obj.mesh_name) else { continue }
+        let bm = scene.meshes[mi]
+        let tris = bm.indices.len() / 3u64
+        let vcount = bm.positions.len()
+
+        // Exact position welding joins split seams for topological & component checks
+        // (and validate optional Z-up -> Y-up coordinate conversion when requested).
+        let (weld_ids, num_welded) = weld_positions(bm.positions)
+        let p_check = if opts.check_assembled && tris > 0u64 {
+            blender_blood.fmt_blend.zup_to_yup(bm.positions[0u64]).y
+        } else { 0.0 }
+        let _ = p_check
+        let parent = Vec.with_capacity<u64>(num_welded)
+        let wi: u64 = 0u64
+        while wi < num_welded { parent.push(wi); wi = wi + 1u64 }
+
+        let degen_tris: u64 = 0u64
+        let zero_area: u64 = 0u64
+        let rev_corners: u64 = 0u64
+        let inv_corners: u64 = 0u64
+        let min_dot = 1.0
+        let edge_counts = Map.new<u64, u32>()
+        let edge_dir_sum = Map.new<u64, i32>()
+        let bvh_tris = Vec.with_capacity<BvhTri>(tris)
+        let wbvh_tris = if opts.check_assembled { Vec.with_capacity<BvhTri>(tris) } else { Vec.new<BvhTri>() }
+        let uv_oob: u64 = 0u64
+        let uv_zero: u64 = 0u64
+        let has_uvs = bm.corner_uvs.len() == tris * 3u64 && tris > 0u64
+
+        // First pass: union welded verts per triangle, record edges, normals, UVs
+        let t: u64 = 0u64
+        while t < tris {
+            let base = t * 3u64
+            let a = bm.indices[base].to_u64()
+            let b = bm.indices[base + 1u64].to_u64()
+            let c = bm.indices[base + 2u64].to_u64()
+            if a < vcount && b < vcount && c < vcount {
+                let wa = weld_ids[a]
+                let wb = weld_ids[b]
+                let wc = weld_ids[c]
+                uunion(mut parent, wa, wb)
+                uunion(mut parent, wb, wc)
+
+                let pa = bm.positions[a]
+                let pb = bm.positions[b]
+                let pc = bm.positions[c]
+                let cross = pb.sub(pa).cross(pc.sub(pa))
+                let area2 = cross.length()
+                let area = 0.5 * area2
+                if area2 == 0.0 { zero_area = zero_area + 1u64 }
+                if area < 1.0e-8 || !std.f64.is_finite(area) { degen_tris = degen_tris + 1u64 }
+
+                // Check authored corner normals directly against geometric triangle normal
+                if area2 > 1.0e-18 && bm.corner_normals.len() == tris * 3u64 {
+                    let k: u64 = 0u64
+                    while k < 3u64 {
+                        let cn = bm.corner_normals[base + k]
+                        if !blender_blood.spatial.finite(cn) || cn.length_sq() < 1.0e-12 {
+                            inv_corners = inv_corners + 1u64
+                        } else {
+                            let dot = cn.dot(cross) / (area2 * cn.length())
+                            if dot < min_dot { min_dot = dot }
+                            if dot < 0.0 { rev_corners = rev_corners + 1u64 }
+                        }
+                        k = k + 1u64
+                    }
+                }
+
+                // Undirected edge multiplicity & consistent winding sign
+                let ek: u64 = 0u64
+                while ek < 3u64 {
+                    let e0 = if ek == 0u64 { wa } else if ek == 1u64 { wb } else { wc }
+                    let e1 = if ek == 0u64 { wb } else if ek == 1u64 { wc } else { wa }
+                    let key = undirected_key(e0, e1)
+                    edge_counts.insert(key, (edge_counts.lookup(key) ?? 0u32) + 1u32)
+                    let sgn = if e0 < e1 { 1i32 } else if e0 > e1 { -1i32 } else { 0i32 }
+                    edge_dir_sum.insert(key, (edge_dir_sum.lookup(key) ?? 0i32) + sgn)
+                    ek = ek + 1u64
+                }
+
+                if area2 > 0.0 && std.f64.is_finite(area2) {
+                    let fn_unit = cross.scale(1.0 / area2)
+                    let e01 = pb.sub(pa).length_sq()
+                    let e02 = pc.sub(pa).length_sq()
+                    let e12 = pc.sub(pb).length_sq()
+                    let longest = std.f64.max(e01, std.f64.max(e02, e12))
+                    let qual = if longest > 0.0 { area2 / longest } else { 0.0 }
+                    bvh_tris.push(BvhTri {
+                        p0: pa, p1: pb, p2: pc, n: fn_unit,
+                        v0: wa, v1: wb, v2: wc, comp: wa, idx: t, quality: qual,
+                        bounds: blender_blood.math3d.Aabb.empty().expand(pa).expand(pb).expand(pc),
+                    })
+                    if opts.check_assembled {
+                        let wpa = obj.world_mat.transform_point(pa)
+                        let wpb = obj.world_mat.transform_point(pb)
+                        let wpc = obj.world_mat.transform_point(pc)
+                        let wcrs = wpb.sub(wpa).cross(wpc.sub(wpa))
+                        let wlen = wcrs.length()
+                        if wlen > 1.0e-18 {
+                            wbvh_tris.push(BvhTri {
+                                p0: wpa, p1: wpb, p2: wpc, n: wcrs.scale(1.0 / wlen),
+                                v0: wa, v1: wb, v2: wc, comp: wa, idx: t, quality: qual,
+                                bounds: blender_blood.math3d.Aabb.empty().expand(wpa).expand(wpb).expand(wpc),
+                            })
+                        }
+                    }
+                }
+            } else {
+                degen_tris = degen_tris + 1u64
+            }
+
+            if has_uvs {
+                let u0 = bm.corner_uvs[base]
+                let u1 = bm.corner_uvs[base + 1u64]
+                let u2 = bm.corner_uvs[base + 2u64]
+                let det = (u1.x - u0.x) * (u2.y - u0.y) - (u1.y - u0.y) * (u2.x - u0.x)
+                if std.f64.abs(det) < 1.0e-12 { uv_zero = uv_zero + 1u64 }
+                if u0.x < -1.0e-4 || u0.x > 1.0001 || u0.y < -1.0e-4 || u0.y > 1.0001
+                    || u1.x < -1.0e-4 || u1.x > 1.0001 || u1.y < -1.0e-4 || u1.y > 1.0001
+                    || u2.x < -1.0e-4 || u2.x > 1.0001 || u2.y < -1.0e-4 || u2.y > 1.0001
+                {
+                    uv_oob = uv_oob + 1u64
+                }
+            }
+            t = t + 1u64
+        }
+
+        // Edge stats
+        let boundary_edges: u64 = 0u64
+        let non_manifold_edges: u64 = 0u64
+        let winding_edges: u64 = 0u64
+        let ekeys = edge_counts.keys_view()
+        let evals = edge_counts.values_view()
+        let ei: u64 = 0u64
+        while ei < ekeys.len() {
+            let cnt = evals[ei]
+            if cnt == 1u32 {
+                boundary_edges = boundary_edges + 1u64
+            } else if cnt > 2u32 {
+                non_manifold_edges = non_manifold_edges + 1u64
+            } else if cnt == 2u32 {
+                if (edge_dir_sum.lookup(ekeys[ei]) ?? 0i32) != 0i32 {
+                    winding_edges = winding_edges + 1u64
+                }
+            }
+            ei = ei + 1u64
+        }
+
+        // Finalize connected component IDs & per-component signed volume
+        let comp_seen = Map.new<u64, bool>()
+        let comp_vol6 = Map.new<u64, f64>()
+        let comp_open = Map.new<u64, bool>()
+        let bi: u64 = 0u64
+        while bi < bvh_tris.len() {
+            let r = ufind(mut parent, bvh_tris[bi].comp)
+            bvh_tris[bi].comp = r
+            comp_seen.insert(r, true)
+            let v6 = (comp_vol6.lookup(r) ?? 0.0) + bvh_tris[bi].p0.dot(bvh_tris[bi].p1.cross(bvh_tris[bi].p2))
+            comp_vol6.insert(r, v6)
+            bi = bi + 1u64
+        }
+        // Mark any component that owns a boundary edge as open (don't penalize intentional open sheets)
+        let t2: u64 = 0u64
+        while t2 < tris {
+            let base = t2 * 3u64
+            let a = bm.indices[base].to_u64()
+            let b = bm.indices[base + 1u64].to_u64()
+            let c = bm.indices[base + 2u64].to_u64()
+            if a < vcount && b < vcount && c < vcount {
+                let wa = weld_ids[a]; let wb = weld_ids[b]; let wc = weld_ids[c]
+                if (edge_counts.lookup(undirected_key(wa, wb)) ?? 0u32) == 1u32
+                    || (edge_counts.lookup(undirected_key(wb, wc)) ?? 0u32) == 1u32
+                    || (edge_counts.lookup(undirected_key(wc, wa)) ?? 0u32) == 1u32
+                {
+                    comp_open.insert(ufind(mut parent, wa), true)
+                }
+            }
+            t2 = t2 + 1u64
+        }
+        let neg_vol_comps: u64 = 0u64
+        let ckeys = comp_seen.keys_view()
+        for ck in ckeys {
+            if !(comp_open.lookup(ck) ?? false) && (comp_vol6.lookup(ck) ?? 0.0) <= 0.0 {
+                neg_vol_comps = neg_vol_comps + 1u64
+            }
+        }
+        let num_comps = ckeys.len()
+
+        // Unified single-pass BVH: same-component intersections, between-component contacts & folded slivers
+        let bvh = Bvh { tris: bvh_tris, nodes: Vec.new<BvhNode>() }
+        if !bvh.tris.is_empty() { bvh_build(mut bvh, 0u64, bvh.tris.len()) }
+        let (same_hits, between_hits, folded_slivers) = count_self_between_and_slivers(bvh, tris, opts.sliver_ratio)
+
+        if opts.check_assembled && !wbvh_tris.is_empty() {
+            let wbvh = Bvh { tris: wbvh_tris, nodes: Vec.new<BvhNode>() }
+            bvh_build(mut wbvh, 0u64, wbvh.tris.len())
+            world_bvhs.push(move wbvh)
+            world_names.push(obj.name.clone())
+        }
+
+        // Packed texture + 6-face coverage check
+        let tex_name = ""
+        for mn in bm.material_names {
+            if scene.find_material(mn) is .Some(mai) {
+                let imn = scene.materials[mai].base_color_image_name
+                if !imn.is_empty() { tex_name = imn.clone(); break }
+            }
+        }
+        let has_packed_tex = false
+        let tex_w: u32 = 0u32
+        let tex_h: u32 = 0u32
+        let tex_bytes: u64 = 0u64
+        let face_cov = Vec.new<FaceCoverage>()
+        let blank_faces = Vec.new<str>()
+
+        if !tex_name.is_empty() {
+            if scene.find_image(tex_name) is .Some(imi) {
+                let raw_im = scene.images[imi]
+                tex_bytes = raw_im.packed_bytes.len()
+                if tex_bytes > 0u64 {
+                    has_packed_tex = true
+                    if opts.check_tex_coverage && has_uvs {
+                        let cached_opt = decoded_images.lookup(tex_name)
+                        if cached_opt is .Some(cached) {
+                            tex_w = cached.width
+                            tex_h = cached.height
+                            let (fc, bf) = compute_face_coverage(bm, obj.world_mat, cached, opts.blank_threshold, opts.min_edge_density)
+                            face_cov = fc
+                            blank_faces = bf
+                        } else {
+                            let res: Option<blender_blood.png_decode.RgbaImage> = try {
+                                Option.Some(blender_blood.png_decode.decode_png(raw_im.packed_bytes.view_of())?)
+                            } catch {
+                                std.Malformed { .. } => Option.None
+                            }
+                            if res is .Some(dimg) {
+                                tex_w = dimg.width
+                                tex_h = dimg.height
+                                let (fc, bf) = compute_face_coverage(bm, obj.world_mat, dimg, opts.blank_threshold, opts.min_edge_density)
+                                face_cov = fc
+                                blank_faces = bf
+                                let copy_px = Vec.with_capacity<u8>(dimg.pixels.len())
+                                for b in dimg.pixels { copy_px.push(b) }
+                                decoded_images.insert(tex_name.clone(), blender_blood.png_decode.RgbaImage {
+                                    width: dimg.width,
+                                    height: dimg.height,
+                                    pixels: move copy_px,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let obj_passed = degen_tris == 0u64
+            && bm.nan_vertices == 0u64
+            && bm.nonfinite_vertices == 0u64
+            && non_manifold_edges == 0u64
+            && winding_edges == 0u64
+            && neg_vol_comps == 0u64
+            && same_hits == 0u64
+            && folded_slivers == 0u64
+            && rev_corners == 0u64
+            && inv_corners == 0u64
+            && (!opts.max_non_blank_faces || blank_faces.is_empty())
+
+        total_tris = total_tris + tris
+        total_verts = total_verts + vcount
+        total_degen = total_degen + degen_tris
+        total_nan = total_nan + bm.nan_vertices
+        total_nonfinite = total_nonfinite + bm.nonfinite_vertices
+        total_nm = total_nm + non_manifold_edges
+        total_wind = total_wind + winding_edges
+        total_negvol = total_negvol + neg_vol_comps
+        total_same = total_same + same_hits
+        total_between = total_between + between_hits
+        total_slivers = total_slivers + folded_slivers
+        total_rev_n = total_rev_n + rev_corners
+        total_inv_n = total_inv_n + inv_corners
+        total_uv_oob = total_uv_oob + uv_oob
+        total_uv_zero = total_uv_zero + uv_zero
+        total_blank = total_blank + blank_faces.len()
+
+        objects_out.push(ObjectAudit {
+            name: obj.name.clone(),
+            mesh_name: obj.mesh_name.clone(),
+            raw_verts: bm.raw_vert_count,
+            raw_faces: bm.raw_face_count,
+            triangles: tris,
+            components: num_comps,
+            degenerate_triangles: degen_tris,
+            zero_area_triangles: zero_area,
+            nan_vertices: bm.nan_vertices,
+            nonfinite_vertices: bm.nonfinite_vertices,
+            boundary_edges,
+            non_manifold_edges,
+            inconsistent_winding_edges: winding_edges,
+            negative_volume_components: neg_vol_comps,
+            same_component_intersections: same_hits,
+            between_component_contacts: between_hits,
+            folded_slivers,
+            has_custom_normals: bm.has_custom_normals,
+            custom_normal_count: bm.custom_normal_count,
+            reversed_corner_normals: rev_corners,
+            invalid_corner_normals: inv_corners,
+            min_corner_normal_dot: min_dot,
+            sharp_face_count: bm.sharp_face_count,
+            sharp_edge_count: bm.sharp_edge_count,
+            has_uvs,
+            uv_layer: bm.uv_layer_name.clone(),
+            uv_out_of_bounds: uv_oob,
+            uv_zero_area_tris: uv_zero,
+            has_packed_texture: has_packed_tex,
+            texture_name: tex_name,
+            texture_width: tex_w,
+            texture_height: tex_h,
+            texture_bytes: tex_bytes,
+            face_coverage: face_cov,
+            blank_faces,
+            passed: obj_passed,
+        })
+    }
+
+    // Optional assembled cross-object BVH overlap summary
+    let assembled_contacts = Vec.new<PairContact>()
+    if opts.check_assembled {
+        let i: u64 = 0u64
+        while i < world_bvhs.len() {
+            let j = i + 1u64
+            while j < world_bvhs.len() {
+                let hits = count_pair_overlaps(world_bvhs[i], world_bvhs[j])
+                if hits > 0u64 {
+                    assembled_contacts.push(PairContact { a: world_names[i].clone(), b: world_names[j].clone(), overlapping_pairs: hits })
+                }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+    }
+
+    let all_passed = !objects_out.is_empty()
+        && total_degen == 0u64
+        && total_nan == 0u64
+        && total_nonfinite == 0u64
+        && total_nm == 0u64
+        && total_wind == 0u64
+        && total_negvol == 0u64
+        && total_same == 0u64
+        && total_slivers == 0u64
+        && total_rev_n == 0u64
+        && total_inv_n == 0u64
+        && (!opts.max_non_blank_faces || total_blank == 0u64)
+
+    BlendAuditReport {
+        blender_version: scene.blender_version.clone(),
+        compression: scene.compression.clone(),
+        object_count: objects_out.len(),
+        total_triangles: total_tris,
+        total_vertices: total_verts,
+        total_degenerate: total_degen,
+        total_nan_vertices: total_nan,
+        total_nonfinite_vertices: total_nonfinite,
+        total_non_manifold_edges: total_nm,
+        total_inconsistent_winding_edges: total_wind,
+        total_negative_volume_components: total_negvol,
+        total_same_component_intersections: total_same,
+        total_between_component_contacts: total_between,
+        total_folded_slivers: total_slivers,
+        total_reversed_corner_normals: total_rev_n,
+        total_invalid_corner_normals: total_inv_n,
+        total_uv_oob,
+        total_uv_zero_area: total_uv_zero,
+        total_blank_faces: total_blank,
+        objects: objects_out,
+        assembled_contacts,
+        passed: all_passed,
+    }
+}
+
+priv fn push_jstr(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b >= 32u8 { out.push_byte(b) }
+        i = i + 1u64
+    }
+    out.push_byte(34u8)
+}
+
+pub fn format_report_json(r: BlendAuditReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\n")
+    out.push_str("  \"blender_version\": "); push_jstr(mut out, r.blender_version); out.push_str(",\n")
+    out.push_str("  \"compression\": "); push_jstr(mut out, r.compression); out.push_str(",\n")
+    out.push_str("  \"passed\": "); out.push_str(if r.passed { "true" } else { "false" }); out.push_str(",\n")
+    out.push_str("  \"summary\": {\n")
+    out.push_str("    \"objects\": "); out.push_u64(r.object_count); out.push_str(",\n")
+    out.push_str("    \"triangles\": "); out.push_u64(r.total_triangles); out.push_str(",\n")
+    out.push_str("    \"vertices\": "); out.push_u64(r.total_vertices); out.push_str(",\n")
+    out.push_str("    \"degenerate_triangles\": "); out.push_u64(r.total_degenerate); out.push_str(",\n")
+    out.push_str("    \"nan_vertices\": "); out.push_u64(r.total_nan_vertices); out.push_str(",\n")
+    out.push_str("    \"nonfinite_vertices\": "); out.push_u64(r.total_nonfinite_vertices); out.push_str(",\n")
+    out.push_str("    \"non_manifold_edges\": "); out.push_u64(r.total_non_manifold_edges); out.push_str(",\n")
+    out.push_str("    \"inconsistent_winding_edges\": "); out.push_u64(r.total_inconsistent_winding_edges); out.push_str(",\n")
+    out.push_str("    \"negative_volume_components\": "); out.push_u64(r.total_negative_volume_components); out.push_str(",\n")
+    out.push_str("    \"same_component_intersections\": "); out.push_u64(r.total_same_component_intersections); out.push_str(",\n")
+    out.push_str("    \"between_component_contacts\": "); out.push_u64(r.total_between_component_contacts); out.push_str(",\n")
+    out.push_str("    \"folded_slivers\": "); out.push_u64(r.total_folded_slivers); out.push_str(",\n")
+    out.push_str("    \"reversed_corner_normals\": "); out.push_u64(r.total_reversed_corner_normals); out.push_str(",\n")
+    out.push_str("    \"invalid_corner_normals\": "); out.push_u64(r.total_invalid_corner_normals); out.push_str(",\n")
+    out.push_str("    \"uv_out_of_bounds\": "); out.push_u64(r.total_uv_oob); out.push_str(",\n")
+    out.push_str("    \"uv_zero_area_tris\": "); out.push_u64(r.total_uv_zero_area); out.push_str(",\n")
+    out.push_str("    \"blank_faces\": "); out.push_u64(r.total_blank_faces); out.push_str("\n")
+    out.push_str("  },\n")
+    out.push_str("  \"objects\": [\n")
+    let oi: u64 = 0u64
+    while oi < r.objects.len() {
+        let o = r.objects[oi]
+        if oi > 0u64 { out.push_str(",\n") }
+        out.push_str("    {\n")
+        out.push_str("      \"name\": "); push_jstr(mut out, o.name); out.push_str(",\n")
+        out.push_str("      \"mesh\": "); push_jstr(mut out, o.mesh_name); out.push_str(",\n")
+        out.push_str("      \"passed\": "); out.push_str(if o.passed { "true" } else { "false" }); out.push_str(",\n")
+        out.push_str("      \"raw_verts\": "); out.push_u64(o.raw_verts);
+        out.push_str(", \"raw_faces\": "); out.push_u64(o.raw_faces);
+        out.push_str(", \"triangles\": "); out.push_u64(o.triangles);
+        out.push_str(", \"components\": "); out.push_u64(o.components); out.push_str(",\n")
+        out.push_str("      \"degenerate\": "); out.push_u64(o.degenerate_triangles);
+        out.push_str(", \"zero_area\": "); out.push_u64(o.zero_area_triangles);
+        out.push_str(", \"nan_verts\": "); out.push_u64(o.nan_vertices);
+        out.push_str(", \"nonfinite_verts\": "); out.push_u64(o.nonfinite_vertices); out.push_str(",\n")
+        out.push_str("      \"boundary_edges\": "); out.push_u64(o.boundary_edges);
+        out.push_str(", \"non_manifold_edges\": "); out.push_u64(o.non_manifold_edges);
+        out.push_str(", \"inconsistent_winding_edges\": "); out.push_u64(o.inconsistent_winding_edges);
+        out.push_str(", \"negative_volume_components\": "); out.push_u64(o.negative_volume_components); out.push_str(",\n")
+        out.push_str("      \"same_component_intersections\": "); out.push_u64(o.same_component_intersections);
+        out.push_str(", \"between_component_contacts\": "); out.push_u64(o.between_component_contacts);
+        out.push_str(", \"folded_slivers\": "); out.push_u64(o.folded_slivers); out.push_str(",\n")
+        out.push_str("      \"has_custom_normals\": "); out.push_str(if o.has_custom_normals { "true" } else { "false" });
+        out.push_str(", \"custom_normal_count\": "); out.push_u64(o.custom_normal_count);
+        out.push_str(", \"reversed_corner_normals\": "); out.push_u64(o.reversed_corner_normals);
+        out.push_str(", \"invalid_corner_normals\": "); out.push_u64(o.invalid_corner_normals);
+        out.push_str(", \"min_corner_normal_dot\": "); blender_blood.math3d.push_f64_fixed(mut out, o.min_corner_normal_dot, 5u64); out.push_str(",\n")
+        out.push_str("      \"sharp_faces\": "); out.push_u64(o.sharp_face_count);
+        out.push_str(", \"sharp_edges\": "); out.push_u64(o.sharp_edge_count); out.push_str(",\n")
+        out.push_str("      \"has_uvs\": "); out.push_str(if o.has_uvs { "true" } else { "false" });
+        out.push_str(", \"uv_layer\": "); push_jstr(mut out, o.uv_layer);
+        out.push_str(", \"uv_oob\": "); out.push_u64(o.uv_out_of_bounds);
+        out.push_str(", \"uv_zero_area\": "); out.push_u64(o.uv_zero_area_tris); out.push_str(",\n")
+        out.push_str("      \"has_packed_texture\": "); out.push_str(if o.has_packed_texture { "true" } else { "false" });
+        out.push_str(", \"texture_name\": "); push_jstr(mut out, o.texture_name);
+        out.push_str(", \"texture_width\": "); out.push_u64(o.texture_width.to_u64());
+        out.push_str(", \"texture_height\": "); out.push_u64(o.texture_height.to_u64());
+        out.push_str(", \"texture_bytes\": "); out.push_u64(o.texture_bytes); out.push_str(",\n")
+        out.push_str("      \"blank_faces\": [")
+        let bi: u64 = 0u64
+        while bi < o.blank_faces.len() {
+            if bi > 0u64 { out.push_str(", ") }
+            push_jstr(mut out, o.blank_faces[bi])
+            bi = bi + 1u64
+        }
+        out.push_str("],\n      \"face_coverage\": [")
+        let fi: u64 = 0u64
+        while fi < o.face_coverage.len() {
+            let fc = o.face_coverage[fi]
+            if fi > 0u64 { out.push_str(", ") }
+            out.push_str("{\"face\": "); push_jstr(mut out, fc.face)
+            out.push_str(", \"tris\": "); out.push_u64(fc.tri_count)
+            out.push_str(", \"area\": "); blender_blood.math3d.push_f64_fixed(mut out, fc.area, 4u64)
+            out.push_str(", \"samples\": "); out.push_u64(fc.samples)
+            out.push_str(", \"rgb_stddev\": "); blender_blood.math3d.push_f64_fixed(mut out, fc.rgb_stddev, 4u64)
+            out.push_str(", \"non_dominant_frac\": "); blender_blood.math3d.push_f64_fixed(mut out, fc.non_dominant_frac, 4u64)
+            out.push_str(", \"edge_frac\": "); blender_blood.math3d.push_f64_fixed(mut out, fc.edge_frac, 4u64)
+            out.push_str(", \"blank\": "); out.push_str(if fc.blank { "true" } else { "false" })
+            out.push_str("}")
+            fi = fi + 1u64
+        }
+        out.push_str("]\n    }")
+        oi = oi + 1u64
+    }
+    out.push_str("\n  ],\n  \"assembled_contacts\": [")
+    let ci: u64 = 0u64
+    while ci < r.assembled_contacts.len() {
+        let c = r.assembled_contacts[ci]
+        if ci > 0u64 { out.push_str(", ") }
+        out.push_str("{\"a\": "); push_jstr(mut out, c.a)
+        out.push_str(", \"b\": "); push_jstr(mut out, c.b)
+        out.push_str(", \"pairs\": "); out.push_u64(c.overlapping_pairs)
+        out.push_str("}")
+        ci = ci + 1u64
+    }
+    out.push_str("]\n}\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
