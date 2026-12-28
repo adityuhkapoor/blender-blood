@@ -2692,10 +2692,6 @@ pub fn run_film_demo(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std
 
 priv fn resolve_film_gpu(raw: str) -> (blender_blood.render_backend.GpuBackend, bool) {
     let low = blender_blood.cli.to_ascii_lower(raw.trim())
-    if low == "metal" {
-        // Maps gracefully to Auto until Metal GPU backend merges into render_backend.blood.
-        return (blender_blood.render_backend.GpuBackend.Auto, true)
-    }
     if blender_blood.render_backend.parse_gpu_backend(low) is .Some(b) {
         return (b, true)
     }
