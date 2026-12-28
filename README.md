@@ -166,7 +166,7 @@ blender-blood -b scene.blend -P custom_script.py   # fails loudly (exit 1); opt 
 | `src/blend_write.blood` | Compact 64-bit LE `.blend` SDNA writer with packed PNG image blocks |
 | `src/fallback_ledger.blood` | Sanitized JSONL fallback/gap ledger, rotation, and `fallback-stats`/`gaps` CLI |
 | `src/render_backend.blood` | Portable thread-pool/tile scheduler, `mt-render` BVH path trace, and `gpu-info` probe |
-| `src/film.blood` | Declarative multi-shot cinematic film sequencer, keyframe tracks, `bulb_grid` marquee expansion, volumetric haze, post-FX, raw-RGBA `ffmpeg` streaming, and `film-demo` |
+| `src/film.blood` | Declarative multi-shot cinematic film sequencer, per-object filtering & hierarchical `object_tracks`, letterbox `matte`, cached PNG RGBA `overlays`, keyframe tracks, `bulb_grid` marquee expansion, volumetric haze, post-FX (including fast separable bloom), camera DoF parameters, packed texture pool helper, raw-RGBA `ffmpeg` streaming, and `film-demo` |
 | `src/cli.blood` | Subcommand handlers & side-effect-safe pre-run dispatch planner |
 | `c/sys_shim.c` | Portable C shim for `execv`/`_spawnvp`, Win32/POSIX stdin pipes, CPU count, and executable probe |
 | `c/render_mt.c` | Work-stealing `pthreads`/Win32 tile scheduler, BVH builder, and CPU path-trace kernel |

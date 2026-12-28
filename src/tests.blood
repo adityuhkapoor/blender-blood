@@ -2531,3 +2531,287 @@ test "film post_fx bw_contrast flash vignette bloom" {
     let center_p = (8u64 * 16u64 + 8u64) * 4u64
     assert fb3.pixels[0u64] < fb3.pixels[center_p]
 }
+
+test "film exclude_objects and include_objects on mesh and blend scene" {
+    let rig = blender_blood.mesh.Mesh.new("rig")
+    let lower = blender_blood.mesh.make_box(1.0, 1.0, 0.5)
+    let upper = blender_blood.mesh.make_box(0.8, 0.8, 0.4)
+    blender_blood.mesh.translate_mesh(mut upper, blender_blood.math3d.Vec3.new(0.0, 1.0, 0.0))
+    let cyc = blender_blood.mesh.make_box(10.0, 10.0, 0.2)
+    blender_blood.mesh.merge_mesh(mut rig, lower, "LowerTorso")
+    blender_blood.mesh.merge_mesh(mut rig, upper, "UpperTorso")
+    blender_blood.mesh.merge_mesh(mut rig, cyc, "Cyc")
+    assert rig.submeshes.len() == 3u64
+
+    let no_cyc = blender_blood.film.filter_mesh_submeshes(rig, Vec.new<str>(), ["Cyc"])
+    assert no_cyc.submeshes.len() == 2u64
+    assert no_cyc.submeshes[0u64].name == "LowerTorso"
+    assert no_cyc.submeshes[1u64].name == "UpperTorso"
+
+    let only_upper = blender_blood.film.filter_mesh_submeshes(rig, ["UpperTorso"], Vec.new<str>())
+    assert only_upper.submeshes.len() == 1u64
+    assert only_upper.submeshes[0u64].name == "UpperTorso"
+    assert only_upper.tri_count() == upper.tri_count()
+
+    // Verify fmt_blend.blend_scene_to_mesh_filtered preserves named submeshes & explicit include/exclude
+    let bmesh_box = blender_blood.fmt_blend.BlendMesh {
+        name: "BoxMesh",
+        positions: lower.positions,
+        indices: lower.indices,
+        corner_normals: Vec.new<blender_blood.math3d.Vec3>(),
+        corner_uvs: Vec.new<blender_blood.math3d.Vec2>(),
+        uv_layer_name: "",
+        tri_materials: Vec.new<i32>(),
+        material_names: Vec.new<str>(),
+        has_custom_normals: false,
+        custom_normal_count: 0u64,
+        raw_vert_count: 8u64,
+        raw_face_count: lower.tri_count(),
+        sharp_face_count: 0u64,
+        sharp_edge_count: 0u64,
+        nonfinite_vertices: 0u64,
+        nan_vertices: 0u64,
+        tri_sharp_face: Vec.new<bool>(),
+    }
+    let mesh_idx = Map.new<str, u64>()
+    mesh_idx.insert("BoxMesh", 0u64)
+    let obj_idx = Map.new<str, u64>()
+    obj_idx.insert("Hero", 0u64)
+    obj_idx.insert("Cyc", 1u64)
+    let bscene = blender_blood.fmt_blend.BlendScene {
+        blender_version: "4.2",
+        compression: "none",
+        objects: [
+            blender_blood.fmt_blend.BlendObject {
+                name: "Hero", obj_type: 1i32, parent_name: "", mesh_name: "BoxMesh",
+                loc: blender_blood.math3d.VEC3_ZERO, rot: blender_blood.math3d.VEC3_ZERO,
+                quat: blender_blood.math3d.QUAT_IDENTITY, rot_mode: 1i32,
+                scale: blender_blood.math3d.VEC3_ONE,
+                local_mat: blender_blood.math3d.Mat4.identity(), world_mat: blender_blood.math3d.Mat4.identity(),
+                hide_render: false, material_slots: Vec.new<str>(), props: Map.new<str, str>(),
+            },
+            blender_blood.fmt_blend.BlendObject {
+                name: "Cyc", obj_type: 1i32, parent_name: "", mesh_name: "BoxMesh",
+                loc: blender_blood.math3d.VEC3_ZERO, rot: blender_blood.math3d.VEC3_ZERO,
+                quat: blender_blood.math3d.QUAT_IDENTITY, rot_mode: 1i32,
+                scale: blender_blood.math3d.VEC3_ONE,
+                local_mat: blender_blood.math3d.Mat4.identity(), world_mat: blender_blood.math3d.Mat4.identity(),
+                hide_render: false, material_slots: Vec.new<str>(), props: Map.new<str, str>(),
+            },
+        ],
+        meshes: [bmesh_box],
+        materials: Vec.new<blender_blood.fmt_blend.BlendMaterial>(),
+        images: Vec.new<blender_blood.fmt_blend.BlendImage>(),
+        cameras: Vec.new<blender_blood.fmt_blend.BlendCamera>(),
+        lights: Vec.new<blender_blood.fmt_blend.BlendLight>(),
+        mesh_index: mesh_idx,
+        material_index: Map.new<str, u64>(),
+        image_index: Map.new<str, u64>(),
+        object_index: obj_idx,
+    }
+    let (m_exc, _) = blender_blood.fmt_blend.blend_scene_to_mesh_filtered(bscene, false, false, Vec.new<str>(), ["Cyc"])
+    assert m_exc.submeshes.len() == 1u64 && m_exc.submeshes[0u64].name == "Hero"
+    let (m_inc, _) = blender_blood.fmt_blend.blend_scene_to_mesh_filtered(bscene, false, false, ["Cyc"], Vec.new<str>())
+    assert m_inc.submeshes.len() == 1u64 && m_inc.submeshes[0u64].name == "Cyc"
+}
+
+test "film hierarchical object_tracks pivot rotation and json parsing" {
+    let rig = blender_blood.mesh.Mesh.new("seg_rig")
+    let lower = blender_blood.mesh.make_box(0.5, 1.0, 0.5)
+    blender_blood.mesh.translate_mesh(mut lower, blender_blood.math3d.Vec3.new(0.0, 0.5, 0.0))
+    let upper = blender_blood.mesh.make_box(0.5, 1.0, 0.5)
+    blender_blood.mesh.translate_mesh(mut upper, blender_blood.math3d.Vec3.new(0.0, 1.5, 0.0))
+    blender_blood.mesh.recompute_normals(mut lower)
+    blender_blood.mesh.recompute_normals(mut upper)
+    blender_blood.mesh.merge_mesh(mut rig, lower, "LowerTorso")
+    blender_blood.mesh.merge_mesh(mut rig, upper, "UpperTorso")
+
+    let orig_upper_max_y = -100.0
+    let sm_u = rig.submeshes[1u64]
+    let t = sm_u.tri_start
+    while t < sm_u.tri_start + sm_u.tri_count {
+        let vi = rig.indices[t * 3u64].to_u64()
+        if rig.positions[vi].y > orig_upper_max_y { orig_upper_max_y = rig.positions[vi].y }
+        t = t + 1u64
+    }
+    assert std.f64.abs(orig_upper_max_y - 2.0) < 0.05
+
+    // Rotate LowerTorso 90 deg around Z at pivot (0,0,0) -> +Y becomes -X!
+    // Child UpperTorso inherits parent transform so it also swings sideways to x ~= -1.5, y ~= 0.
+    let tracks: Vec<blender_blood.film.ObjectTrack> = [
+        blender_blood.film.ObjectTrack {
+            object: "LowerTorso",
+            parent: "",
+            has_pivot: true,
+            pivot: blender_blood.math3d.VEC3_ZERO,
+            pos: blender_blood.math3d.VEC3_ZERO,
+            has_pos: false,
+            pos_keys: Vec.new<blender_blood.film.Vec3Key>(),
+            rot_deg: blender_blood.math3d.Vec3.new(0.0, 0.0, 90.0),
+            has_rot: true,
+            rot_keys: Vec.new<blender_blood.film.Vec3Key>(),
+        },
+        blender_blood.film.ObjectTrack {
+            object: "UpperTorso",
+            parent: "LowerTorso",
+            has_pivot: false, // auto bbox center
+            pivot: blender_blood.math3d.VEC3_ZERO,
+            pos: blender_blood.math3d.VEC3_ZERO,
+            has_pos: false,
+            pos_keys: Vec.new<blender_blood.film.Vec3Key>(),
+            rot_deg: blender_blood.math3d.VEC3_ZERO,
+            has_rot: false,
+            rot_keys: Vec.new<blender_blood.film.Vec3Key>(),
+        },
+    ]
+    blender_blood.film.apply_object_tracks(mut rig, tracks, 0.0)
+
+    let sum_x: f64 = 0.0
+    let sum_y: f64 = 0.0
+    let cnt: f64 = 0.0
+    let tu = sm_u.tri_start
+    while tu < sm_u.tri_start + sm_u.tri_count {
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let p = rig.positions[rig.indices[tu * 3u64 + k].to_u64()]
+            sum_x = sum_x + p.x
+            sum_y = sum_y + p.y
+            cnt = cnt + 1.0
+            k = k + 1u64
+        }
+        tu = tu + 1u64
+    }
+    let avg_x = sum_x / cnt
+    let avg_y = sum_y / cnt
+    assert std.f64.abs(avg_x + 1.5) < 0.05
+    assert std.f64.abs(avg_y) < 0.05
+}
+
+test "film matte, overlay alpha compositing, dof, spot_angle_deg, and texture pool" {
+    let fb = blender_blood.render.Framebuffer.new(20u32, 20u32)
+    let i: u64 = 0u64
+    while i < 400u64 {
+        let p = i * 4u64
+        fb.pixels[p] = 100u8; fb.pixels[p + 1u64] = 100u8; fb.pixels[p + 2u64] = 100u8; fb.pixels[p + 3u64] = 255u8
+        i = i + 1u64
+    }
+    let matte = blender_blood.film.FilmMatte { enabled: true, top_px: 4u32, bottom_px: 3u32, color: [10u8, 20u8, 30u8] }
+    blender_blood.film.apply_matte(mut fb, matte)
+    assert fb.pixels[0u64] == 10u8 && fb.pixels[1u64] == 20u8 && fb.pixels[2u64] == 30u8
+    let mid_p = (10u64 * 20u64 + 10u64) * 4u64
+    assert fb.pixels[mid_p] == 100u8
+    let bot_p = (19u64 * 20u64 + 10u64) * 4u64
+    assert fb.pixels[bot_p] == 10u8 && fb.pixels[bot_p + 2u64] == 30u8
+
+    // Straight RGBA overlay at 0.5 alpha over (100,100,100) with (200,0,0,255) -> (150,50,50)
+    let ov = blender_blood.png_decode.RgbaImage.solid(4u32, 4u32, 200u8, 0u8, 0u8, 255u8)
+    blender_blood.film.composite_overlay_rgba(mut fb, ov, 8i64, 8i64, 0.5, false)
+    let ov_p = (9u64 * 20u64 + 9u64) * 4u64
+    assert fb.pixels[ov_p] >= 149u8 && fb.pixels[ov_p] <= 151u8
+    assert fb.pixels[ov_p + 1u64] >= 49u8 && fb.pixels[ov_p + 1u64] <= 51u8
+    // Clipped off-screen overlay does not panic or modify visible pixels
+    blender_blood.film.composite_overlay_rgba(mut fb, ov, 19i64, 19i64, 1.0, false)
+    assert fb.pixels[(19u64 * 20u64 + 19u64) * 4u64] == 200u8
+
+    // Packed texture pool layout [byte_offset, width, height, flags]
+    let t0 = blender_blood.png_decode.RgbaImage.solid(2u32, 2u32, 255u8, 0u8, 0u8, 255u8)
+    let t1 = blender_blood.png_decode.RgbaImage.empty()
+    let t2 = blender_blood.png_decode.RgbaImage.solid(3u32, 1u32, 0u8, 255u8, 0u8, 255u8)
+    let (pool_bytes, pool_meta) = blender_blood.film.pack_film_texture_pool([t0, t1, t2])
+    assert pool_bytes.len() == 28u64
+    assert pool_meta.len() == 12u64
+    assert pool_meta[0u64] == 0u32 && pool_meta[1u64] == 2u32 && pool_meta[2u64] == 2u32 && pool_meta[3u64] == 0u32
+    assert pool_meta[4u64] == 0u32 && pool_meta[5u64] == 0u32 && pool_meta[6u64] == 0u32 && pool_meta[7u64] == 0u32
+    assert pool_meta[8u64] == 16u32 && pool_meta[9u64] == 3u32 && pool_meta[10u64] == 1u32 && pool_meta[11u64] == 0u32
+
+    // JSON parse test for object_tracks, per-shot matte override, overlays with keyframed alpha/y, DoF, spot_angle_deg
+    let json = "{
+      \"name\": \"RigOverlayTest\",
+      \"fps\": 30,
+      \"width\": 160,
+      \"height\": 120,
+      \"matte\": { \"top_px\": 16, \"bottom_px\": 16, \"color\": [0.04, 0.04, 0.04] },
+      \"overlays\": [
+        { \"path\": \"cap.png\", \"start_frame\": 2, \"end_frame\": 10, \"alpha\": [{\"frame\": 2, \"value\": 0}, {\"frame\": 6, \"value\": 1, \"interp\": \"ease\"}], \"y\": [{\"frame\": 2, \"value\": 12}, {\"frame\": 6, \"value\": 0, \"interp\": \"ease\"}] }
+      ],
+      \"assets\": [
+        { \"name\": \"char\", \"kind\": \"box\", \"exclude_objects\": [\"Cyc\"], \"include_objects\": [\"LowerTorso\", \"UpperTorso\"] }
+      ],
+      \"instances\": [
+        {
+          \"name\": \"hero\",
+          \"asset\": \"char\",
+          \"object_tracks\": [
+            { \"object\": \"LowerTorso\", \"pivot\": [0, 0, 2.0], \"rot_deg\": [[0, 0, 0, 0], [10, 0, 45, 0]] },
+            { \"object\": \"UpperTorso\", \"parent\": \"LowerTorso\", \"rot_deg\": [0, 15, 0] }
+          ]
+        }
+      ],
+      \"lights\": [
+        { \"name\": \"spot1\", \"type\": \"spot\", \"pos\": [1, 3, 2], \"spot_angle_deg\": 28.0, \"spot_softness\": 0.45 }
+      ],
+      \"shots\": [
+        {
+          \"id\": \"act1\",
+          \"start_frame\": 0,
+          \"end_frame\": 10,
+          \"camera\": { \"eye\": [0, 0, 5], \"target\": [0, 0, 0], \"aperture\": 0.12, \"focus_dist\": 0.0 }
+        },
+        {
+          \"id\": \"act2\",
+          \"start_frame\": 10,
+          \"end_frame\": 20,
+          \"matte\": { \"top_px\": 0, \"bottom_px\": 0 },
+          \"camera\": { \"eye\": [0, 0, 5], \"target\": [0, 0, 0], \"aperture\": 0.08, \"focus_dist\": 3.5 }
+        }
+      ]
+    }"
+    let spec = try {
+        blender_blood.film.parse_film_json(json)?
+    } catch {
+        std.Malformed { .. } => { assert false; return }
+    }
+    assert spec.matte.enabled && spec.matte.top_px == 16u32 && spec.matte.bottom_px == 16u32
+    assert spec.overlays.len() == 1u64
+    assert spec.overlays[0u64].alpha_keys.len() == 2u64
+    assert spec.overlays[0u64].y_keys.len() == 2u64
+    assert spec.assets[0u64].exclude_objects.len() == 1u64 && spec.assets[0u64].exclude_objects[0u64] == "Cyc"
+    assert spec.assets[0u64].include_objects.len() == 2u64
+    assert spec.instances[0u64].object_tracks.len() == 2u64
+    assert spec.instances[0u64].object_tracks[0u64].rot_keys.len() == 2u64
+    assert spec.instances[0u64].object_tracks[1u64].parent == "LowerTorso"
+    assert std.f64.abs(spec.lights[0u64].cone_deg - 28.0) < 1.0e-5
+    assert std.f64.abs(spec.lights[0u64].spot_softness - 0.45) < 1.0e-5
+    let (ap1, fd1) = blender_blood.film.evaluate_shot_dof(spec.shots[0u64], 0.0, spec.shots[0u64].camera.eye, spec.shots[0u64].camera.target)
+    assert std.f64.abs(ap1 - 0.12) < 1.0e-5 && std.f64.abs(fd1 - 5.0) < 1.0e-5
+    let (ap2, fd2) = blender_blood.film.evaluate_shot_dof(spec.shots[1u64], 0.0, spec.shots[1u64].camera.eye, spec.shots[1u64].camera.target)
+    assert std.f64.abs(ap2 - 0.08) < 1.0e-5 && std.f64.abs(fd2 - 3.5) < 1.0e-5
+    assert spec.shots[1u64].has_matte && !spec.shots[1u64].matte.enabled
+}
+
+test "film fast separable bloom downsampled halo" {
+    let fb = blender_blood.render.Framebuffer.new(64u32, 64u32)
+    let i: u64 = 0u64
+    while i < 64u64 * 64u64 {
+        let p = i * 4u64
+        fb.pixels[p] = 10u8; fb.pixels[p + 1u64] = 10u8; fb.pixels[p + 2u64] = 10u8; fb.pixels[p + 3u64] = 255u8
+        i = i + 1u64
+    }
+    // Bright square in the center
+    let y: u64 = 28u64
+    while y < 36u64 {
+        let x: u64 = 28u64
+        while x < 36u64 {
+            let p = (y * 64u64 + x) * 4u64
+            fb.pixels[p] = 255u8; fb.pixels[p + 1u64] = 255u8; fb.pixels[p + 2u64] = 255u8
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    let fx = blender_blood.film.PostFx.default()
+    fx.bloom_strength = 0.8
+    fx.bloom_threshold = 0.6
+    blender_blood.film.apply_post_fx(mut fb, fx, 0u64, 10u64)
+    let halo_p = (24u64 * 64u64 + 32u64) * 4u64
+    assert fb.pixels[halo_p] > 10u8
+}

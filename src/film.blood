@@ -254,10 +254,25 @@ pub struct FilmAsset {
     pub roughness: f64,
     pub emissive: [f64; 3],
     pub inline_scene_json: Vec<u8>,
+    pub include_objects: Vec<str>,
+    pub exclude_objects: Vec<str>,
 }
 
 pub struct BoneTrack {
     pub bone: str,
+    pub pos: blender_blood.math3d.Vec3,
+    pub has_pos: bool,
+    pub pos_keys: Vec<Vec3Key>,
+    pub rot_deg: blender_blood.math3d.Vec3,
+    pub has_rot: bool,
+    pub rot_keys: Vec<Vec3Key>,
+}
+
+pub struct ObjectTrack {
+    pub object: str,
+    pub parent: str,
+    pub has_pivot: bool,
+    pub pivot: blender_blood.math3d.Vec3,
     pub pos: blender_blood.math3d.Vec3,
     pub has_pos: bool,
     pub pos_keys: Vec<Vec3Key>,
@@ -285,6 +300,9 @@ pub struct FilmInstance {
     pub has_anim_frame: bool,
     pub anim_frame: f64,
     pub bone_tracks: Vec<BoneTrack>,
+    pub include_objects: Vec<str>,
+    pub exclude_objects: Vec<str>,
+    pub object_tracks: Vec<ObjectTrack>,
 }
 
 pub struct FilmLight {
@@ -329,6 +347,41 @@ pub struct FilmCamera {
     pub shake: f64,
     pub shake_keys: Vec<FloatKey>,
     pub shake_freq: f64,
+    pub aperture: f64,
+    pub aperture_keys: Vec<FloatKey>,
+    pub focus_dist: f64,
+    pub focus_dist_keys: Vec<FloatKey>,
+}
+
+@derive(Copy, Show)
+pub struct FilmMatte {
+    pub enabled: bool,
+    pub top_px: u32,
+    pub bottom_px: u32,
+    pub color: [u8; 3],
+}
+
+pub fn FilmMatte.none() -> FilmMatte {
+    FilmMatte {
+        enabled: false,
+        top_px: 0u32,
+        bottom_px: 0u32,
+        color: [0u8, 0u8, 0u8],
+    }
+}
+
+pub struct FilmOverlay {
+    pub path: str,
+    pub start_frame: u64,
+    pub end_frame: u64, // exclusive when has_end is true
+    pub has_end: bool,
+    pub alpha: f64,
+    pub alpha_keys: Vec<FloatKey>,
+    pub x: f64,
+    pub x_keys: Vec<FloatKey>,
+    pub y: f64,
+    pub y_keys: Vec<FloatKey>,
+    pub premultiplied: bool,
 }
 
 pub struct PostFx {
@@ -375,6 +428,9 @@ pub struct FilmShot {
     pub has_active_lights: bool,
     pub active_lights: Vec<str>,
     pub post_fx: PostFx,
+    pub has_matte: bool,
+    pub matte: FilmMatte,
+    pub overlays: Vec<FilmOverlay>,
 }
 
 pub struct FilmSpec {
@@ -396,6 +452,8 @@ pub struct FilmSpec {
     pub floor_reflect: f64,
     pub bg_top: [u8; 3],
     pub bg_bot: [u8; 3],
+    pub matte: FilmMatte,
+    pub overlays: Vec<FilmOverlay>,
     pub assets: Vec<FilmAsset>,
     pub instances: Vec<FilmInstance>,
     pub lights: Vec<FilmLight>,
@@ -760,10 +818,8 @@ priv fn read_rgb_u8_field(cur: std.json.Cursor, key: str, fallback: [u8; 3]) -> 
     fallback
 }
 
-priv fn read_float_keys(cur: std.json.Cursor, key: str, fps: u32) -> Vec<FloatKey> {
+priv fn read_float_keys_from_cursor(kc_in: std.json.Cursor, fps: u32) -> Vec<FloatKey> {
     let out = Vec.new<FloatKey>()
-    let f_opt: Option<std.json.Cursor> = try { cur.opt_field(key)? } catch { std.json.Bad { .. } => Option.None }
-    let .Some(kc_in) = f_opt else { return out }
     let kc = kc_in
     while true {
         let elem = try { kc.next_elem()? } catch { std.json.Bad { .. } => break }
@@ -803,10 +859,32 @@ priv fn read_float_keys(cur: std.json.Cursor, key: str, fps: u32) -> Vec<FloatKe
     out
 }
 
-priv fn read_vec3_keys(cur: std.json.Cursor, key: str, fps: u32) -> Vec<Vec3Key> {
-    let out = Vec.new<Vec3Key>()
+priv fn read_float_keys(cur: std.json.Cursor, key: str, fps: u32) -> Vec<FloatKey> {
     let f_opt: Option<std.json.Cursor> = try { cur.opt_field(key)? } catch { std.json.Bad { .. } => Option.None }
-    let .Some(kc_in) = f_opt else { return out }
+    let .Some(kc_in) = f_opt else { return Vec.new<FloatKey>() }
+    read_float_keys_from_cursor(kc_in, fps)
+}
+
+priv fn read_f64_or_keys(cur: std.json.Cursor, static_key: str, keys_key: str, fps: u32, fallback: f64) -> (f64, Vec<FloatKey>) {
+    let keys = read_float_keys(cur, keys_key, fps)
+    let val = fallback
+    let f_opt: Option<std.json.Cursor> = try { cur.opt_field(static_key)? } catch { std.json.Bad { .. } => Option.None }
+    if f_opt is .Some(fc) {
+        let num_opt: Option<f64> = try { Option.Some(fc.as_f64()?) } catch { std.json.Bad { .. } => Option.None }
+        if num_opt is .Some(nv) {
+            val = nv
+        } else {
+            let parsed = read_float_keys_from_cursor(fc, fps)
+            if !parsed.is_empty() && keys.is_empty() {
+                keys = parsed
+            }
+        }
+    }
+    (val, keys)
+}
+
+priv fn read_vec3_keys_from_cursor(kc_in: std.json.Cursor, fps: u32) -> Vec<Vec3Key> {
+    let out = Vec.new<Vec3Key>()
     let kc = kc_in
     while true {
         let elem = try { kc.next_elem()? } catch { std.json.Bad { .. } => break }
@@ -847,6 +925,92 @@ priv fn read_vec3_keys(cur: std.json.Cursor, key: str, fps: u32) -> Vec<Vec3Key>
         }
     }
     sort_vec3_keys(mut out)
+    out
+}
+
+priv fn read_vec3_keys(cur: std.json.Cursor, key: str, fps: u32) -> Vec<Vec3Key> {
+    let f_opt: Option<std.json.Cursor> = try { cur.opt_field(key)? } catch { std.json.Bad { .. } => Option.None }
+    let .Some(kc_in) = f_opt else { return Vec.new<Vec3Key>() }
+    read_vec3_keys_from_cursor(kc_in, fps)
+}
+
+priv fn read_vec3_or_keys(
+    cur: std.json.Cursor,
+    static_key: str,
+    keys_key: str,
+    fps: u32,
+    fallback: blender_blood.math3d.Vec3,
+) -> (bool, blender_blood.math3d.Vec3, Vec<Vec3Key>) {
+    let keys = read_vec3_keys(cur, keys_key, fps)
+    let has_static = false
+    let val = fallback
+    let f_opt: Option<std.json.Cursor> = try { cur.opt_field(static_key)? } catch { std.json.Bad { .. } => Option.None }
+    if f_opt is .Some(fc_in) {
+        let fc = fc_in
+        let vals = read_f64_vec(mut fc)
+        if vals.len() >= 3u64 {
+            has_static = true
+            val = blender_blood.math3d.Vec3.new(vals[0u64], vals[1u64], vals[2u64])
+        } else {
+            let parsed = read_vec3_keys_from_cursor(fc_in, fps)
+            if !parsed.is_empty() && keys.is_empty() {
+                keys = parsed
+            }
+        }
+    }
+    (has_static, val, keys)
+}
+
+priv fn read_matte_field(cur: std.json.Cursor, key: str) -> (bool, FilmMatte) {
+    let f_opt: Option<std.json.Cursor> = try { cur.opt_field(key)? } catch { std.json.Bad { .. } => Option.None }
+    let .Some(mc) = f_opt else { return (false, FilmMatte.none()) }
+    // Allow "matte": false or "matte": null to explicitly disable film-level matte on a shot
+    let b_opt: Option<bool> = try { Option.Some(mc.as_bool()?) } catch { std.json.Bad { .. } => Option.None }
+    if b_opt is .Some(bv) && !bv {
+        return (true, FilmMatte.none())
+    }
+    let top_i = opt_i64_field(mc, "top_px", 0i64)
+    let bot_i = opt_i64_field(mc, "bottom_px", 0i64)
+    let top_px: u32 = if top_i > 0i64 { top_i.to_u32() } else { 0u32 }
+    let bottom_px: u32 = if bot_i > 0i64 { bot_i.to_u32() } else { 0u32 }
+    let color = read_rgb_u8_field(mc, "color", [8u8, 8u8, 8u8])
+    let en = opt_bool_field(mc, "enabled", top_px > 0u32 || bottom_px > 0u32)
+    (true, FilmMatte { enabled: en && (top_px > 0u32 || bottom_px > 0u32), top_px, bottom_px, color })
+}
+
+priv fn read_overlays_field(cur: std.json.Cursor, key: str, fps: u32) -> Vec<FilmOverlay> {
+    let out = Vec.new<FilmOverlay>()
+    let f_opt: Option<std.json.Cursor> = try { cur.opt_field(key)? } catch { std.json.Bad { .. } => Option.None }
+    let .Some(oc_in) = f_opt else { return out }
+    let oc = oc_in
+    while true {
+        let elem = try { oc.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(oo) = elem else { break }
+        let path = opt_str_field(oo, "path", "")
+        if path.is_empty() { continue }
+        let sf_opt: Option<f64> = try { oo.opt_f64("start_frame")? } catch { std.json.Bad { .. } => Option.None }
+        let ef_opt: Option<f64> = try { oo.opt_f64("end_frame")? } catch { std.json.Bad { .. } => Option.None }
+        let start_frame: u64 = if sf_opt is .Some(sf) && sf >= 0.0 { std.f64.floor(sf + 0.5).to_u64() } else { 0u64 }
+        let has_end = ef_opt.is_some()
+        let end_frame: u64 = if ef_opt is .Some(ef) && ef >= 0.0 { std.f64.floor(ef + 0.5).to_u64() } else { 0u64 }
+        let (alpha, alpha_keys) = read_f64_or_keys(oo, "alpha", "alpha_keys", fps, 1.0)
+        let (x, x_keys) = read_f64_or_keys(oo, "x", "x_keys", fps, 0.0)
+        let (y, y_keys) = read_f64_or_keys(oo, "y", "y_keys", fps, 0.0)
+        let premultiplied = opt_bool_field(oo, "premultiplied", false)
+        out.push(FilmOverlay {
+            path,
+            start_frame,
+            end_frame,
+            has_end,
+            alpha,
+            alpha_keys,
+            x,
+            x_keys,
+            y,
+            y_keys,
+            premultiplied,
+        })
+    }
     out
 }
 
@@ -1114,6 +1278,8 @@ pub fn parse_film_json(data: [u8]) -> FilmSpec fails { std.Malformed } {
     let floor_reflect = opt_f64_field(root, "floor_reflect", 0.25)
     let bg_top = read_rgb_u8_field(root, "bg_top", [22u8, 28u8, 40u8])
     let bg_bot = read_rgb_u8_field(root, "bg_bot", [8u8, 11u8, 18u8])
+    let (_, film_matte) = read_matte_field(root, "matte")
+    let film_overlays = read_overlays_field(root, "overlays", fps)
 
     // Assets
     let assets = Vec.new<FilmAsset>()
@@ -1135,6 +1301,8 @@ pub fn parse_film_json(data: [u8]) -> FilmSpec fails { std.Malformed } {
             let argh = opt_f64_field(ao, "roughness", 0.42)
             let aem_v = read_vec3_field(ao, "emissive", blender_blood.math3d.VEC3_ZERO)
             let islice = if ai < inline_scenes.len() { clone_u8_vec(inline_scenes[ai]) } else { Vec.new<u8>() }
+            let (_, inc_objs) = read_str_list_field(ao, "include_objects")
+            let (_, exc_objs) = read_str_list_field(ao, "exclude_objects")
             assets.push(FilmAsset {
                 name: aname,
                 path: apath,
@@ -1147,6 +1315,8 @@ pub fn parse_film_json(data: [u8]) -> FilmSpec fails { std.Malformed } {
                 roughness: argh,
                 emissive: [aem_v.x, aem_v.y, aem_v.z],
                 inline_scene_json: islice,
+                include_objects: inc_objs,
+                exclude_objects: exc_objs,
             })
             ai = ai + 1u64
         }
@@ -1201,6 +1371,36 @@ pub fn parse_film_json(data: [u8]) -> FilmSpec fails { std.Malformed } {
                 }
             }
 
+            let (_, inst_inc) = read_str_list_field(io, "include_objects")
+            let (_, inst_exc) = read_str_list_field(io, "exclude_objects")
+            let otracks = Vec.new<ObjectTrack>()
+            let ot_opt: Option<std.json.Cursor> = try { io.opt_field("object_tracks")? } catch { std.json.Bad { .. } => Option.None }
+            if ot_opt is .Some(otc_in) {
+                let otc = otc_in
+                while true {
+                    let oe = try { otc.next_elem()? } catch { std.json.Bad { .. } => break }
+                    let .Some(oo) = oe else { break }
+                    let oname = opt_str_field(oo, "object", "")
+                    if oname.is_empty() { continue }
+                    let oparent = opt_str_field(oo, "parent", "")
+                    let pv_opt: Option<std.json.Cursor> = try { oo.opt_field("pivot")? } catch { std.json.Bad { .. } => Option.None }
+                    let (has_p, pv_pos, pv_pkeys) = read_vec3_or_keys(oo, "pos", "pos_keys", fps, blender_blood.math3d.VEC3_ZERO)
+                    let (has_r, pv_rot, pv_rkeys) = read_vec3_or_keys(oo, "rot_deg", "rot_keys", fps, blender_blood.math3d.VEC3_ZERO)
+                    otracks.push(ObjectTrack {
+                        object: oname,
+                        parent: oparent,
+                        has_pivot: pv_opt.is_some(),
+                        pivot: read_vec3_field(oo, "pivot", blender_blood.math3d.VEC3_ZERO),
+                        pos: pv_pos,
+                        has_pos: has_p,
+                        pos_keys: pv_pkeys,
+                        rot_deg: pv_rot,
+                        has_rot: has_r,
+                        rot_keys: pv_rkeys,
+                    })
+                }
+            }
+
             instances.push(FilmInstance {
                 name: iname,
                 asset: iasset,
@@ -1220,6 +1420,9 @@ pub fn parse_film_json(data: [u8]) -> FilmSpec fails { std.Malformed } {
                 has_anim_frame: af_opt.is_some(),
                 anim_frame: af_opt ?? 0.0,
                 bone_tracks: btracks,
+                include_objects: inst_inc,
+                exclude_objects: inst_exc,
+                object_tracks: otracks,
             })
             ii = ii + 1u64
         }
@@ -1252,7 +1455,7 @@ pub fn parse_film_json(data: [u8]) -> FilmSpec fails { std.Malformed } {
                 width: opt_f64_field(lo, "width", 2.0),
                 height: opt_f64_field(lo, "height", 2.0),
                 radius: opt_f64_field(lo, "radius", 0.15),
-                cone_deg: opt_f64_field(lo, "cone_deg", 40.0),
+                cone_deg: opt_f64_field(lo, "spot_angle_deg", opt_f64_field(lo, "cone_deg", 40.0)),
                 spot_softness: opt_f64_field(lo, "spot_softness", 0.25),
                 haze: opt_f64_field(lo, "haze", 0.0),
                 rows: if rows_i < 1i64 { 1u32 } else { rows_i.to_u32() },
@@ -1310,6 +1513,8 @@ pub fn parse_film_json(data: [u8]) -> FilmSpec fails { std.Malformed } {
             let fov_val = opt_f64_field(cam_cur, "fov_deg", 38.0)
             let fov_keys = read_float_keys(cam_cur, "fov_keys", fps)
             let use_lens = lens_opt.is_some() || !lens_keys.is_empty()
+            let (aperture, aperture_keys) = read_f64_or_keys(cam_cur, "aperture", "aperture_keys", fps, 0.0)
+            let (focus_dist, focus_dist_keys) = read_f64_or_keys(cam_cur, "focus_dist", "focus_dist_keys", fps, 0.0)
             let cam = FilmCamera {
                 eye: read_vec3_field(cam_cur, "eye", blender_blood.math3d.Vec3.new(0.0, 2.0, 6.0)),
                 eye_keys: read_vec3_keys(cam_cur, "eye_keys", fps),
@@ -1325,10 +1530,16 @@ pub fn parse_film_json(data: [u8]) -> FilmSpec fails { std.Malformed } {
                 shake: opt_f64_field(cam_cur, "shake", 0.0),
                 shake_keys: read_float_keys(cam_cur, "shake_keys", fps),
                 shake_freq: opt_f64_field(cam_cur, "shake_freq", 12.0),
+                aperture,
+                aperture_keys,
+                focus_dist,
+                focus_dist_keys,
             }
 
             let (has_ai, active_inst) = read_str_list_field(so, "active_instances")
             let (has_al, active_lgt) = read_str_list_field(so, "active_lights")
+            let (has_shot_matte, shot_matte) = read_matte_field(so, "matte")
+            let shot_overlays = read_overlays_field(so, "overlays", fps)
 
             let fx = PostFx.default()
             let fx_opt: Option<std.json.Cursor> = try { so.opt_field("post_fx")? } catch { std.json.Bad { .. } => Option.None }
@@ -1364,6 +1575,9 @@ pub fn parse_film_json(data: [u8]) -> FilmSpec fails { std.Malformed } {
                 has_active_lights: has_al,
                 active_lights: active_lgt,
                 post_fx: fx,
+                has_matte: has_shot_matte,
+                matte: shot_matte,
+                overlays: shot_overlays,
             })
             si = si + 1u64
         }
@@ -1392,6 +1606,8 @@ pub fn parse_film_json(data: [u8]) -> FilmSpec fails { std.Malformed } {
         floor_reflect,
         bg_top,
         bg_bot,
+        matte: film_matte,
+        overlays: film_overlays,
         assets,
         instances,
         lights,
@@ -1490,6 +1706,51 @@ pub fn evaluate_shot_camera(shot: FilmShot, local_frame: f64, fps: u32, spec: Fi
         bg_top: spec.bg_top,
         bg_bot: spec.bg_bot,
     }
+}
+
+// Evaluates depth-of-field parameters (aperture, focus_dist) for a shot at local_frame.
+// When focus_dist <= 0.0, automatically computes the distance from eye to target.
+pub fn evaluate_shot_dof(
+    shot: FilmShot,
+    local_frame: f64,
+    eye: blender_blood.math3d.Vec3,
+    target: blender_blood.math3d.Vec3,
+) -> (f64, f64) {
+    let c = shot.camera
+    let ap = std.f64.max(sample_float_keys(c.aperture_keys, local_frame, c.aperture), 0.0)
+    let fd_raw = sample_float_keys(c.focus_dist_keys, local_frame, c.focus_dist)
+    let fd = if fd_raw > 1.0e-5 { fd_raw } else { std.f64.max(target.sub(eye).length(), 0.01) }
+    (ap, fd)
+}
+
+// Packs a list of RGBA8 images into Worker A's flat texture pool layout:
+// returns (rgba_bytes, tex_meta) where each texture has 4 u32 words:
+// [byte_offset, width, height, flags] (flags = 0 for straight RGBA8).
+pub fn pack_film_texture_pool(textures: Vec<blender_blood.png_decode.RgbaImage>) -> (Vec<u8>, Vec<u32>) {
+    let total_bytes: u64 = 0u64
+    for img in textures {
+        total_bytes = total_bytes + img.pixels.len()
+    }
+    let tex_bytes = Vec.with_capacity<u8>(total_bytes)
+    let tex_meta = Vec.with_capacity<u32>(textures.len() * 4u64)
+    for img in textures {
+        if img.width == 0u32 || img.height == 0u32 || img.pixels.is_empty() {
+            tex_meta.push(0u32)
+            tex_meta.push(0u32)
+            tex_meta.push(0u32)
+            tex_meta.push(0u32)
+            continue
+        }
+        let off = tex_bytes.len().to_u32()
+        tex_meta.push(off)
+        tex_meta.push(img.width)
+        tex_meta.push(img.height)
+        tex_meta.push(0u32)
+        for b in img.pixels {
+            tex_bytes.push(b)
+        }
+    }
+    (tex_bytes, tex_meta)
 }
 
 // ---------------------------------------------------------------------------
@@ -1844,6 +2105,287 @@ priv fn decode_ext_textures(exts: Vec<blender_blood.fmt_gltf.GlbMaterialExt>) ->
     (textures, map_idx)
 }
 
+// ---------------------------------------------------------------------------
+// Per-Object Submesh Filtering & Hierarchical `object_tracks` Evaluation
+// ---------------------------------------------------------------------------
+
+pub fn filter_mesh_submeshes(
+    src: blender_blood.mesh.Mesh,
+    include_objects: Vec<str>,
+    exclude_objects: Vec<str>,
+) -> blender_blood.mesh.Mesh {
+    let use_inc = !include_objects.is_empty()
+    let use_exc = !exclude_objects.is_empty()
+    if (!use_inc && !use_exc) || src.submeshes.is_empty() {
+        return clone_mesh_copy(src)
+    }
+
+    let out = blender_blood.mesh.Mesh.new(src.source_format.clone())
+    for mat in src.materials { out.materials.push(mat.clone_mat()) }
+    for b in src.bones {
+        out.bones.push(blender_blood.mesh.Bone {
+            name: b.name.clone(),
+            parent: b.parent,
+            translation: b.translation,
+            has_inverse_bind: b.has_inverse_bind,
+        })
+    }
+    for an in src.animations {
+        out.animations.push(blender_blood.mesh.AnimationClip {
+            name: an.name.clone(),
+            channel_count: an.channel_count,
+            duration_sec: an.duration_sec,
+        })
+    }
+
+    let vcount = src.positions.len()
+    let has_n = src.normals.len() == vcount
+    let has_uv = src.uvs.len() == vcount
+    let remap = Vec.filled<i64>(vcount, -1i64)
+    let total_tris = src.indices.len() / 3u64
+
+    for sm in src.submeshes {
+        if use_inc && !name_in_list(include_objects, sm.name) { continue }
+        if use_exc && name_in_list(exclude_objects, sm.name) { continue }
+        let t_start = sm.tri_start
+        let t_end = t_start + sm.tri_count
+        if t_end > total_tris { t_end = total_tris }
+        if t_end <= t_start { continue }
+
+        let out_tri_start = out.tri_count()
+        let t = t_start
+        while t < t_end {
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let old_vi = src.indices[t * 3u64 + k].to_u64()
+                if old_vi < vcount {
+                    let mapped = remap[old_vi]
+                    if mapped < 0i64 {
+                        mapped = out.positions.len().to_i64()
+                        remap[old_vi] = mapped
+                        out.positions.push(src.positions[old_vi])
+                        if has_n { out.normals.push(src.normals[old_vi]) }
+                        if has_uv { out.uvs.push(src.uvs[old_vi]) }
+                    }
+                    out.indices.push(mapped.to_u32())
+                }
+                k = k + 1u64
+            }
+            let tm = if t < src.tri_materials.len() { src.tri_materials[t] } else { 0i32 }
+            out.tri_materials.push(tm)
+            t = t + 1u64
+        }
+        out.submeshes.push(blender_blood.mesh.SubMesh {
+            name: sm.name.clone(),
+            material_idx: sm.material_idx,
+            tri_start: out_tri_start,
+            tri_count: t_end - t_start,
+        })
+    }
+    out
+}
+
+priv fn compute_submesh_group_center(m: blender_blood.mesh.Mesh, obj_name: str) -> blender_blood.math3d.Vec3 {
+    let bb = blender_blood.math3d.Aabb.empty()
+    let total_tris = m.indices.len() / 3u64
+    let vcount = m.positions.len()
+    for sm in m.submeshes {
+        if sm.name != obj_name { continue }
+        let t_end = sm.tri_start + sm.tri_count
+        if t_end > total_tris { t_end = total_tris }
+        let t = sm.tri_start
+        while t < t_end {
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let vi = m.indices[t * 3u64 + k].to_u64()
+                if vi < vcount {
+                    bb = bb.expand(m.positions[vi])
+                }
+                k = k + 1u64
+            }
+            t = t + 1u64
+        }
+    }
+    if bb.valid { bb.center() } else { blender_blood.math3d.VEC3_ZERO }
+}
+
+priv fn eval_object_track_world(
+    idx: u64,
+    tracks: Vec<ObjectTrack>,
+    name_to_idx: Map<str, u64>,
+    local_mats: Vec<blender_blood.math3d.Mat4>,
+    mut world_mats: Vec<blender_blood.math3d.Mat4>,
+    mut evaluated: Vec<bool>,
+    depth: u32,
+) -> blender_blood.math3d.Mat4 {
+    if evaluated[idx] { return world_mats[idx] }
+    let lm = local_mats[idx]
+    let wm = lm
+    let par_name = tracks[idx].parent
+    if !par_name.is_empty() && depth < 64u32 {
+        if name_to_idx.lookup(par_name) is .Some(pidx) && pidx != idx {
+            let pwm = eval_object_track_world(pidx, tracks, name_to_idx, local_mats, mut world_mats, mut evaluated, depth + 1u32)
+            wm = blender_blood.math3d.Mat4.mul(pwm, lm)
+        }
+    }
+    world_mats[idx] = blender_blood.math3d.Mat4 { m: wm.m }
+    evaluated[idx] = true
+    wm
+}
+
+// Applies parent-to-child hierarchical transforms around each part's pivot (defaulting to
+// the submesh's bounding-box center in asset local space) to vertices and normals cleanly.
+pub fn apply_object_tracks(mut m: blender_blood.mesh.Mesh, tracks: Vec<ObjectTrack>, frame: f64) {
+    if tracks.is_empty() || m.submeshes.is_empty() || m.positions.is_empty() { return }
+    let n_tr = tracks.len()
+    let name_to_idx = Map.new<str, u64>()
+    let local_mats = Vec.with_capacity<blender_blood.math3d.Mat4>(n_tr)
+
+    let ti: u64 = 0u64
+    while ti < n_tr {
+        let tr = tracks[ti]
+        name_to_idx.insert(tr.object.clone(), ti)
+        let piv = if tr.has_pivot { tr.pivot } else { compute_submesh_group_center(m, tr.object) }
+        let pos = if tr.has_pos || !tr.pos_keys.is_empty() {
+            sample_vec3_keys(tr.pos_keys, frame, tr.pos)
+        } else {
+            blender_blood.math3d.VEC3_ZERO
+        }
+        let rot = if tr.has_rot || !tr.rot_keys.is_empty() {
+            sample_euler_quat_keys(tr.rot_keys, frame, tr.rot_deg)
+        } else {
+            blender_blood.math3d.QUAT_IDENTITY
+        }
+        let t_to = blender_blood.math3d.Mat4.from_trs(piv.add(pos), blender_blood.math3d.QUAT_IDENTITY, blender_blood.math3d.VEC3_ONE)
+        let r_mat = blender_blood.math3d.Mat4.from_trs(blender_blood.math3d.VEC3_ZERO, rot, blender_blood.math3d.VEC3_ONE)
+        let t_back = blender_blood.math3d.Mat4.from_trs(piv.neg(), blender_blood.math3d.QUAT_IDENTITY, blender_blood.math3d.VEC3_ONE)
+        let lm = blender_blood.math3d.Mat4.mul(t_to, blender_blood.math3d.Mat4.mul(r_mat, t_back))
+        local_mats.push(lm)
+        ti = ti + 1u64
+    }
+
+    let world_mats = Vec.filled<blender_blood.math3d.Mat4>(n_tr, blender_blood.math3d.Mat4.identity())
+    let evaluated = Vec.filled<bool>(n_tr, false)
+    let ei: u64 = 0u64
+    while ei < n_tr {
+        let _ = eval_object_track_world(ei, tracks, name_to_idx, local_mats, mut world_mats, mut evaluated, 0u32)
+        ei = ei + 1u64
+    }
+
+    let orig_vcount = m.positions.len()
+    let has_n = m.normals.len() == orig_vcount
+    let has_uv = m.uvs.len() == orig_vcount
+    // owner[vi] = -1 (untouched), >= 0 (owned by track index), -2 (owned by untracked submesh)
+    let owner = Vec.filled<i64>(orig_vcount, -1i64)
+    let total_tris = m.indices.len() / 3u64
+
+    // First mark vertices belonging to untracked submeshes so shared verts get detached cleanly.
+    for sm in m.submeshes {
+        if name_to_idx.lookup(sm.name).is_some() { continue }
+        let t_end = sm.tri_start + sm.tri_count
+        if t_end > total_tris { t_end = total_tris }
+        let t = sm.tri_start
+        while t < t_end {
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let vi = m.indices[t * 3u64 + k].to_u64()
+                if vi < orig_vcount { owner[vi] = -2i64 }
+                k = k + 1u64
+            }
+            t = t + 1u64
+        }
+    }
+
+    // Snapshot original positions/normals only if any vertex is shared across submeshes.
+    let shared = false
+    let seen = Vec.filled<i64>(orig_vcount, -1i64)
+    let si0: u64 = 0u64
+    while si0 < m.submeshes.len() && !shared {
+        let sm0 = m.submeshes[si0]
+        let t_end0 = sm0.tri_start + sm0.tri_count
+        if t_end0 > total_tris { t_end0 = total_tris }
+        let t0 = sm0.tri_start
+        while t0 < t_end0 && !shared {
+            let k0: u64 = 0u64
+            while k0 < 3u64 {
+                let vi0 = m.indices[t0 * 3u64 + k0].to_u64()
+                if vi0 < orig_vcount {
+                    if seen[vi0] >= 0i64 && seen[vi0] != si0.to_i64() {
+                        shared = true
+                        break
+                    }
+                    seen[vi0] = si0.to_i64()
+                }
+                k0 = k0 + 1u64
+            }
+            t0 = t0 + 1u64
+        }
+        si0 = si0 + 1u64
+    }
+    let orig_pos = Vec.new<blender_blood.math3d.Vec3>()
+    let orig_nrm = Vec.new<blender_blood.math3d.Vec3>()
+    if shared {
+        for p in m.positions { orig_pos.push(p) }
+        if has_n {
+            for n in m.normals { orig_nrm.push(n) }
+        }
+    }
+
+    // Transform each tracked submesh's vertices and normals exactly once.
+    let sm_idx: u64 = 0u64
+    while sm_idx < m.submeshes.len() {
+        let sm = m.submeshes[sm_idx]
+        let .Some(tr_idx) = name_to_idx.lookup(sm.name) else {
+            sm_idx = sm_idx + 1u64
+            continue
+        }
+        let wm = world_mats[tr_idx]
+        let dup_map = Map.new<u64, u32>()
+        let t_end = sm.tri_start + sm.tri_count
+        if t_end > total_tris { t_end = total_tris }
+        let t = sm.tri_start
+        while t < t_end {
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let idx_pos = t * 3u64 + k
+                let vi = m.indices[idx_pos].to_u64()
+                if vi < orig_vcount {
+                    let cur_owner = owner[vi]
+                    if cur_owner == -1i64 {
+                        owner[vi] = tr_idx.to_i64()
+                        m.positions[vi] = wm.transform_point(m.positions[vi])
+                        if has_n {
+                            m.normals[vi] = blender_blood.author.transform_normal_cofactor(wm, m.normals[vi])
+                        }
+                    } else if cur_owner != tr_idx.to_i64() {
+                        // Already transformed/claimed by another submesh; clone from original vertex cleanly.
+                        let new_vi: u32 = if dup_map.lookup(vi) is .Some(existing) {
+                            existing
+                        } else {
+                            let ni = m.positions.len().to_u32()
+                            let base_p = if shared { orig_pos[vi] } else { m.positions[vi] }
+                            m.positions.push(wm.transform_point(base_p))
+                            if has_n {
+                                let base_n = if shared { orig_nrm[vi] } else { m.normals[vi] }
+                                m.normals.push(blender_blood.author.transform_normal_cofactor(wm, base_n))
+                            }
+                            if has_uv {
+                                m.uvs.push(m.uvs[vi])
+                            }
+                            dup_map.insert(vi, ni)
+                            ni
+                        }
+                        m.indices[idx_pos] = new_vi
+                    }
+                }
+                k = k + 1u64
+            }
+            t = t + 1u64
+        }
+        sm_idx = sm_idx + 1u64
+    }
+}
+
 priv fn load_film_assets(spec: FilmSpec, base_dir: str) -> Vec<LoadedAsset> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let loaded = Vec.with_capacity<LoadedAsset>(spec.assets.len())
     for a in spec.assets {
@@ -1861,7 +2403,8 @@ priv fn load_film_assets(spec: FilmSpec, base_dir: str) -> Vec<LoadedAsset> need
         }
         if !a.path.is_empty() {
             let full = resolve_rel_path(base_dir, a.path)
-            if blender_blood.cli.to_ascii_lower(full).ends_with(".json") {
+            let low = blender_blood.cli.to_ascii_lower(full)
+            if low.ends_with(".json") {
                 let raw = std.sys.Fs.read(full)?
                 let asc = blender_blood.author.parse_scene_json(raw.view_of(), dir_from_path(full))?
                 loaded.push(LoadedAsset {
@@ -1872,9 +2415,38 @@ priv fn load_film_assets(spec: FilmSpec, base_dir: str) -> Vec<LoadedAsset> need
                     textures: Vec.new<blender_blood.png_decode.RgbaImage>(),
                     mat_tex_idx: Vec.new<i64>(),
                 })
-            } else {
-                let (m, exts) = blender_blood.cli.load_mesh_and_exts(full, false)?
+            } else if low.ends_with(".blend") {
+                let raw = std.sys.Fs.read(full)?
+                let bs = blender_blood.fmt_blend.load_blend_scene_bytes(raw.view_of())?
+                let (m, exts) = blender_blood.fmt_blend.blend_scene_to_mesh_filtered(
+                    bs, true, false, a.include_objects, a.exclude_objects,
+                )
                 let (texs, midx) = decode_ext_textures(exts)
+                loaded.push(LoadedAsset {
+                    name: a.name.clone(),
+                    is_author: false,
+                    author_scene: .None,
+                    mesh: .Some(m),
+                    textures: texs,
+                    mat_tex_idx: midx,
+                })
+            } else {
+                let (m_raw, exts) = blender_blood.cli.load_mesh_and_exts(full, false)?
+                let m = filter_mesh_submeshes(m_raw, a.include_objects, a.exclude_objects)
+                let (texs, midx) = if low.ends_with(".glb") {
+                    let graw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(full)?) } catch { std.sys.IoError { .. } => Option.None }
+                    if graw_opt is .Some(gb) {
+                        let (gmap, gtexs) = blender_blood.fmt_gltf.extract_glb_textures(gb.view_of())
+                        (gtexs, gmap)
+                    } else {
+                        decode_ext_textures(exts)
+                    }
+                } else if low.ends_with(".gltf") {
+                    let (gmap, gtexs) = blender_blood.fmt_gltf.extract_gltf_textures_file(full)
+                    (gtexs, gmap)
+                } else {
+                    decode_ext_textures(exts)
+                }
                 loaded.push(LoadedAsset {
                     name: a.name.clone(),
                     is_author: false,
@@ -1958,6 +2530,23 @@ priv fn compute_geometry_signature(
             if bt.has_rot || !bt.rot_keys.is_empty() {
                 let br = sample_euler_quat_keys(bt.rot_keys, scene_frame, bt.rot_deg)
                 h = fnv_f64(h, br.x); h = fnv_f64(h, br.y); h = fnv_f64(h, br.z); h = fnv_f64(h, br.w)
+            }
+        }
+        for inc_s in inst.include_objects { h = fnv_str(h, inc_s) }
+        for exc_s in inst.exclude_objects { h = fnv_str(h, exc_s) }
+        for ot in inst.object_tracks {
+            h = fnv_str(h, ot.object)
+            h = fnv_str(h, ot.parent)
+            if ot.has_pivot {
+                h = fnv_f64(h, ot.pivot.x); h = fnv_f64(h, ot.pivot.y); h = fnv_f64(h, ot.pivot.z)
+            }
+            if ot.has_pos || !ot.pos_keys.is_empty() {
+                let op = sample_vec3_keys(ot.pos_keys, scene_frame, ot.pos)
+                h = fnv_f64(h, op.x); h = fnv_f64(h, op.y); h = fnv_f64(h, op.z)
+            }
+            if ot.has_rot || !ot.rot_keys.is_empty() {
+                let orot = sample_euler_quat_keys(ot.rot_keys, scene_frame, ot.rot_deg)
+                h = fnv_f64(h, orot.x); h = fnv_f64(h, orot.y); h = fnv_f64(h, orot.z); h = fnv_f64(h, orot.w)
             }
         }
     }
@@ -2068,6 +2657,13 @@ priv fn build_frame_render_scene(
         }
 
         if part_mesh.indices.is_empty() { continue }
+        if !inst.include_objects.is_empty() || !inst.exclude_objects.is_empty() {
+            part_mesh = filter_mesh_submeshes(part_mesh, inst.include_objects, inst.exclude_objects)
+            if part_mesh.indices.is_empty() { continue }
+        }
+        if !inst.object_tracks.is_empty() {
+            apply_object_tracks(mut part_mesh, inst.object_tracks, scene_frame)
+        }
         blender_blood.author.apply_rigid_transform(mut part_mesh, xform)
         if part_mesh.normals.len() != part_mesh.positions.len() {
             blender_blood.mesh.recompute_normals(mut part_mesh)
@@ -2270,89 +2866,359 @@ pub fn apply_volumetric_haze(
     }
 }
 
+priv fn box_blur_h_running(src: Vec<f32>, mut dst: Vec<f32>, w: u64, h: u64, rad: u64) {
+    let win = (rad * 2u64 + 1u64).to_f32()
+    let inv_w = 1.0f32 / win
+    let y: u64 = 0u64
+    while y < h {
+        let row = y * w
+        let sr = 0.0f32
+        let sg = 0.0f32
+        let sb = 0.0f32
+        // Initialize sliding window centered at x = 0 with clamped borders
+        let dx: i64 = -(rad.to_i64())
+        while dx <= rad.to_i64() {
+            let cx: u64 = if dx < 0i64 { 0u64 } else if dx.to_u64() >= w { w - 1u64 } else { dx.to_u64() }
+            let i3 = (row + cx) * 3u64
+            sr = sr + src[i3]
+            sg = sg + src[i3 + 1u64]
+            sb = sb + src[i3 + 2u64]
+            dx = dx + 1i64
+        }
+        let x: u64 = 0u64
+        while x < w {
+            let d3 = (row + x) * 3u64
+            dst[d3] = sr * inv_w
+            dst[d3 + 1u64] = sg * inv_w
+            dst[d3 + 2u64] = sb * inv_w
+            let rem_x: u64 = if x >= rad { x - rad } else { 0u64 }
+            let add_x: u64 = if x + rad + 1u64 < w { x + rad + 1u64 } else { w - 1u64 }
+            let r3 = (row + rem_x) * 3u64
+            let a3 = (row + add_x) * 3u64
+            sr = sr + src[a3] - src[r3]
+            sg = sg + src[a3 + 1u64] - src[r3 + 1u64]
+            sb = sb + src[a3 + 2u64] - src[r3 + 2u64]
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+}
+
+priv fn box_blur_v_running(src: Vec<f32>, mut dst: Vec<f32>, w: u64, h: u64, rad: u64) {
+    let win = (rad * 2u64 + 1u64).to_f32()
+    let inv_w = 1.0f32 / win
+    let x: u64 = 0u64
+    while x < w {
+        let sr = 0.0f32
+        let sg = 0.0f32
+        let sb = 0.0f32
+        let dy: i64 = -(rad.to_i64())
+        while dy <= rad.to_i64() {
+            let cy: u64 = if dy < 0i64 { 0u64 } else if dy.to_u64() >= h { h - 1u64 } else { dy.to_u64() }
+            let i3 = (cy * w + x) * 3u64
+            sr = sr + src[i3]
+            sg = sg + src[i3 + 1u64]
+            sb = sb + src[i3 + 2u64]
+            dy = dy + 1i64
+        }
+        let y: u64 = 0u64
+        while y < h {
+            let d3 = (y * w + x) * 3u64
+            dst[d3] = sr * inv_w
+            dst[d3 + 1u64] = sg * inv_w
+            dst[d3 + 2u64] = sb * inv_w
+            let rem_y: u64 = if y >= rad { y - rad } else { 0u64 }
+            let add_y: u64 = if y + rad + 1u64 < h { y + rad + 1u64 } else { h - 1u64 }
+            let r3 = (rem_y * w + x) * 3u64
+            let a3 = (add_y * w + x) * 3u64
+            sr = sr + src[a3] - src[r3]
+            sg = sg + src[a3 + 1u64] - src[r3 + 1u64]
+            sb = sb + src[a3 + 2u64] - src[r3 + 2u64]
+            y = y + 1u64
+        }
+        x = x + 1u64
+    }
+}
+
+// Fast O(W*H) separable sliding-window bloom: downsamples 4x on HD+ frames
+// so 1080x1920 bloom runs in a few milliseconds with a smooth wide halo.
 priv fn apply_bloom(mut fb: blender_blood.render.Framebuffer, strength: f64, threshold: f64) {
     let w = fb.width.to_u64()
     let h = fb.height.to_u64()
-    let n = w * h
-    if n == 0u64 { return }
-    let bright = Vec.filled<f32>(n * 3u64, 0.0f32)
-    let thr = blender_blood.math3d.clamp_f64(threshold, 0.05, 0.99)
-    let inv_span = 1.0 / std.f64.max(1.0 - thr, 0.01)
+    if w == 0u64 || h == 0u64 { return }
 
-    let i: u64 = 0u64
-    while i < n {
-        let p = i * 4u64
-        let r = fb.pixels[p].to_f64() / 255.0
-        let g = fb.pixels[p + 1u64].to_f64() / 255.0
-        let b = fb.pixels[p + 2u64].to_f64() / 255.0
-        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        if lum > thr {
-            let k = (lum - thr) * inv_span
-            let i3 = i * 3u64
-            bright[i3] = (r * k).to_f32()
-            bright[i3 + 1u64] = (g * k).to_f32()
-            bright[i3 + 2u64] = (b * k).to_f32()
+    let ds: u64 = if w >= 32u64 && h >= 32u64 { 4u64 } else { 1u64 }
+    let bw = (w + ds - 1u64) / ds
+    let bh = (h + ds - 1u64) / ds
+    let bn = bw * bh
+    let bright = Vec.filled<f32>(bn * 3u64, 0.0f32)
+    let tmp = Vec.filled<f32>(bn * 3u64, 0.0f32)
+
+    let thr = blender_blood.math3d.clamp_f64(threshold, 0.05, 0.99).to_f32()
+    let inv_span = (1.0 / std.f64.max(1.0 - threshold, 0.01)).to_f32()
+    let inv_255 = 1.0f32 / 255.0f32
+
+    let by: u64 = 0u64
+    while by < bh {
+        let sy0 = by * ds
+        let sy1 = if sy0 + ds < h { sy0 + ds } else { h }
+        let bx: u64 = 0u64
+        while bx < bw {
+            let sx0 = bx * ds
+            let sx1 = if sx0 + ds < w { sx0 + ds } else { w }
+            let sr = 0.0f32; let sg = 0.0f32; let sb = 0.0f32; let cnt = 0.0f32
+            let sy = sy0
+            while sy < sy1 {
+                let row_p = sy * w
+                let sx = sx0
+                while sx < sx1 {
+                    let p = (row_p + sx) * 4u64
+                    let r = fb.pixels[p].to_f32() * inv_255
+                    let g = fb.pixels[p + 1u64].to_f32() * inv_255
+                    let b = fb.pixels[p + 2u64].to_f32() * inv_255
+                    let lum = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+                    if lum > thr {
+                        let k = (lum - thr) * inv_span
+                        sr = sr + r * k
+                        sg = sg + g * k
+                        sb = sb + b * k
+                    }
+                    cnt = cnt + 1.0f32
+                    sx = sx + 1u64
+                }
+                sy = sy + 1u64
+            }
+            if cnt > 0.0f32 {
+                let d3 = (by * bw + bx) * 3u64
+                let inv_c = 1.0f32 / cnt
+                bright[d3] = sr * inv_c
+                bright[d3 + 1u64] = sg * inv_c
+                bright[d3 + 2u64] = sb * inv_c
+            }
+            bx = bx + 1u64
         }
-        i = i + 1u64
+        by = by + 1u64
     }
 
-    // Separable 2-pass box blur (radius = 3)
-    let rad: i64 = 3i64
-    let tmp = Vec.filled<f32>(n * 3u64, 0.0f32)
+    let rad: u64 = if ds == 4u64 { 3u64 } else { 2u64 }
+    // Two separable box passes approximate a smooth Gaussian halo in O(1) per pixel.
+    box_blur_h_running(bright, mut tmp, bw, bh, rad)
+    box_blur_v_running(tmp, mut bright, bw, bh, rad)
+    box_blur_h_running(bright, mut tmp, bw, bh, rad)
+    box_blur_v_running(tmp, mut bright, bw, bh, rad)
+
+    let str_f = strength.to_f32()
+    let py: u64 = 0u64
+    while py < h {
+        let fy = if ds == 1u64 { py.to_f32() } else { ((py.to_f32() + 0.5f32) / ds.to_f32()) - 0.5f32 }
+        if fy < 0.0f32 { fy = 0.0f32 }
+        let y0 = fy.to_u64()
+        if y0 >= bh { y0 = bh - 1u64 }
+        let y1 = if y0 + 1u64 < bh { y0 + 1u64 } else { bh - 1u64 }
+        let wy = fy - y0.to_f32()
+        let wy0 = 1.0f32 - wy
+        let px: u64 = 0u64
+        while px < w {
+            let fx = if ds == 1u64 { px.to_f32() } else { ((px.to_f32() + 0.5f32) / ds.to_f32()) - 0.5f32 }
+            if fx < 0.0f32 { fx = 0.0f32 }
+            let x0 = fx.to_u64()
+            if x0 >= bw { x0 = bw - 1u64 }
+            let x1 = if x0 + 1u64 < bw { x0 + 1u64 } else { bw - 1u64 }
+            let wx = fx - x0.to_f32()
+            let wx0 = 1.0f32 - wx
+
+            let i00 = (y0 * bw + x0) * 3u64
+            let i10 = (y0 * bw + x1) * 3u64
+            let i01 = (y1 * bw + x0) * 3u64
+            let i11 = (y1 * bw + x1) * 3u64
+
+            let w00 = wx0 * wy0
+            let w10 = wx * wy0
+            let w01 = wx0 * wy
+            let w11 = wx * wy
+
+            let br = (bright[i00] * w00 + bright[i10] * w10 + bright[i01] * w01 + bright[i11] * w11) * str_f
+            let bg = (bright[i00 + 1u64] * w00 + bright[i10 + 1u64] * w10 + bright[i01 + 1u64] * w01 + bright[i11 + 1u64] * w11) * str_f
+            let bb = (bright[i00 + 2u64] * w00 + bright[i10 + 2u64] * w10 + bright[i01 + 2u64] * w01 + bright[i11 + 2u64] * w11) * str_f
+
+            let p = (py * w + px) * 4u64
+            let rr = fb.pixels[p].to_f32() + br * 255.0f32
+            let gg = fb.pixels[p + 1u64].to_f32() + bg * 255.0f32
+            let bbc = fb.pixels[p + 2u64].to_f32() + bb * 255.0f32
+            fb.pixels[p] = if rr >= 255.0f32 { 255u8 } else if rr <= 0.0f32 { 0u8 } else { rr.to_u8() }
+            fb.pixels[p + 1u64] = if gg >= 255.0f32 { 255u8 } else if gg <= 0.0f32 { 0u8 } else { gg.to_u8() }
+            fb.pixels[p + 2u64] = if bbc >= 255.0f32 { 255u8 } else if bbc <= 0.0f32 { 0u8 } else { bbc.to_u8() }
+            px = px + 1u64
+        }
+        py = py + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native Letterbox Matte & PNG RGBA Overlay Compositor
+// ---------------------------------------------------------------------------
+
+pub fn apply_matte(mut fb: blender_blood.render.Framebuffer, matte: FilmMatte) {
+    if !matte.enabled || (matte.top_px == 0u32 && matte.bottom_px == 0u32) { return }
+    let w = fb.width.to_u64()
+    let h = fb.height.to_u64()
+    if w == 0u64 || h == 0u64 { return }
+    let cr = matte.color[0u64]
+    let cg = matte.color[1u64]
+    let cb = matte.color[2u64]
+
+    let top = matte.top_px.to_u64()
+    if top > h { top = h }
     let y: u64 = 0u64
-    while y < h {
+    while y < top {
+        let row = y * w * 4u64
         let x: u64 = 0u64
         while x < w {
-            let sr: f64 = 0.0; let sg: f64 = 0.0; let sb: f64 = 0.0; let cnt: f64 = 0.0
-            let dx = -rad
-            while dx <= rad {
-                let nx = x.to_i64() + dx
-                if nx >= 0i64 && nx < w.to_i64() {
-                    let s3 = (y * w + nx.to_u64()) * 3u64
-                    sr = sr + bright[s3].to_f64()
-                    sg = sg + bright[s3 + 1u64].to_f64()
-                    sb = sb + bright[s3 + 2u64].to_f64()
-                    cnt = cnt + 1.0
-                }
-                dx = dx + 1i64
-            }
-            let d3 = (y * w + x) * 3u64
-            tmp[d3] = (sr / cnt).to_f32()
-            tmp[d3 + 1u64] = (sg / cnt).to_f32()
-            tmp[d3 + 2u64] = (sb / cnt).to_f32()
+            let p = row + x * 4u64
+            fb.pixels[p] = cr
+            fb.pixels[p + 1u64] = cg
+            fb.pixels[p + 2u64] = cb
+            fb.pixels[p + 3u64] = 255u8
             x = x + 1u64
         }
         y = y + 1u64
     }
 
-    let y2: u64 = 0u64
-    while y2 < h {
-        let x2: u64 = 0u64
-        while x2 < w {
-            let sr: f64 = 0.0; let sg: f64 = 0.0; let sb: f64 = 0.0; let cnt: f64 = 0.0
-            let dy = -rad
-            while dy <= rad {
-                let ny = y2.to_i64() + dy
-                if ny >= 0i64 && ny < h.to_i64() {
-                    let s3 = (ny.to_u64() * w + x2) * 3u64
-                    sr = sr + tmp[s3].to_f64()
-                    sg = sg + tmp[s3 + 1u64].to_f64()
-                    sb = sb + tmp[s3 + 2u64].to_f64()
-                    cnt = cnt + 1.0
-                }
-                dy = dy + 1i64
-            }
-            let p = (y2 * w + x2) * 4u64
-            let rr = fb.pixels[p].to_f64() / 255.0 + (sr / cnt) * strength
-            let gg = fb.pixels[p + 1u64].to_f64() / 255.0 + (sg / cnt) * strength
-            let bb = fb.pixels[p + 2u64].to_f64() / 255.0 + (sb / cnt) * strength
-            fb.pixels[p] = blender_blood.math3d.clamp_f64(rr * 255.0, 0.0, 255.0).to_u8()
-            fb.pixels[p + 1u64] = blender_blood.math3d.clamp_f64(gg * 255.0, 0.0, 255.0).to_u8()
-            fb.pixels[p + 2u64] = blender_blood.math3d.clamp_f64(bb * 255.0, 0.0, 255.0).to_u8()
-            x2 = x2 + 1u64
+    let bot = matte.bottom_px.to_u64()
+    if bot > h { bot = h }
+    let y_start = h - bot
+    let yb = y_start
+    while yb < h {
+        let row = yb * w * 4u64
+        let x: u64 = 0u64
+        while x < w {
+            let p = row + x * 4u64
+            fb.pixels[p] = cr
+            fb.pixels[p + 1u64] = cg
+            fb.pixels[p + 2u64] = cb
+            fb.pixels[p + 3u64] = 255u8
+            x = x + 1u64
         }
-        y2 = y2 + 1u64
+        yb = yb + 1u64
     }
+}
+
+pub fn composite_overlay_rgba(
+    mut fb: blender_blood.render.Framebuffer,
+    img: blender_blood.png_decode.RgbaImage,
+    ox: i64,
+    oy: i64,
+    alpha_scale: f64,
+    premultiplied: bool,
+) {
+    let a_sc = blender_blood.math3d.clamp_f64(alpha_scale, 0.0, 1.0)
+    if a_sc <= 1.0e-5 || img.is_empty() { return }
+    let fw = fb.width.to_i64()
+    let fh = fb.height.to_i64()
+    let iw = img.width.to_i64()
+    let ih = img.height.to_i64()
+    if fw <= 0i64 || fh <= 0i64 || iw <= 0i64 || ih <= 0i64 { return }
+
+    let sy_start: i64 = if oy < 0i64 { -oy } else { 0i64 }
+    let sy_end: i64 = if oy + ih > fh { fh - oy } else { ih }
+    let sx_start: i64 = if ox < 0i64 { -ox } else { 0i64 }
+    let sx_end: i64 = if ox + iw > fw { fw - ox } else { iw }
+    if sy_end <= sy_start || sx_end <= sx_start { return }
+
+    let a_sc_f = a_sc.to_f32()
+    let inv_255 = 1.0f32 / 255.0f32
+    let fw_u = fw.to_u64()
+    let iw_u = iw.to_u64()
+
+    let sy = sy_start
+    while sy < sy_end {
+        let dy = (oy + sy).to_u64()
+        let src_row = sy.to_u64() * iw_u * 4u64
+        let dst_row = dy * fw_u * 4u64
+        let sx = sx_start
+        while sx < sx_end {
+            let sp = src_row + sx.to_u64() * 4u64
+            let sa_u8 = img.pixels[sp + 3u64]
+            if sa_u8 == 0u8 {
+                sx = sx + 1i64
+                continue
+            }
+            let dp = dst_row + (ox + sx).to_u64() * 4u64
+            let sa = (sa_u8.to_f32() * inv_255) * a_sc_f
+            let inv_sa = 1.0f32 - sa
+            let sr = img.pixels[sp].to_f32() * inv_255
+            let sg = img.pixels[sp + 1u64].to_f32() * inv_255
+            let sb = img.pixels[sp + 2u64].to_f32() * inv_255
+            let dr = fb.pixels[dp].to_f32() * inv_255
+            let dg = fb.pixels[dp + 1u64].to_f32() * inv_255
+            let db = fb.pixels[dp + 2u64].to_f32() * inv_255
+
+            let out_r: f32 = if premultiplied { sr * a_sc_f + dr * inv_sa } else { sr * sa + dr * inv_sa }
+            let out_g: f32 = if premultiplied { sg * a_sc_f + dg * inv_sa } else { sg * sa + dg * inv_sa }
+            let out_b: f32 = if premultiplied { sb * a_sc_f + db * inv_sa } else { sb * sa + db * inv_sa }
+            let da = fb.pixels[dp + 3u64].to_f32() * inv_255
+            let out_a = sa + da * inv_sa
+
+            let r8 = out_r * 255.0f32 + 0.5f32
+            let g8 = out_g * 255.0f32 + 0.5f32
+            let b8 = out_b * 255.0f32 + 0.5f32
+            let a8 = out_a * 255.0f32 + 0.5f32
+            fb.pixels[dp] = if r8 >= 255.0f32 { 255u8 } else if r8 <= 0.0f32 { 0u8 } else { r8.to_u8() }
+            fb.pixels[dp + 1u64] = if g8 >= 255.0f32 { 255u8 } else if g8 <= 0.0f32 { 0u8 } else { g8.to_u8() }
+            fb.pixels[dp + 2u64] = if b8 >= 255.0f32 { 255u8 } else if b8 <= 0.0f32 { 0u8 } else { b8.to_u8() }
+            fb.pixels[dp + 3u64] = if a8 >= 255.0f32 { 255u8 } else if a8 <= 0.0f32 { 0u8 } else { a8.to_u8() }
+            sx = sx + 1i64
+        }
+        sy = sy + 1i64
+    }
+}
+
+priv fn apply_overlay_list(
+    mut fb: blender_blood.render.Framebuffer,
+    overlays: Vec<FilmOverlay>,
+    cache: Map<str, u64>,
+    images: Vec<blender_blood.png_decode.RgbaImage>,
+    base_dir: str,
+    global_frame: u64,
+) {
+    let gf_f = global_frame.to_f64()
+    for ov in overlays {
+        if global_frame < ov.start_frame { continue }
+        if ov.has_end && global_frame >= ov.end_frame { continue }
+        let full = resolve_rel_path(base_dir, ov.path)
+        let .Some(idx) = cache.lookup(full) else { continue }
+        if idx >= images.len() { continue }
+        let alpha = sample_float_keys(ov.alpha_keys, gf_f, ov.alpha)
+        if alpha <= 1.0e-5 { continue }
+        let ox = std.f64.floor(sample_float_keys(ov.x_keys, gf_f, ov.x) + 0.5).to_i64()
+        let oy = std.f64.floor(sample_float_keys(ov.y_keys, gf_f, ov.y) + 0.5).to_i64()
+        composite_overlay_rgba(mut fb, images[idx], ox, oy, alpha, ov.premultiplied)
+    }
+}
+
+priv fn preload_overlay_images(
+    spec: FilmSpec,
+    base_dir: str,
+) -> (Map<str, u64>, Vec<blender_blood.png_decode.RgbaImage>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let cache = Map.new<str, u64>()
+    let images = Vec.new<blender_blood.png_decode.RgbaImage>()
+    let all_paths = Vec.new<str>()
+    for ov in spec.overlays {
+        all_paths.push(resolve_rel_path(base_dir, ov.path))
+    }
+    for sh in spec.shots {
+        for ov in sh.overlays {
+            all_paths.push(resolve_rel_path(base_dir, ov.path))
+        }
+    }
+    for full in all_paths {
+        if cache.lookup(full).is_some() { continue }
+        let raw = std.sys.Fs.read(full)?
+        let img = blender_blood.png_decode.decode_image(raw.view_of())?
+        cache.insert(full.clone(), images.len())
+        images.push(img)
+    }
+    (cache, images)
 }
 
 pub fn apply_post_fx(
@@ -2837,6 +3703,16 @@ pub fn run_film(args: Vec<str>) -> i32
         return 1i32
     }
 
+    let overlay_opt: Option<(Map<str, u64>, Vec<blender_blood.png_decode.RgbaImage>)> = try {
+        Option.Some(preload_overlay_images(spec, base_dir)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+    }
+    let .Some((overlay_cache, overlay_images)) = overlay_opt else {
+        std.sys.Stdio.eprintln("blender-blood film: failed to load or decode one or more overlay PNG images in $film_path")
+        return 1i32
+    }
+
     // Determine frame range
     let total_frames = total_film_frames(spec)
     let start_f: u64 = 0u64
@@ -3075,9 +3951,13 @@ pub fn run_film(args: Vec<str>) -> i32
             }
         }
 
-        // Apply volumetric spot/point haze & per-shot post-FX
+        // Apply volumetric spot/point haze, per-shot post-FX, letterbox matte, and cached RGBA overlays
         apply_volumetric_haze(mut fb, cam, haze_lights)
         apply_post_fx(mut fb, shot.post_fx, local_u64, shot_len)
+        let active_matte = if shot.has_matte { shot.matte } else { spec.matte }
+        apply_matte(mut fb, active_matte)
+        apply_overlay_list(mut fb, spec.overlays, overlay_cache, overlay_images, base_dir, gf)
+        apply_overlay_list(mut fb, shot.overlays, overlay_cache, overlay_images, base_dir, gf)
 
         if is_video {
             if !blender_blood.sys_native.write_stdin_pipe(pipe, fb.pixels.view_of()) {
