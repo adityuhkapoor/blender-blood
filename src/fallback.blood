@@ -1,0 +1,78 @@
+namespace blender_blood.fallback
+
+@derive(std.Json)
+priv struct Usage {
+    timestamp: str,
+    tool: str,
+    args_summary: str,
+    reason: str,
+}
+
+// Never record paths, Python source, or script arguments after "--".
+priv fn summary(args: Vec<str>) -> str {
+    let count = args.len()
+    let kind = "Blender CLI"
+    for arg in args {
+        if arg == "--" { break }
+        if arg == "-P" || arg.starts_with("--python") {
+            kind = "Python/bpy"
+            break
+        }
+        if arg == "-f" || arg == "-a" || arg.starts_with("--render-") {
+            kind = "render"
+        }
+    }
+    "$kind ($count args)".clone()
+}
+
+priv fn append_usage(home: str, args: Vec<str>, reason: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError }
+{
+    let entry = Usage {
+        timestamp: std.time.format_rfc3339(std.sys.Clock.wall()),
+        tool: "blender-blood",
+        args_summary: summary(args),
+        reason: reason.clone(),
+    }
+    let line = std.json.encode(entry)
+    line.push("\n")
+    let dir = "$home/.local/state"
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.OsPath.from_str("$dir/blood-usage.jsonl")
+    let fd = std.sys.Fs.open_mode_os(path, .Append, 0o600u32)?
+    try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.close_quiet(move fd)
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+pub fn authorize(args: Vec<str>, explicit: bool) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let reason = std.sys.Env.var("BLOOD_FALLBACK_REASON") ?? ""
+    if reason.trim().is_empty() {
+        if explicit {
+            std.sys.Stdio.eprintln("[blender-blood] explicit upstream use requires BLOOD_FALLBACK_REASON=\"<gap>\"")
+            return false
+        }
+        reason = "automatic pre-run fallback: "
+        reason.push(summary(args))
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let logged = !home.is_empty() && try {
+        append_usage(home, args, reason)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !logged {
+        std.sys.Stdio.eprintln("[blender-blood] warning: could not append fallback to blood-usage.jsonl")
+    }
+    std.sys.Stdio.eprintln("[blender-blood] falling back to upstream Blender before execution")
+    true
+}

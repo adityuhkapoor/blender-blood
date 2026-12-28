@@ -72,7 +72,8 @@ blender-blood -b scene.blend -P custom_script.py   # transparent pre-run execv f
 ### Environment Controls
 
 - `BLENDER_BLOOD_REAL_BIN=/path/to/Blender` — explicit upstream Blender path for pre-run `execv` fallback.
-- `BLENDER_BLOOD_PASSTHROUGH=1` — bypass native acceleration and `execv` upstream Blender directly.
+- Prefix arguments with `--allow-upstream` or set `BLENDER_BLOOD_PASSTHROUGH=1` for an explicit bypass. Both require a nonblank `BLOOD_FALLBACK_REASON`. For example, `BLOOD_FALLBACK_REASON="compare renderer output" blender-blood --allow-upstream --version`.
+- Automatic pre-run fallback (including Python scripts) needs no configuration. Each handoff appends a UTC timestamp, tool, argument category and count, and supplied or inferred reason to `~/.local/state/blood-usage.jsonl`. Keep reasons free of sensitive information. Logging failures warn on stderr and allow the handoff to proceed.
 
 ## Architecture
 
