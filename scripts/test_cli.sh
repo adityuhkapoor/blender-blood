@@ -111,13 +111,51 @@ echo "FAKE_UPSTREAM_BLENDER ARGS: $*"
 exit 42
 EOF
 chmod +x "$TMP/fake_blender.sh"
+export HOME="$TMP/home"
+mkdir -p "$HOME"
+unset BLOOD_FALLBACK_REASON BLENDER_BLOOD_PASSTHROUGH
+export BLENDER_BLOOD_REAL_BIN="$TMP/fake_blender.sh"
+LOG="$HOME/.local/state/blood-usage.jsonl"
+HINT="gh pr list -R adityuhkapoor/blender-blood"
 
 set +e
-OUT_FB="$(BLENDER_BLOOD_REAL_BIN="$TMP/fake_blender.sh" "$BIN" -b "$TMP/fake.blend" -P "$TMP/script.py" -- --custom 1)"
+OUT_FB="$("$BIN" -b "$TMP/fake.blend" -P "$TMP/script.py" -- --custom 1 2>"$TMP/err")"
 RC_FB=$?
 set -e
 [ "$RC_FB" -eq 42 ] || fail "expected exit 42 from fallback binary, got $RC_FB"
 echo "$OUT_FB" | grep -q "FAKE_UPSTREAM_BLENDER ARGS: -b $TMP/fake.blend -P $TMP/script.py -- --custom 1" || fail "fallback argv mismatch: $OUT_FB"
 pass "safe pre-run execv fallback preserves exact argv and exit code"
+
+grep -Fq "$HINT" "$TMP/err" || fail "missing fallback hint"
+grep -Fq 'Python/bpy' "$LOG" || fail "missing automatic reason"
+if grep -Eq 'script.py|custom|fake.blend' "$LOG"; then fail "raw arguments in log"; fi
+pass "automatic fallback logs only a summary"
+
+if "$BIN" --allow-upstream --version >"$TMP/out" 2>"$TMP/err"; then fail "ungated bypass"; fi
+grep -q BLOOD_FALLBACK_REASON "$TMP/err" || fail "missing bypass guidance"
+if BLOOD_FALLBACK_REASON=" " BLENDER_BLOOD_PASSTHROUGH=1 "$BIN" --version >"$TMP/out" 2>"$TMP/err"; then fail "ungated passthrough"; fi
+grep -q BLOOD_FALLBACK_REASON "$TMP/err" || fail "blank passthrough reason"
+set +e
+OUT_FB="$(BLOOD_FALLBACK_REASON='test "quoted"' "$BIN" --allow-upstream --version 2>"$TMP/err")"
+RC_FB=$?
+set -e
+[ "$RC_FB" -eq 42 ] && [ "$OUT_FB" = "FAKE_UPSTREAM_BLENDER ARGS: --version" ] || fail "explicit bypass argv/status"
+[ "$(wc -l < "$LOG")" -eq 2 ] || fail "expected one record per handoff"
+grep -Fq 'test \"quoted\"' "$LOG" || fail "escaped reason"
+pass "explicit upstream requests require a reason and log exactly once"
+
+set +e
+HOME="$TMP/bad.glb" "$BIN" -P script.py -- --allow-upstream >"$TMP/out" 2>"$TMP/err"
+RC_FB=$?
+set -e
+[ "$RC_FB" -eq 42 ] && grep -Fq -- '-P script.py -- --allow-upstream' "$TMP/out" || fail "logging blocked script"
+grep -Fq 'could not append' "$TMP/err" || fail "missing log warning"
+pass "unwritable state directory does not block Python fallback"
+
+if "$BIN" inspect "$TMP/sphere.glb" --missing-flag >"$TMP/out" 2>"$TMP/err"; then fail "ignored flag"; fi
+grep -Fq "$HINT" "$TMP/err" || fail "missing flag hint"
+if "$BIN" convert "$TMP/sphere.glb" "$TMP/out.unknown" >"$TMP/out" 2>"$TMP/err"; then fail "unsupported format"; fi
+grep -Fq "$HINT" "$TMP/err" || fail "missing format hint"
+pass "unsupported native flags and formats prompt a PR on stderr"
 
 echo "==> ALL $PASS CLI E2E TESTS PASSED!"

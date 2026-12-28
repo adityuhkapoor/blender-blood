@@ -158,7 +158,17 @@ pub fn plan_dispatch(args: Vec<str>, passthrough_env: bool) -> DispatchMode {
     DispatchMode.FallbackUpstream
 }
 
-pub fn load_mesh_file(path: str) -> blender_blood.mesh.Mesh needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+pub fn unsupported_hint() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[blender-blood] unsupported feature/flag — autonomous PR welcome: check 'gh pr list -R adityuhkapoor/blender-blood' first, fix via branch+PR, pass tests, and atomic-install.")
+}
+
+pub fn unknown_flag(flag: str) -> i32 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blender-blood: unknown flag: $flag")
+    unsupported_hint()
+    2i32
+}
+
+pub fn load_mesh_file(path: str) -> blender_blood.mesh.Mesh needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let ext_fmt = detect_format_by_path(path)
     if ext_fmt == AssetFormat.Obj {
         return blender_blood.fmt_obj.load_obj_file(path)?
@@ -175,7 +185,10 @@ pub fn load_mesh_file(path: str) -> blender_blood.mesh.Mesh needs { std.sys.Fs }
         AssetFormat.Stl => blender_blood.fmt_stl_ply.parse_stl_bytes(raw.view_of())?,
         AssetFormat.Ply => blender_blood.fmt_stl_ply.parse_ply_bytes(raw.view_of())?,
         AssetFormat.Fbx => blender_blood.fmt_fbx.parse_fbx_bytes(raw.view_of())?,
-        _ => fail std.Malformed { at: 0u64 },
+        _ => {
+            unsupported_hint()
+            fail std.Malformed { at: 0u64 }
+        },
     }
 }
 
@@ -188,7 +201,7 @@ priv fn write_out_checked(data: [u8]) -> bool needs { std.sys.Stdio } {
     }
 }
 
-pub fn save_mesh_file(path: str, m: blender_blood.mesh.Mesh) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+pub fn save_mesh_file(path: str, m: blender_blood.mesh.Mesh) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let fmt = detect_format_by_path(path)
     let bytes = match fmt {
         AssetFormat.Glb => blender_blood.fmt_gltf.encode_glb_bytes(m),
@@ -196,7 +209,10 @@ pub fn save_mesh_file(path: str, m: blender_blood.mesh.Mesh) needs { std.sys.Fs 
         AssetFormat.Stl => blender_blood.fmt_stl_ply.encode_stl_binary(m),
         AssetFormat.Ply => blender_blood.fmt_stl_ply.encode_ply_binary(m),
         AssetFormat.Fbx => blender_blood.fmt_fbx.encode_fbx74_minimal(m, true),
-        _ => fail std.Malformed { at: 0u64 },
+        _ => {
+            unsupported_hint()
+            fail std.Malformed { at: 0u64 }
+        },
     }
     std.sys.Fs.write(path, bytes)?
 }
@@ -223,6 +239,7 @@ pub fn help_text() -> str {
     s.push("BLENDER CLI COMPATIBILITY:\n")
     s.push("  blender-blood -b <scene.blend>                                Instant sub-10ms .blend SDNA inspection\n")
     s.push("  blender-blood -b <scene.blend> -P script.py ...               Safe pre-run execv fallback to upstream Blender\n")
+    s.push("  blender-blood --allow-upstream [args...]  Requires BLOOD_FALLBACK_REASON (also for passthrough)\n")
     s.push("  Env: BLENDER_BLOOD_REAL_BIN=/path/to/Blender | BLENDER_BLOOD_PASSTHROUGH=1\n")
     s
 }
@@ -250,7 +267,8 @@ pub fn run_inspect_or_audit(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.S
             i = i + 1u64
             continue
         }
-        if !a.starts_with("-") && path.is_empty() {
+        if a.starts_with("-") { return unknown_flag(a) }
+        if path.is_empty() {
             path = a.clone()
         }
         i = i + 1u64
@@ -348,10 +366,9 @@ pub fn run_convert(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
         if a == "--recompute-normals" { do_recompute_normals = true; i = i + 1u64; continue }
         if a == "--flip-winding" { do_flip = true; i = i + 1u64; continue }
         if a == "--triangulate" { i = i + 1u64; continue } // all meshes are triangulated on load
-        if !a.starts_with("-") {
-            if in_path.is_empty() { in_path = a.clone() }
-            else if out_path.is_empty() { out_path = a.clone() }
-        }
+        if a.starts_with("-") { return unknown_flag(a) }
+        if in_path.is_empty() { in_path = a.clone() }
+        else if out_path.is_empty() { out_path = a.clone() }
         i = i + 1u64
     }
 
@@ -408,10 +425,9 @@ pub fn run_decimate(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
             i = i + 2u64
             continue
         }
-        if !a.starts_with("-") {
-            if in_path.is_empty() { in_path = a.clone() }
-            else if out_path.is_empty() { out_path = a.clone() }
-        }
+        if a.starts_with("-") { return unknown_flag(a) }
+        if in_path.is_empty() { in_path = a.clone() }
+        else if out_path.is_empty() { out_path = a.clone() }
         i = i + 1u64
     }
 
@@ -469,10 +485,9 @@ pub fn run_lod(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
             i = i + 2u64
             continue
         }
-        if !a.starts_with("-") {
-            if in_path.is_empty() { in_path = a.clone() }
-            else if out_prefix.is_empty() { out_prefix = a.clone() }
-        }
+        if a.starts_with("-") { return unknown_flag(a) }
+        if in_path.is_empty() { in_path = a.clone() }
+        else if out_prefix.is_empty() { out_prefix = a.clone() }
         i = i + 1u64
     }
 
@@ -577,10 +592,9 @@ pub fn run_render_or_turntable(args: Vec<str>, is_turntable: bool) -> i32 needs 
         if a == "--no-shadows" { opts.enable_shadows = false; i = i + 1u64; continue }
         if a == "--no-ssao" { opts.enable_ssao = false; i = i + 1u64; continue }
         if a == "--no-ground" { opts.enable_ground = false; i = i + 1u64; continue }
-        if !a.starts_with("-") {
-            if in_path.is_empty() { in_path = a.clone() }
-            else if out_path.is_empty() { out_path = a.clone() }
-        }
+        if a.starts_with("-") { return unknown_flag(a) }
+        if in_path.is_empty() { in_path = a.clone() }
+        else if out_path.is_empty() { out_path = a.clone() }
         i = i + 1u64
     }
 
@@ -660,7 +674,8 @@ pub fn run_demo(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
             i = i + 2u64
             continue
         }
-        if !a.starts_with("-") && out_path.is_empty() {
+        if a.starts_with("-") { return unknown_flag(a) }
+        if out_path.is_empty() {
             out_path = a.clone()
         }
         i = i + 1u64
