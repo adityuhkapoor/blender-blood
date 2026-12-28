@@ -19,6 +19,25 @@ Clean-room, hyper-optimized 3D asset pipeline and headless Blender CLI accelerat
   - Supports `--version`, `--help`, and `-b <scene.blend>` instant SDNA inspection.
   - Transparently performs side-effect-safe pre-run `execv` fallback to upstream Blender (`BLENDER_BLOOD_REAL_BIN` or standard install paths) whenever `-P`/`--python`/`--python-expr`/`-f`/`-a` or unsupported upstream flags are passed. Never re-runs after side effects.
 
+## Weighted reduction and pose checks
+
+```bash
+blender-blood decimate source.glb reduced.glb --target-tris 4000 --silhouette 8 --view 0,0,1
+blender-blood decimate parts.obj reduced.obj --budgets 900,300 --weights weights.txt
+blender-blood sweep reduced.glb --views 12 --against joint.glb --clearance 0.02 --strict
+blender-blood sweep pose0.glb pose1.glb --against joint0.glb --against joint1.glb --elevation 20
+blender-blood sweep folded.obj --repair cleaned.obj --sliver 0.01
+```
+
+- Choose one of `--target-tris`, `--ratio` or `--budgets`. Budgets are positive triangle ceilings in imported submesh order (OBJ groups or glTF primitives). An unreachable ceiling or empty result fails before writing.
+- Supply one whitespace-separated nonnegative weight per **imported** vertex, including split corners, in importer order. Zero leaves the plane error unchanged. Protection adds area-weighted point constraints. The silhouette term is `strength * (1 - abs(dot(normal, view)))^4` for each incident face. The default view is +Z and default strength is zero.
+- The reducer tracks original triangle corners and edge-connected UV charts within each material. It keeps the surviving endpoint normal when it belongs to the chart and faces the output hemisphere, then tries the original corner and finally the geometric face normal. Use OBJ or GLB for normal and UV output. The result is a static mesh.
+- Pass **baked** frame meshes in playback order, all in the same coordinate space. Supply one obstacle for the whole sequence or one per frame. Consecutive identical surface paths reuse geometry and view results. Embedded animation clips and skinning are not evaluated. Clearance counts surface triangle pairs at or below the specified distance in mesh units, including contact at zero. It does not classify solid containment.
+- Each JSON array entry describes one input frame. Self-intersections count unordered pairs within vertex-connected components using exact position welding across seams, BVH pruning and floating-point triangle tests. Mere shared-edge or shared-vertex contact is excluded. Fold detection requires adjacent faces bent back past a cosine of 0.95 and a thinner face with altitude / longest edge at or below `--sliver` (default 0.01). Single-frame `--repair` drops those thin faces, zero-area faces and faces with nonfinite positions, then compacts the mesh. It can leave openings. Reports and exit status describe the input, so sweep the output again.
+- Each frame has `--views` evenly spaced azimuths from +Z around Y (default 12), at `--elevation` degrees (default 0). Orthographic depth tests count visible backface pixels and enclosed background pixels at `--size` square resolution (default 128). Intentional openings also count. Subpixel defects may be missed. Nonfinite positions skip rasterization.
+- `--strict` returns 1 for geometry findings, clearance violations, reversed normals, backfaces, enclosed background or empty views. Without it the report is informational. Invalid sweep arguments or unreadable meshes return 2.
+- Run `./scripts/bench_sweep.sh` for weighted QEM from 16,384 to 4,000 triangles and 39 × 12 views with moving obstacles. The timer excludes fixture generation and baking. It includes loading the baked frames, geometry queries, rasterization and JSON output.
+
 ## Benchmarks (Apple M5 Max, 16,384-tri Mesh)
 
 Measured with `./scripts/bench.sh` against Blender 5.2.1 LTS (`build/blender-blood`, 1.0 MB native ARM64):
@@ -73,7 +92,7 @@ blender-blood -b scene.blend -P custom_script.py   # transparent pre-run execv f
 
 - `BLENDER_BLOOD_REAL_BIN=/path/to/Blender` — explicit upstream Blender path for pre-run `execv` fallback.
 - Prefix arguments with `--allow-upstream` or set `BLENDER_BLOOD_PASSTHROUGH=1` for an explicit bypass. Both require a nonblank `BLOOD_FALLBACK_REASON`. For example, `BLOOD_FALLBACK_REASON="compare renderer output" blender-blood --allow-upstream --version`.
-- Automatic pre-run fallback (including Python scripts) needs no configuration. Each handoff appends a UTC timestamp, tool, argument category and count, and supplied or inferred reason to `~/.local/state/blood-usage.jsonl`. Keep reasons free of sensitive information. Logging failures warn on stderr and allow the handoff to proceed.
+- Automatic pre-run fallback (including Python scripts) needs no configuration. Each handoff appends a UTC timestamp, tool, argument category and count, and supplied or inferred reason to `~/.local/state/blood-usage.jsonl`. Set `BLOOD_USAGE_LOG` to override the destination file in an existing directory. Keep reasons free of sensitive information. Logging failures warn on stderr and allow the handoff to proceed.
 
 ## Architecture
 
@@ -87,7 +106,9 @@ blender-blood -b scene.blend -P custom_script.py   # transparent pre-run execv f
 | `src/fmt_fbx.blood` | Kaydara FBX binary 7.x parser (raw & zlib arrays, `LimbNode` hierarchy) |
 | `src/fmt_blend.blood` | `.blend` binary scanner (raw/gzip/zstd, classic 12-byte & 5.0+ 17-byte `LargeBHead8`, SDNA) |
 | `src/audit.blood` | Geometry/UV/manifold/watertightness/rig audit engine + JSON reporter |
-| `src/decimate.blood` | Garland-Heckbert QEM edge-collapse decimator with boundary preservation |
+| `src/decimate.blood` | Weighted QEM reduction and corner normal transfer |
+| `src/spatial.blood` | Component-aware BVH, fold checks and surface clearance |
+| `src/sweep.blood` | Orthographic winding and enclosed background tests |
 | `src/render.blood` | Pure-Blood PBR + PCF shadow map + SSAO + rim-light rasterizer & RFC 2083 PNG codec |
 | `src/cli.blood` | Subcommand handlers & side-effect-safe pre-run dispatch planner |
 | `c/sys_shim.c` | Minimal portable C shim for `execv`, CPU count, and executable probe |

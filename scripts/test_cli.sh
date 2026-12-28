@@ -113,7 +113,7 @@ EOF
 chmod +x "$TMP/fake_blender.sh"
 export HOME="$TMP/home"
 mkdir -p "$HOME"
-unset BLOOD_FALLBACK_REASON BLENDER_BLOOD_PASSTHROUGH
+unset BLOOD_FALLBACK_REASON BLENDER_BLOOD_PASSTHROUGH BLOOD_USAGE_LOG
 export BLENDER_BLOOD_REAL_BIN="$TMP/fake_blender.sh"
 LOG="$HOME/.local/state/blood-usage.jsonl"
 HINT="gh pr list -R adityuhkapoor/blender-blood"
@@ -157,5 +157,70 @@ grep -Fq "$HINT" "$TMP/err" || fail "missing flag hint"
 if "$BIN" convert "$TMP/sphere.glb" "$TMP/out.unknown" >"$TMP/out" 2>"$TMP/err"; then fail "unsupported format"; fi
 grep -Fq "$HINT" "$TMP/err" || fail "missing format hint"
 pass "unsupported native flags and formats prompt a PR on stderr"
+
+set +e
+BLOOD_USAGE_LOG="$TMP/custom.jsonl" "$BIN" --python-expr private_argument >"$TMP/out" 2>"$TMP/err"
+RC_FB=$?
+set -e
+[ "$RC_FB" -eq 42 ] && grep -Fq "$HINT" "$TMP/err" || fail "unsupported API handoff"
+grep -Fq 'Python/bpy' "$TMP/custom.jsonl" || fail "missing custom fallback record"
+if grep -q private_argument "$TMP/custom.jsonl"; then fail "argument leaked to usage log"; fi
+[ "$(wc -l < "$LOG")" -eq 2 ] || fail "custom log also wrote to default"
+pass "custom fallback log path, redacted arguments and API hint"
+
+cat >"$TMP/parts.obj" <<'EOF'
+v 0 0 0
+v 1 0 0
+v 1 1 0
+v 0 1 0
+v 0 0 2
+v 1 0 2
+v 1 1 2
+v 0 1 2
+g first
+usemtl blue
+f 1 2 3 4
+g second
+usemtl green
+f 5 6 7 8
+EOF
+echo '100 0 0 0 0 0 0 0' >"$TMP/weights"
+"$BIN" decimate "$TMP/parts.obj" "$TMP/reduced.obj" --budgets 1,2 --weights "$TMP/weights" --silhouette 4 --view 1,0,0
+[ "$(grep -c '^f ' "$TMP/reduced.obj")" -eq 3 ] || fail "submesh budgets"
+[ "$(grep -c '^g ' "$TMP/reduced.obj")" -eq 2 ] || fail "lost groups"
+[ "$(grep -c '^usemtl ' "$TMP/reduced.obj")" -eq 2 ] || fail "lost materials"
+if "$BIN" decimate "$TMP/parts.obj" "$TMP/bad.obj" --budgets 2 2>/dev/null; then fail "budget count"; fi
+if "$BIN" decimate "$TMP/sphere.glb" "$TMP/bad.obj" --weights "$TMP/weights" 2>/dev/null; then fail "weight count"; fi
+pass "independent group budgets, weights and view direction"
+
+cat >"$TMP/fold.obj" <<'EOF'
+v 0 0 0
+v 1 0 0
+v 0 1 0
+v 0.5 0.001 0
+v 2 0 0
+f 1 2 3
+f 2 1 4
+f 1 2 5
+EOF
+"$BIN" sweep "$TMP/fold.obj" --repair "$TMP/clean.obj" --views 1 >"$TMP/report"
+for field in intersecting_pairs folded_slivers zero_area; do
+    grep -q "\"$field\":1" "$TMP/report" || fail "expected one $field"
+done
+"$BIN" sweep "$TMP/clean.obj" --views 1 --strict >"$TMP/report"
+grep -q '"triangles":1' "$TMP/report" || fail "sliver repair"
+pass "fold and degeneracy counts, repair and recheck"
+
+"$BIN" convert "$TMP/sphere.glb" "$TMP/inner.glb" --scale 0.5
+set +e
+"$BIN" sweep "$TMP/sphere.glb" "$TMP/sphere.glb" --against "$TMP/inner.glb" --against "$TMP/sphere.glb" --views 3 --strict >"$TMP/report"
+RC_SWEEP=$?
+set -e
+[ "$RC_SWEEP" -eq 1 ] || fail "strict sweep exit status"
+grep -q '"frame":0.*"passed":true.*"frame":1.*"passed":false' "$TMP/report" || fail "frame order or clearance gate"
+[ "$(grep -o '"covered_pixels"' "$TMP/report" | wc -l)" -eq 6 ] || fail "view count"
+if "$BIN" sweep "$TMP/sphere.glb" --unsupported 2>"$TMP/err"; then fail "unsupported sweep flag"; fi
+grep -Fq "$HINT" "$TMP/err" || fail "sweep hint"
+pass "moving obstacle clearance, strict failure and per-view output"
 
 echo "==> ALL $PASS CLI E2E TESTS PASSED!"

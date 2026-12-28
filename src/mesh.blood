@@ -411,3 +411,47 @@ pub fn make_torus(major_r: f64, minor_r: f64, major_seg: u32, minor_seg: u32) ->
     ensure_tri_materials(mut m, 0i32)
     m
 }
+
+// Extract a triangle range, optionally culling flagged faces. Return the
+// compact-to-input vertex mapping so weights follow the importer indices.
+pub fn select_faces(m: Mesh, start: u64, count: u64, remove: Vec<bool>) -> (Mesh, Vec<u64>) {
+    let part = Mesh.new(m.source_format)
+    let local_ids = Map.new<u32,u32>()
+    let source = Vec.new<u64>()
+    let t = start
+    while t < start + count {
+        if t >= remove.len() || !remove[t] {
+            let k = 0u64
+            while k < 3u64 {
+                let v = m.indices[t*3u64 + k]
+                if local_ids.lookup(v) is .Some(id) {
+                    part.indices.push(id)
+                } else {
+                    let id = part.vertex_count().to_u32()
+                    local_ids.insert(v,id)
+                    source.push(v.to_u64())
+                    part.positions.push(m.positions[v.to_u64()])
+                    if m.normals.len() == m.vertex_count() { part.normals.push(m.normals[v.to_u64()]) }
+                    if m.uvs.len() == m.vertex_count() { part.uvs.push(m.uvs[v.to_u64()]) }
+                    part.indices.push(id)
+                }
+                k = k + 1u64
+            }
+            part.tri_materials.push(if t < m.tri_materials.len() { m.tri_materials[t] } else { -1i32 })
+        }
+        t = t + 1u64
+    }
+    (part, source)
+}
+
+pub fn append_part(mut out: Mesh, part: Mesh, name: str) {
+    let offset = out.vertex_count().to_u32()
+    out.submeshes.push(SubMesh {
+        name: name.clone(), material_idx: -1i64, tri_start: out.tri_count(), tri_count: part.tri_count(),
+    })
+    for p in part.positions { out.positions.push(p) }
+    for n in part.normals { out.normals.push(n) }
+    for uv in part.uvs { out.uvs.push(uv) }
+    for v in part.indices { out.indices.push(v + offset) }
+    for mat in part.tri_materials { out.tri_materials.push(mat) }
+}

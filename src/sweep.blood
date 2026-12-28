@@ -1,0 +1,93 @@
+namespace blender_blood.sweep
+
+@derive(Copy, Show, std.Json)
+pub struct View {
+    pub backface_pixels: u64,
+    pub hole_pixels: u64,
+    pub covered_pixels: u64,
+}
+
+priv fn orient(a: blender_blood.math3d.Vec3, b: blender_blood.math3d.Vec3, x: f64, y: f64) -> f64 {
+    (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)
+}
+
+// Two-sided orthographic depth buffer. Keep the winding of the nearest
+// surface only, so an occluded back wall cannot trigger a false positive.
+priv fn raster(a: blender_blood.math3d.Vec3, b: blender_blood.math3d.Vec3, c: blender_blood.math3d.Vec3, size: u64, mut depth: Vec<f64>, mut state: Vec<u8>) {
+    let area = orient(a,b,c.x,c.y)
+    if std.f64.abs(area) < 1.0e-12 { return }
+    let lo = a.min(b).min(c)
+    let hi = a.max(b).max(c)
+    let inv = 1.0 / area
+    let y = lo.y.to_u64()
+    while y <= hi.y.to_u64() {
+        let x = lo.x.to_u64()
+        while x <= hi.x.to_u64() {
+            let px = x.to_f64() + 0.5
+            let py = y.to_f64() + 0.5
+            let u = orient(b,c,px,py) * inv
+            let v = orient(c,a,px,py) * inv
+            let w = 1.0 - u - v
+            if u >= -1.0e-10 && v >= -1.0e-10 && w >= -1.0e-10 {
+                let z = a.z*u + b.z*v + c.z*w
+                let idx = y*size + x
+                if z > depth[idx] {
+                    depth[idx] = z
+                    state[idx] = if area > 0.0 { 1u8 } else { 2u8 }
+                }
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+}
+
+priv fn visit(mut state: Vec<u8>, mut queue: Vec<u64>, i: u64) {
+    if state[i] == 0u8 {
+        state[i] = 3u8
+        queue.push(i)
+    }
+}
+
+pub fn measure(m: blender_blood.mesh.Mesh, size: u64, az: f64, el: f64) -> View {
+    let eye = blender_blood.math3d.Vec3.new(std.f64.cos(el)*std.f64.sin(az), std.f64.sin(el), std.f64.cos(el)*std.f64.cos(az))
+    let right = blender_blood.math3d.Vec3.new(std.f64.cos(az), 0.0, -std.f64.sin(az))
+    let up = eye.cross(right)
+    let bounds = blender_blood.mesh.compute_aabb(m)
+    let center = bounds.center()
+    let half = size.to_f64() * 0.5
+    let scale = (half - 2.0) / std.f64.max(bounds.radius(), 1.0e-15)
+    let projected = Vec.with_capacity<blender_blood.math3d.Vec3>(m.vertex_count())
+    for p in m.positions {
+        let d = p.sub(center).scale(scale)
+        projected.push(blender_blood.math3d.Vec3.new(half + d.dot(right), half + d.dot(up), d.dot(eye)))
+    }
+    let state = Vec.filled<u8>(size*size, 0u8)
+    let depth = Vec.filled<f64>(size*size, -1.0e30)
+    let t = 0u64
+    while t < m.indices.len() {
+        raster(projected[m.indices[t].to_u64()], projected[m.indices[t+1u64].to_u64()],
+            projected[m.indices[t+2u64].to_u64()], size, mut depth, mut state)
+        t = t + 3u64
+    }
+    // The projected bounding sphere leaves a margin on all four sides.
+    // Flood exterior background, then count remaining enclosed pixels.
+    let queue = Vec.with_capacity<u64>(state.len())
+    visit(mut state,mut queue,0u64)
+    let i = 0u64
+    while i < queue.len() {
+        let p = queue[i]
+        if p >= size { visit(mut state,mut queue,p-size) }
+        if p+size < state.len() { visit(mut state,mut queue,p+size) }
+        if p%size > 0u64 { visit(mut state,mut queue,p-1u64) }
+        if p%size + 1u64 < size { visit(mut state,mut queue,p+1u64) }
+        i = i + 1u64
+    }
+    let result = View { backface_pixels: 0u64, hole_pixels: 0u64, covered_pixels: 0u64 }
+    for s in state {
+        if s == 0u8 { result.hole_pixels = result.hole_pixels + 1u64 }
+        if s == 2u8 { result.backface_pixels = result.backface_pixels + 1u64 }
+        if s == 1u8 || s == 2u8 { result.covered_pixels = result.covered_pixels + 1u64 }
+    }
+    result
+}

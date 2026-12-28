@@ -242,46 +242,60 @@ priv fn append_mesh_with_transform(
     mut saw_uvs: bool,
     mut saw_normals: bool,
 ) fails { std.Malformed } {
+    // Material batches may share all three vertex accessors. Load them
+    // once per instance instead of duplicating the entire vertex buffer.
+    let loaded = Map.new<str,u64>()
     for prim in mdef.primitives {
         if prim.pos_acc < 0i64 || prim.pos_acc.to_u64() >= accessors.len() {
             continue
         }
-        let pos_vec = read_vec3_accessor(accessors[prim.pos_acc.to_u64()], views, buffers)?
-        let vcount = pos_vec.len()
-        if vcount == 0u64 {
-            continue
-        }
-
-        let nrm_vec = if prim.nrm_acc >= 0i64 && prim.nrm_acc.to_u64() < accessors.len() {
-            saw_normals = true
-            read_vec3_accessor(accessors[prim.nrm_acc.to_u64()], views, buffers)?
-        } else {
-            Vec.new<blender_blood.math3d.Vec3>()
-        }
-
-        let uv_vec = if prim.uv_acc >= 0i64 && prim.uv_acc.to_u64() < accessors.len() {
-            saw_uvs = true
-            read_vec2_accessor(accessors[prim.uv_acc.to_u64()], views, buffers)?
-        } else {
-            Vec.new<blender_blood.math3d.Vec2>()
-        }
-
-        let base_v = out.positions.len().to_u32()
         let tri_start = out.indices.len() / 3u64
-        let vi: u64 = 0u64
-        while vi < vcount {
-            out.positions.push(world_mat.transform_point(pos_vec[vi]))
-            if vi < nrm_vec.len() {
-                out.normals.push(world_mat.transform_dir(nrm_vec[vi]))
-            } else {
-                out.normals.push(blender_blood.math3d.VEC3_ZERO)
+        let pos_id = prim.pos_acc
+        let nrm_id = prim.nrm_acc
+        let uv_id = prim.uv_acc
+        let key = "$pos_id/$nrm_id/$uv_id"
+        let base_v = 0u32
+        let vcount = accessors[pos_id.to_u64()].count
+        if loaded.lookup(key) is .Some(offset) {
+            base_v = offset.to_u32()
+        } else {
+            let pos_vec = read_vec3_accessor(accessors[prim.pos_acc.to_u64()], views, buffers)?
+            vcount = pos_vec.len()
+            if vcount == 0u64 {
+                continue
             }
-            if vi < uv_vec.len() {
-                out.uvs.push(uv_vec[vi])
+
+            let nrm_vec = if prim.nrm_acc >= 0i64 && prim.nrm_acc.to_u64() < accessors.len() {
+                saw_normals = true
+                read_vec3_accessor(accessors[prim.nrm_acc.to_u64()], views, buffers)?
             } else {
-                out.uvs.push(blender_blood.math3d.VEC2_ZERO)
+                Vec.new<blender_blood.math3d.Vec3>()
             }
-            vi = vi + 1u64
+
+            let uv_vec = if prim.uv_acc >= 0i64 && prim.uv_acc.to_u64() < accessors.len() {
+                saw_uvs = true
+                read_vec2_accessor(accessors[prim.uv_acc.to_u64()], views, buffers)?
+            } else {
+                Vec.new<blender_blood.math3d.Vec2>()
+            }
+
+            base_v = out.positions.len().to_u32()
+            let vi: u64 = 0u64
+            while vi < vcount {
+                out.positions.push(world_mat.transform_point(pos_vec[vi]))
+                if vi < nrm_vec.len() {
+                    out.normals.push(world_mat.transform_dir(nrm_vec[vi]))
+                } else {
+                    out.normals.push(blender_blood.math3d.VEC3_ZERO)
+                }
+                if vi < uv_vec.len() {
+                    out.uvs.push(uv_vec[vi])
+                } else {
+                    out.uvs.push(blender_blood.math3d.VEC2_ZERO)
+                }
+                vi = vi + 1u64
+            }
+            loaded.insert(key,base_v.to_u64())
         }
 
         let idx_vec = if prim.idx_acc >= 0i64 && prim.idx_acc.to_u64() < accessors.len() {
@@ -943,8 +957,33 @@ pub fn encode_glb_bytes(m: blender_blood.mesh.Mesh) -> Vec<u8> {
             blender_blood.math3d.push_f32_le(mut bin, uv.y)
         }
     }
-    for idx in m.indices {
-        bin.push_u32_le(idx)
+    // One index accessor per submesh/material, sharing vertex buffers.
+    // Keep first-seen order even if faces alternate materials.
+    let batches = Vec.new<Vec<u32>>()
+    let materials = Vec.new<i32>()
+    let groups = Map.new<u64,u64>()
+    let group = 0u64
+    let t = 0u64
+    while t < m.tri_count() {
+        if group + 1u64 < m.submeshes.len() && m.submeshes[group + 1u64].tri_start == t {
+            group = group + 1u64
+        }
+        let mat = if t < m.tri_materials.len() { m.tri_materials[t] } else { -1i32 }
+        let slot = if mat >= 0i32 { mat.to_u64() + 1u64 } else { 0u64 }
+        let key = (group << 32u64) | slot
+        let batch = groups.lookup(key) ?? batches.len()
+        if batch == batches.len() {
+            groups.insert(key,batch)
+            batches.push(Vec.new<u32>())
+            materials.push(mat)
+        }
+        batches[batch].push(m.indices[t*3u64])
+        batches[batch].push(m.indices[t*3u64 + 1u64])
+        batches[batch].push(m.indices[t*3u64 + 2u64])
+        t = t + 1u64
+    }
+    for batch in batches {
+        for idx in batch { bin.push_u32_le(idx) }
     }
     while bin.len() % 4u64 != 0u64 {
         bin.push_byte(0u8)
@@ -986,14 +1025,23 @@ pub fn encode_glb_bytes(m: blender_blood.mesh.Mesh) -> Vec<u8> {
     let idx_acc_id: i64 = -1i64
     if icount > 0u64 { idx_acc_id = next_acc.to_i64(); next_acc = next_acc + 1u64 }
 
-    // Mesh primitive
-    js.push_str("\"meshes\":[{\"name\":\"Mesh\",\"primitives\":[{\"attributes\":{\"POSITION\":0")
-    if nrm_acc_id >= 0i64 { js.push_str(",\"NORMAL\":"); js.push_i64(nrm_acc_id) }
-    if uv_acc_id >= 0i64 { js.push_str(",\"TEXCOORD_0\":"); js.push_i64(uv_acc_id) }
-    js.push_byte(125u8)
-    if idx_acc_id >= 0i64 { js.push_str(",\"indices\":"); js.push_i64(idx_acc_id) }
-    if has_mat { js.push_str(",\"material\":0") }
-    js.push_str("}]}],")
+    js.push_str("\"meshes\":[{\"name\":\"Mesh\",\"primitives\":[")
+    let bi = 0u64
+    while bi < batches.len() || bi == 0u64 {
+        if bi > 0u64 { js.push_byte(44u8) }
+        js.push_str("{\"attributes\":{\"POSITION\":0")
+        if nrm_acc_id >= 0i64 { js.push_str(",\"NORMAL\":"); js.push_i64(nrm_acc_id) }
+        if uv_acc_id >= 0i64 { js.push_str(",\"TEXCOORD_0\":"); js.push_i64(uv_acc_id) }
+        js.push_byte(125u8)
+        if idx_acc_id >= 0i64 { js.push_str(",\"indices\":"); js.push_i64(idx_acc_id + bi.to_i64()) }
+        if bi < materials.len() && materials[bi] >= 0i32 && materials[bi].to_u64() < m.materials.len() {
+            js.push_str(",\"material\":")
+            js.push_i64(materials[bi].to_i64())
+        }
+        js.push_byte(125u8)
+        bi = bi + 1u64
+    }
+    js.push_str("]}],")
 
     // Buffers
     js.push_str("\"buffers\":[{\"byteLength\":"); js.push_u64(bin.len()); js.push_str("}],")
@@ -1036,9 +1084,12 @@ pub fn encode_glb_bytes(m: blender_blood.mesh.Mesh) -> Vec<u8> {
         js.push_str(",\"componentType\":5126,\"count\":"); js.push_u64(vcount); js.push_str(",\"type\":\"VEC2\"}")
         bv_cursor = bv_cursor + 1u64
     }
-    if icount > 0u64 {
+    let offset = 0u64
+    for batch in batches {
         js.push_str(",{\"bufferView\":"); js.push_u64(bv_cursor)
-        js.push_str(",\"componentType\":5125,\"count\":"); js.push_u64(icount); js.push_str(",\"type\":\"SCALAR\"}")
+        js.push_str(",\"byteOffset\":"); js.push_u64(offset)
+        js.push_str(",\"componentType\":5125,\"count\":"); js.push_u64(batch.len()); js.push_str(",\"type\":\"SCALAR\"}")
+        offset = offset + batch.len()*4u64
     }
     js.push_str("]}")
 
