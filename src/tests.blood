@@ -988,3 +988,16 @@ test "compare_pair and compose_grid produce expected sheet dimensions" {
     let grid = blender_blood.shoot.compose_grid(tiles, ["L", "R"], 2u32, 40u32, 50u32, 4u32, 30u32, "GRID")
     assert grid.width == 92u32 && grid.height == 112u32
 }
+
+test "decode_custom_normal_short2 keeps hemisphere and matches signed azimuth" {
+    let base_n = blender_blood.math3d.Vec3.new(0.0, 0.0, 1.0)
+    let ref_dir = blender_blood.math3d.Vec3.new(1.0, 0.0, 0.0)
+    // Large c0 > 16384 (~73.4 deg tilt) must stay in the forward hemisphere (dot(n, base_n) > 0)
+    let n1 = blender_blood.fmt_blend.decode_custom_normal_short2(base_n, ref_dir, 26669i16, -16384i16)
+    assert n1.dot(base_n) > 0.25 && n1.dot(base_n) < 0.32
+    // Negative c1 = -16384 (-pi/2) rotates toward +ref_dir
+    assert n1.x > 0.94 && std.f64.abs(n1.y) < 1.0e-3
+    // Positive c1 = +16384 (+pi/2) rotates toward -ref_dir
+    let n2 = blender_blood.fmt_blend.decode_custom_normal_short2(base_n, ref_dir, 16384i16, 16384i16)
+    assert n2.dot(base_n) > 0.70 && n2.x < -0.70 && std.f64.abs(n2.y) < 1.0e-3
+}
