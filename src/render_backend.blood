@@ -1,7 +1,7 @@
 namespace blender_blood.render_backend
 
 // Portable multi-threaded tile scheduler (POSIX pthreads / Win32 threads)
-// and optional runtime-loaded GPU compute backend (CUDA PTX / Vulkan probe)
+// and optional GPU compute backend (Apple Metal / CUDA PTX / Vulkan probe)
 // with automatic multi-threaded CPU fallback.
 
 @derive(Copy, Eq, Show)
@@ -10,6 +10,7 @@ pub enum GpuBackend {
     Cpu,
     Cuda,
     Vulkan,
+    Metal,
 }
 
 pub const NODE_FLOATS: u64 = 8u64
@@ -29,6 +30,7 @@ pub shareable extern service NativeBackend {
     fn mt_dispatch_tiles(width: u32, height: u32, tile_size: u32, threads: u32, cb_fn: u64, ctx: u64) -> i32 = "bb_mt_dispatch_tiles";
     fn gpu_cuda_available() -> i32 = "bb_gpu_cuda_available";
     fn gpu_vulkan_available() -> i32 = "bb_gpu_vulkan_available";
+    fn gpu_metal_available() -> i32 = "bb_gpu_metal_available";
     fn gpu_active_backend_id(backend_req: i32) -> i32 = "bb_gpu_active_backend_id";
     fn gpu_probe_json(mut out_buf: [u8]) -> i32 = "bb_gpu_probe_json";
     fn backend_trace_pt(
@@ -62,6 +64,7 @@ pub fn backend_id(b: GpuBackend) -> i32 {
         GpuBackend.Cpu => 1i32,
         GpuBackend.Cuda => 2i32,
         GpuBackend.Vulkan => 3i32,
+        GpuBackend.Metal => 4i32,
     }
 }
 
@@ -70,6 +73,7 @@ pub fn backend_from_id(id: i32) -> GpuBackend {
         1i32 => GpuBackend.Cpu,
         2i32 => GpuBackend.Cuda,
         3i32 => GpuBackend.Vulkan,
+        4i32 => GpuBackend.Metal,
         _ => GpuBackend.Auto,
     }
 }
@@ -80,6 +84,7 @@ pub fn backend_name(b: GpuBackend) -> str {
         GpuBackend.Cpu => "cpu",
         GpuBackend.Cuda => "cuda",
         GpuBackend.Vulkan => "vulkan",
+        GpuBackend.Metal => "metal",
     }
 }
 
@@ -89,6 +94,7 @@ pub fn parse_gpu_backend(raw: str) -> Option<GpuBackend> {
     if low == "cpu" { return .Some(GpuBackend.Cpu) }
     if low == "cuda" || low == "ptx" { return .Some(GpuBackend.Cuda) }
     if low == "vulkan" || low == "vk" { return .Some(GpuBackend.Vulkan) }
+    if low == "metal" || low == "mtl" { return .Some(GpuBackend.Metal) }
     .None
 }
 
@@ -152,6 +158,10 @@ pub fn vulkan_available() -> bool needs { NativeBackend } {
     NativeBackend.gpu_vulkan_available() != 0i32
 }
 
+pub fn metal_available() -> bool needs { NativeBackend } {
+    NativeBackend.gpu_metal_available() != 0i32
+}
+
 pub fn dispatch_rows(total_rows: u32, chunk_rows: u32, threads: u32, cb_fn: u64, ctx: u64) -> i32 needs { NativeBackend } {
     NativeBackend.mt_parallel_for_rows(total_rows, chunk_rows, threads, cb_fn, ctx)
 }
@@ -177,7 +187,7 @@ pub fn gpu_probe_json() -> str needs { NativeBackend } {
 }
 
 // High-level flat C-ABI path-tracer dispatch matching the shared PtBvh / AreaLight / PtEnv layout.
-// Returns the active backend id (1 = cpu, 2 = cuda, 3 = vulkan) or negative error code.
+// Returns the active backend id (1 = cpu, 2 = cuda, 3 = vulkan, 4 = metal) or negative error code.
 pub fn trace_pt_flat(
     nodes: [f32],
     tris: [f32],
@@ -369,11 +379,13 @@ pub fn run_gpu_info(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.
     let cpus = cpu_threads()
     let mt = thread_backend()
     let active = backend_name(active_backend(GpuBackend.Auto))
+    let metal_ok = if metal_available() { "yes" } else { "no" }
     let cuda_ok = if cuda_available() { "yes" } else { "no" }
     let vk_ok = if vulkan_available() { "yes" } else { "no" }
     let msg = "blender-blood compute backends\n"
     msg.push("  cpu_threads:    $cpus ($mt)\n")
     msg.push("  active_backend: $active\n")
+    msg.push("  metal:          $metal_ok\n")
     msg.push("  cuda:           $cuda_ok\n")
     msg.push("  vulkan:         $vk_ok\n")
     msg.push("  probe:          $json\n")
@@ -388,9 +400,9 @@ priv fn parse_f64_opt(s: str) -> Option<f64> {
     try { Option.Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => Option.None }
 }
 
-// Multi-threaded BVH path-trace render command (with optional CUDA PTX dispatch).
+// Multi-threaded BVH path-trace render command (with Metal / CUDA PTX GPU dispatch).
 // Usage: blender-blood mt-render <in> <out.png> [--width W] [--height H] [--samples S]
-//        [--bounces B] [--threads N] [--gpu auto|cpu|cuda|vulkan] [--angle DEG]
+//        [--bounces B] [--threads N] [--gpu auto|cpu|metal|cuda|vulkan] [--angle DEG]
 //        [--elevation DEG] [--fov DEG] [--no-floor] [--no-denoise] [--transparent]
 pub fn run_mt_render(args: Vec<str>) -> i32
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, NativeBackend }
@@ -436,7 +448,7 @@ pub fn run_mt_render(args: Vec<str>) -> i32
         }
         if a == "--gpu" && i + 1u64 < args.len() {
             let .Some(b) = parse_gpu_backend(args[i + 1u64]) else {
-                std.sys.Stdio.eprintln("blender-blood mt-render: invalid --gpu value (expected auto|cpu|cuda|vulkan)")
+                std.sys.Stdio.eprintln("blender-blood mt-render: invalid --gpu value (expected auto|cpu|metal|cuda|vulkan)")
                 return 2i32
             }
             req_gpu = .Some(b)
@@ -465,7 +477,7 @@ pub fn run_mt_render(args: Vec<str>) -> i32
     }
 
     if in_path.is_empty() || out_path.is_empty() {
-        std.sys.Stdio.eprintln("blender-blood mt-render: usage: blender-blood mt-render <in> <out.png> [--width W] [--height H] [--samples S] [--bounces B] [--threads N] [--gpu auto|cpu|cuda|vulkan]")
+        std.sys.Stdio.eprintln("blender-blood mt-render: usage: blender-blood mt-render <in> <out.png> [--width W] [--height H] [--samples S] [--bounces B] [--threads N] [--gpu auto|cpu|metal|cuda|vulkan]")
         return 2i32
     }
 

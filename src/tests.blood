@@ -1936,6 +1936,11 @@ test "render_backend parsing, thread resolution, and GPU probe json" {
     assert blender_blood.render_backend.parse_gpu_backend("cuda") == .Some(blender_blood.render_backend.GpuBackend.Cuda)
     assert blender_blood.render_backend.parse_gpu_backend("ptx") == .Some(blender_blood.render_backend.GpuBackend.Cuda)
     assert blender_blood.render_backend.parse_gpu_backend("vulkan") == .Some(blender_blood.render_backend.GpuBackend.Vulkan)
+    assert blender_blood.render_backend.parse_gpu_backend("metal") == .Some(blender_blood.render_backend.GpuBackend.Metal)
+    assert blender_blood.render_backend.parse_gpu_backend("MTL") == .Some(blender_blood.render_backend.GpuBackend.Metal)
+    assert blender_blood.render_backend.backend_id(blender_blood.render_backend.GpuBackend.Metal) == 4i32
+    assert blender_blood.render_backend.backend_from_id(4i32) == blender_blood.render_backend.GpuBackend.Metal
+    assert blender_blood.render_backend.backend_name(blender_blood.render_backend.GpuBackend.Metal) == "metal"
     assert blender_blood.render_backend.parse_gpu_backend("bogus").is_none()
 
     let p = blender_blood.render_backend.pack_pt_params(
@@ -1962,6 +1967,7 @@ test "render_backend parsing, thread resolution, and GPU probe json" {
         assert json.contains("\"cpu_threads\":")
         assert json.contains("\"thread_backend\":")
         assert json.contains("\"active_backend\":")
+        assert json.contains("\"metal\":")
         assert json.contains("\"cuda\":")
         assert json.contains("\"vulkan\":")
     }
@@ -1994,6 +2000,42 @@ test "render_backend multi-threaded BVH path trace determinism (1 thread vs 4 th
             i = i + 1u64
         }
         assert non_zero > 500u64
+    }
+}
+
+test "render_backend Metal GPU vs CPU parity (when Metal available)" {
+    let sphere = blender_blood.mesh.make_uv_sphere(1.0, 12u32, 16u32)
+    provide { blender_blood.render_backend.NativeBackend } {
+        if !blender_blood.render_backend.metal_available() {
+            return
+        }
+        assert blender_blood.render_backend.active_backend(blender_blood.render_backend.GpuBackend.Auto) == blender_blood.render_backend.GpuBackend.Metal
+        let (fb_cpu, b_cpu) = blender_blood.render_backend.render_mesh_pt_mt(
+            sphere, 64u32, 64u32, 35.0, 20.0, 38.0,
+            8u32, 3u32, blender_blood.render_backend.GpuBackend.Cpu, 4u32,
+            true, true, false,
+        )
+        let (fb_mtl, b_mtl) = blender_blood.render_backend.render_mesh_pt_mt(
+            sphere, 64u32, 64u32, 35.0, 20.0, 38.0,
+            8u32, 3u32, blender_blood.render_backend.GpuBackend.Metal, 0u32,
+            true, true, false,
+        )
+        assert b_cpu == blender_blood.render_backend.GpuBackend.Cpu
+        assert b_mtl == blender_blood.render_backend.GpuBackend.Metal
+        assert fb_cpu.pixels.len() == fb_mtl.pixels.len()
+        let i: u64 = 0u64
+        let sum_abs: u64 = 0u64
+        let ch_count: u64 = 0u64
+        while i < fb_cpu.pixels.len() {
+            let a = fb_cpu.pixels[i].to_i64()
+            let b = fb_mtl.pixels[i].to_i64()
+            let d = if a >= b { a - b } else { b - a }
+            sum_abs = sum_abs + d.to_u64()
+            ch_count = ch_count + 1u64
+            i = i + 1u64
+        }
+        let mean_abs = sum_abs.to_f64() / ch_count.to_f64()
+        assert mean_abs < 4.0
     }
 }
 

@@ -88,6 +88,7 @@ extern "C" {
 #define BB_BACKEND_CPU    1
 #define BB_BACKEND_CUDA   2
 #define BB_BACKEND_VULKAN 3
+#define BB_BACKEND_METAL  4
 
 typedef void (*bb_row_cb)(uint32_t y0, uint32_t y1, void *ctx);
 typedef void (*bb_tile_cb)(
@@ -174,9 +175,32 @@ int32_t bb_backend_render_mesh_pt(
     uint8_t *out_rgba, size_t out_len
 );
 
-// GPU backend probe/dispatch hooks (c/gpu_backend.c)
+// GPU backend probe/dispatch hooks (c/gpu_backend.c & c/metal_backend.m)
+typedef struct {
+    int32_t available;
+    int32_t kernel_ready;
+    int32_t unified_memory;
+    int32_t raytracing_hw;
+    uint64_t working_set_mb;
+    uint64_t max_buffer_mb;
+    char name[256];
+} bb_metal_info;
+
+#if defined(__APPLE__)
+int32_t bb_metal_probe(bb_metal_info *out_info);
+int32_t bb_metal_render_pt(const bb_pt_job *job);
+int32_t bb_metal_render_pt_tex(
+    const bb_pt_job *job,
+    const uint8_t *tex_data,
+    size_t tex_data_bytes,
+    const uint32_t *tex_meta,
+    uint32_t tex_count
+);
+#endif
+
 int32_t bb_gpu_cuda_available(void);
 int32_t bb_gpu_vulkan_available(void);
+int32_t bb_gpu_metal_available(void);
 int32_t bb_gpu_active_backend_id(int32_t backend_req);
 int32_t bb_gpu_dispatch_pt(const bb_pt_job *job, int32_t backend_req);
 int32_t bb_gpu_probe_json(uint8_t *out_buf, size_t out_cap);

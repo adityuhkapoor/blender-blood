@@ -37,7 +37,7 @@ priv fn run_info() -> i32
     msg.push("platform: $plat/$arch (cpus=$cpus, threads=$mt_name/$mt_cpus, gpu=$gpu_active)\n")
     msg.push("upstream_blender: $real_bin\n")
     msg.push("formats: glb, gltf, obj+mtl, stl (bin/ascii), ply (bin/ascii), fbx (binary 7.x), blend (raw/gzip/zstd + SDNA)\n")
-    msg.push("features: inspect, audit (--max-tris), convert (incl. .blend in/out, .gltf, axis/rotate/translate), merge, modify (mirror/array/solidify/subdivide/bevel), decimate (weighted QEM), sweep, lod, build (author/bevel/UV/normals/materials/pose), render (PBR+shadow+SSAO+IBL), card (HDRI/IBL, 3pt+rim, atmospheric backdrop, reflective floor, batch sizes), mt-render (pthreads/Win32 BVH PT + optional CUDA/Vulkan), gpu-info, turntable, fallback-stats/gaps, safe execv fallback\n")
+    msg.push("features: inspect, audit (--max-tris), convert (incl. .blend in/out, .gltf, axis/rotate/translate), merge, modify (mirror/array/solidify/subdivide/bevel), decimate (weighted QEM), sweep, lod, build (author/bevel/UV/normals/materials/pose), render (PBR+shadow+SSAO+IBL), card (HDRI/IBL, 3pt+rim, atmospheric backdrop, reflective floor, batch sizes), mt-render (Metal GPU / pthreads / Win32 BVH PT + optional CUDA/Vulkan), gpu-info, turntable, fallback-stats/gaps, safe execv fallback\n")
     write_out_quiet(msg)
 }
 

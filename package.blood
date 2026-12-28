@@ -10,6 +10,9 @@ Package {
             c_flags: ["-O3"]
         }
         macos: Link {
+            c_sources: ["c/metal_backend.m"]
+            c_flags: ["-O3", "-fobjc-arc"]
+            frameworks: ["Metal", "Foundation"]
             ld_flags: ["-pthread"]
         }
         linux: Link {
