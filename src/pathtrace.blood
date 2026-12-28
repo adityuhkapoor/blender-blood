@@ -834,7 +834,7 @@ pub fn build_pt_bvh(sc: blender_blood.render.RenderScene) -> PtBvh {
 // ---------------------------------------------------------------------------
 
 // Pack BVH nodes as 8 f32/node: min.xyz, left_or_first_bits, max.xyz, right_or_count_bits.
-// High bit (0x80000000) in slot 7 indicates internal node; low 31 bits = right child index.
+// Slot 7 encodes leaf count (> 0) or internal node right child index as two's-complement negative (-right).
 pub fn pack_bvh_nodes_f32(bvh: PtBvh) -> Vec<f32> {
     let out = Vec.with_capacity<f32>(bvh.nodes.len() * 8u64)
     for node in bvh.nodes {
@@ -852,7 +852,8 @@ pub fn pack_bvh_nodes_f32(bvh: PtBvh) -> Vec<f32> {
             out.push(node.bmax.x.to_f32())
             out.push(node.bmax.y.to_f32())
             out.push(node.bmax.z.to_f32())
-            out.push(std.f32.from_bits(0x80000000u32 | (node.right & 0x7FFFFFFFu32)))
+            let neg_right: i32 = 0i32 - node.right.to_i32()
+            out.push(std.f32.from_bits(neg_right.to_u32()))
         }
     }
     out
@@ -902,15 +903,19 @@ pub fn pack_materials_f32(sc: blender_blood.render.RenderScene, extras: PtSceneE
     out
 }
 
-// Pack area lights as 20 f32/light: pos.xyz, half_w, dir.xyz, half_h, u.xyz, intensity, v.xyz, 0, color.rgb, 0.
+// Pack area lights as 20 f32/light matching c/render_mt.h:
+//   [0..2] pos.xyz, [3] half_w, [4..6] dir.xyz, [7] half_h,
+//   [8..10] u.xyz, [11] intensity, [12..14] v.xyz,
+//   [15..17] color.rgb, [18] spot_outer_cos (-1.0 = non-spot), [19] spot_inner_cos (-1.0 = non-spot).
 pub fn pack_lights_f32(lights: [AreaLight]) -> Vec<f32> {
     let out = Vec.with_capacity<f32>(lights.len() * 20u64)
     for l in lights {
         out.push(l.pos.x.to_f32()); out.push(l.pos.y.to_f32()); out.push(l.pos.z.to_f32()); out.push(l.half_w.to_f32())
         out.push(l.dir.x.to_f32()); out.push(l.dir.y.to_f32()); out.push(l.dir.z.to_f32()); out.push(l.half_h.to_f32())
         out.push(l.u.x.to_f32()); out.push(l.u.y.to_f32()); out.push(l.u.z.to_f32()); out.push(l.intensity.to_f32())
-        out.push(l.v.x.to_f32()); out.push(l.v.y.to_f32()); out.push(l.v.z.to_f32()); out.push(0.0f32)
-        out.push(l.color[0u64].to_f32()); out.push(l.color[1u64].to_f32()); out.push(l.color[2u64].to_f32()); out.push(0.0f32)
+        out.push(l.v.x.to_f32()); out.push(l.v.y.to_f32()); out.push(l.v.z.to_f32())
+        out.push(l.color[0u64].to_f32()); out.push(l.color[1u64].to_f32()); out.push(l.color[2u64].to_f32())
+        out.push(-1.0f32); out.push(-1.0f32)
     }
     out
 }

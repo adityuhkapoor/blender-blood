@@ -394,6 +394,96 @@ static inline uint8_t bb_lin_to_srgb_u8(float x) {
     return (uint8_t)v;
 }
 
+static inline float bb_srgb_to_lin(float c) {
+    return (c <= 0.04045f) ? (c * (1.0f / 12.92f)) : powf(fmaxf((c + 0.055f) * (1.0f / 1.055f), 0.0f), 2.4f);
+}
+
+static inline void bb_unpack_mat_tex_indices(float raw, int32_t *out_albedo, int32_t *out_rough) {
+    if (raw < 0.0f) {
+        *out_albedo = -1;
+        *out_rough = -1;
+        return;
+    }
+    if (raw < 65536.0f) {
+        *out_albedo = (int32_t)raw;
+        *out_rough = -1;
+        return;
+    }
+    uint32_t code = (uint32_t)(raw - 65536.0f + 0.5f);
+    uint32_t ap1 = code & 0x7FFu;
+    uint32_t rp1 = (code >> 11u) & 0x7FFu;
+    *out_albedo = (ap1 == 0u) ? -1 : (int32_t)(ap1 - 1u);
+    *out_rough  = (rp1 == 0u) ? -1 : (int32_t)(rp1 - 1u);
+}
+
+static inline bb_v3 bb_tex_fetch_rgb(
+    const uint8_t *tex_data,
+    size_t byte_offset,
+    uint32_t tw,
+    uint32_t bpp,
+    uint32_t px,
+    uint32_t py,
+    int is_linear
+) {
+    size_t idx = byte_offset + ((size_t)py * (size_t)tw + (size_t)px) * (size_t)bpp;
+    float r = (float)tex_data[idx] * (1.0f / 255.0f);
+    float g = (float)tex_data[idx + 1u] * (1.0f / 255.0f);
+    float b = (float)tex_data[idx + 2u] * (1.0f / 255.0f);
+    if (is_linear) {
+        return v3(r, g, b);
+    }
+    return v3(bb_srgb_to_lin(r), bb_srgb_to_lin(g), bb_srgb_to_lin(b));
+}
+
+static bb_v3 bb_sample_tex_bilinear(
+    const bb_pt_job *job,
+    int32_t tex_idx,
+    float u_in,
+    float v_in,
+    int force_linear
+) {
+    if (!job->tex_data || !job->tex_meta || tex_idx < 0 || (uint32_t)tex_idx >= job->tex_count) {
+        return v3(1.0f, 1.0f, 1.0f);
+    }
+    size_t base_m = (size_t)tex_idx * BB_PT_TEX_META_INTS;
+    size_t byte_offset = (size_t)job->tex_meta[base_m];
+    uint32_t tw = job->tex_meta[base_m + 1u];
+    uint32_t th = job->tex_meta[base_m + 2u];
+    uint32_t flags = job->tex_meta[base_m + 3u];
+    if (tw == 0u || th == 0u) return v3(1.0f, 1.0f, 1.0f);
+    uint32_t bpp = ((flags & BB_TEX_FLAG_RGB8) != 0u) ? 3u : 4u;
+    size_t tex_bytes = (size_t)tw * (size_t)th * (size_t)bpp;
+    if (byte_offset > job->tex_data_bytes || tex_bytes > job->tex_data_bytes - byte_offset) {
+        return v3(1.0f, 1.0f, 1.0f);
+    }
+
+    float u = u_in - floorf(u_in);
+    float v = v_in - floorf(v_in);
+    if ((flags & BB_TEX_FLAG_FLIP_V) != 0u) v = 1.0f - v;
+
+    float fx = u * (float)tw - 0.5f;
+    float fy = v * (float)th - 0.5f;
+    int32_t x0 = (int32_t)floorf(fx);
+    int32_t y0 = (int32_t)floorf(fy);
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    int32_t itw = (int32_t)tw;
+    int32_t ith = (int32_t)th;
+    uint32_t ix0 = (uint32_t)(((x0 % itw) + itw) % itw);
+    uint32_t iy0 = (uint32_t)(((y0 % ith) + ith) % ith);
+    uint32_t ix1 = (ix0 + 1u < tw) ? (ix0 + 1u) : 0u;
+    uint32_t iy1 = (iy0 + 1u < th) ? (iy0 + 1u) : 0u;
+
+    int is_linear = force_linear || ((flags & BB_TEX_FLAG_LINEAR) != 0u);
+    bb_v3 c00 = bb_tex_fetch_rgb(job->tex_data, byte_offset, tw, bpp, ix0, iy0, is_linear);
+    bb_v3 c10 = bb_tex_fetch_rgb(job->tex_data, byte_offset, tw, bpp, ix1, iy0, is_linear);
+    bb_v3 c01 = bb_tex_fetch_rgb(job->tex_data, byte_offset, tw, bpp, ix0, iy1, is_linear);
+    bb_v3 c11 = bb_tex_fetch_rgb(job->tex_data, byte_offset, tw, bpp, ix1, iy1, is_linear);
+    bb_v3 cx0 = v3(lerpf(c00.x, c10.x, tx), lerpf(c00.y, c10.y, tx), lerpf(c00.z, c10.z, tx));
+    bb_v3 cx1 = v3(lerpf(c01.x, c11.x, tx), lerpf(c01.y, c11.y, tx), lerpf(c01.z, c11.z, tx));
+    return v3(lerpf(cx0.x, cx1.x, ty), lerpf(cx0.y, cx1.y, ty), lerpf(cx0.z, cx1.z, ty));
+}
+
 // ---------------------------------------------------------------------------
 // Environment (equirectangular HDR or procedural studio softbox dome)
 // ---------------------------------------------------------------------------
@@ -446,9 +536,11 @@ typedef struct {
     int is_floor;
     bb_v3 pos;
     bb_v3 nrm;
+    float uv_x;
+    float uv_y;
 } bb_hit;
 
-static inline int bb_ray_aabb(bb_v3 ro, bb_v3 inv_d, bb_v3 bmin, bb_v3 bmax, float tmax) {
+static inline int bb_ray_aabb_t(bb_v3 ro, bb_v3 inv_d, bb_v3 bmin, bb_v3 bmax, float tmax, float *out_tmin) {
     float tx0 = (bmin.x - ro.x) * inv_d.x;
     float tx1 = (bmax.x - ro.x) * inv_d.x;
     float tmin = fminf(tx0, tx1);
@@ -464,7 +556,22 @@ static inline int bb_ray_aabb(bb_v3 ro, bb_v3 inv_d, bb_v3 bmin, bb_v3 bmax, flo
     tmin = fmaxf(tmin, fminf(tz0, tz1));
     thit = fminf(thit, fmaxf(tz0, tz1));
 
+    *out_tmin = tmin;
     return thit >= fmaxf(tmin, 0.0f) && tmin <= tmax;
+}
+
+static inline int bb_ray_aabb(bb_v3 ro, bb_v3 inv_d, bb_v3 bmin, bb_v3 bmax, float tmax) {
+    float tmin = 0.0f;
+    return bb_ray_aabb_t(ro, inv_d, bmin, bmax, tmax, &tmin);
+}
+
+static inline int32_t bb_decode_right_child(int32_t rc) {
+    uint32_t bits;
+    memcpy(&bits, &rc, sizeof(bits));
+    if ((bits & 0xC0000000u) == 0x80000000u) {
+        return (int32_t)(bits & 0x3FFFFFFFu);
+    }
+    return -rc;
 }
 
 static inline int bb_ray_tri(bb_v3 ro, bb_v3 rd, const float *tri, float tmax, float *out_t, float *out_u, float *out_v) {
@@ -473,7 +580,7 @@ static inline int bb_ray_tri(bb_v3 ro, bb_v3 rd, const float *tri, float tmax, f
     bb_v3 e2 = v3(tri[6], tri[7], tri[8]);
     bb_v3 h = v3_cross(rd, e2);
     float a = v3_dot(e1, h);
-    if (fabsf(a) < 1.0e-7f) return 0;
+    if (fabsf(a) < 1.0e-10f) return 0;
     float f = 1.0f / a;
     bb_v3 s = v3_sub(ro, p0);
     float u = f * v3_dot(s, h);
@@ -527,10 +634,27 @@ static int bb_trace_closest(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, float tmax
                     }
                 }
             } else {
-                int32_t right = -rc;
-                if (sp + 2 < 64) {
-                    stack[sp++] = right;
-                    stack[sp++] = lf;
+                int32_t right = bb_decode_right_child(rc);
+                if (lf >= 0 && (size_t)lf < job->node_count && right >= 0 && (size_t)right < job->node_count) {
+                    const float *nl = job->nodes + (size_t)lf * BB_PT_NODE_FLOATS;
+                    const float *nr = job->nodes + (size_t)right * BB_PT_NODE_FLOATS;
+                    float tl = 0.0f, tr = 0.0f;
+                    int hl = bb_ray_aabb_t(ro, inv_d, v3(nl[0], nl[1], nl[2]), v3(nl[4], nl[5], nl[6]), hit->t, &tl);
+                    int hr = bb_ray_aabb_t(ro, inv_d, v3(nr[0], nr[1], nr[2]), v3(nr[4], nr[5], nr[6]), hit->t, &tr);
+                    if (hl && hr) {
+                        if (tl < tr) {
+                            if (sp + 2 < 64) { stack[sp++] = right; stack[sp++] = lf; }
+                        } else {
+                            if (sp + 2 < 64) { stack[sp++] = lf; stack[sp++] = right; }
+                        }
+                    } else if (hl) {
+                        if (sp + 1 < 64) stack[sp++] = lf;
+                    } else if (hr) {
+                        if (sp + 1 < 64) stack[sp++] = right;
+                    }
+                } else {
+                    if (right >= 0 && (size_t)right < job->node_count && sp + 1 < 64) stack[sp++] = right;
+                    if (lf >= 0 && (size_t)lf < job->node_count && sp + 1 < 64) stack[sp++] = lf;
                 }
             }
         }
@@ -549,6 +673,8 @@ static int bb_trace_closest(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, float tmax
                     hit->is_floor = 1;
                     hit->pos = fp;
                     hit->nrm = v3(0.0f, 1.0f, 0.0f);
+                    hit->uv_x = 0.0f;
+                    hit->uv_y = 0.0f;
                 }
             }
         }
@@ -567,6 +693,8 @@ static int bb_trace_closest(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, float tmax
         }
         hit->nrm = v3_norm(n);
         if (v3_dot(hit->nrm, rd) > 0.0f) hit->nrm = v3_scale(hit->nrm, -1.0f);
+        hit->uv_x = tri[18] * w + tri[20] * hit->u + tri[22] * hit->v;
+        hit->uv_y = tri[19] * w + tri[21] * hit->u + tri[23] * hit->v;
         return 1;
     }
     return hit->is_floor;
@@ -600,10 +728,9 @@ static int bb_trace_occluded(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, float tma
                 }
             }
         } else {
-            if (sp + 2 < 64) {
-                stack[sp++] = -rc;
-                stack[sp++] = lf;
-            }
+            int32_t right = bb_decode_right_child(rc);
+            if (right >= 0 && (size_t)right < job->node_count && sp + 1 < 64) stack[sp++] = right;
+            if (lf >= 0 && (size_t)lf < job->node_count && sp + 1 < 64) stack[sp++] = lf;
         }
     }
     return 0;
@@ -621,10 +748,62 @@ static bb_v3 bb_trace_ray(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, uint32_t *rn
 
     for (uint32_t bounce = 0; bounce < max_bounces; ++bounce) {
         bb_hit hit;
-        if (!bb_trace_closest(job, ro, rd, 1.0e20f, &hit)) {
+        memset(&hit, 0, sizeof(hit));
+        int did_hit = bb_trace_closest(job, ro, rd, 1.0e20f, &hit);
+
+        // Optional homogeneous volumetric spotlight cone/beam scattering on primary ray.
+        if (bounce == 0u) {
+            float vol_density = job->params[30];
+            if (vol_density > 1.0e-5f && job->light_count > 0u && job->lights) {
+                float t_march_end = did_hit ? fminf(hit.t, 40.0f) : 40.0f;
+                const uint32_t VOL_STEPS = 8u;
+                float dt = t_march_end / (float)VOL_STEPS;
+                float g = 0.55f;
+                float g2 = g * g;
+                float jitter = bb_rng_f32(rng);
+                for (uint32_t vs = 0u; vs < VOL_STEPS; ++vs) {
+                    float t_s = ((float)vs + jitter) * dt;
+                    bb_v3 vp = v3_add(ro, v3_scale(rd, t_s));
+                    float trans = expf(-vol_density * t_s);
+                    for (size_t li = 0u; li < job->light_count; ++li) {
+                        const float *l = job->lights + li * BB_PT_LIGHT_FLOATS;
+                        float spot_outer = l[18];
+                        float spot_inner = l[19];
+                        if (spot_outer <= 0.0f && spot_inner <= 0.0f) continue;
+                        bb_v3 lpos = v3(l[0], l[1], l[2]);
+                        bb_v3 ldir = v3(l[4], l[5], l[6]);
+                        float intensity = l[11];
+                        bb_v3 lcol = v3(l[15], l[16], l[17]);
+                        bb_v3 to_l = v3_sub(lpos, vp);
+                        float d2 = v3_dot(to_l, to_l);
+                        if (d2 < 1.0e-4f) continue;
+                        float dist = sqrtf(d2);
+                        bb_v3 wi = v3_scale(to_l, 1.0f / dist);
+                        float cos_theta = -v3_dot(ldir, wi);
+                        if (cos_theta <= spot_outer) continue;
+                        float span = fmaxf(spot_inner - spot_outer, 1.0e-4f);
+                        float st = clampf((cos_theta - spot_outer) / span, 0.0f, 1.0f);
+                        float cone = st * st * (3.0f - 2.0f * st);
+                        if (!bb_trace_occluded(job, vp, wi, dist - 0.004f)) {
+                            float cos_ph = v3_dot(rd, v3_scale(wi, -1.0f));
+                            float denom = fmaxf(1.0f + g2 - 2.0f * g * cos_ph, 1.0e-3f);
+                            float phase = (1.0f - g2) / (4.0f * BB_PI * denom * sqrtf(denom));
+                            float w_s = (intensity * cone * phase * vol_density * trans * dt) / fmaxf(d2, 0.25f);
+                            radiance = v3_add(radiance, v3_scale(lcol, w_s));
+                        }
+                    }
+                }
+                throughput = v3_scale(throughput, expf(-vol_density * t_march_end));
+            }
+        }
+
+        if (!did_hit) {
             if (bounce == 0 && transparent) {
-                *out_alpha = 0.0f;
-                return v3(0.0f, 0.0f, 0.0f);
+                if (v3_dot(radiance, radiance) <= 1.0e-8f) {
+                    *out_alpha = 0.0f;
+                    return v3(0.0f, 0.0f, 0.0f);
+                }
+                return v3_scale(radiance, exposure);
             }
             radiance = v3_add(radiance, v3_mul(throughput, bb_eval_env(job, rd)));
             break;
@@ -633,6 +812,8 @@ static bb_v3 bb_trace_ray(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, uint32_t *rn
         bb_v3 base = v3(0.76f, 0.78f, 0.82f);
         float metallic = 0.08f;
         float roughness = 0.42f;
+        float coat_weight = 0.0f;
+        float coat_roughness = 0.08f;
         bb_v3 emissive = v3(0.0f, 0.0f, 0.0f);
 
         if (hit.is_floor) {
@@ -642,13 +823,28 @@ static bb_v3 bb_trace_ray(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, uint32_t *rn
             float refl = clampf(job->params[15], 0.0f, 1.0f);
             if (refl > 0.01f) metallic = refl * 0.65f;
         } else {
-            int32_t mi = job->tri_mats ? job->tri_mats[hit.tri_idx] : 0;
+            int32_t mi = job->tri_mats ? job->tri_mats[hit.tri_idx] : -1;
             if (mi >= 0 && (size_t)mi < job->mat_count && job->mats) {
                 const float *m = job->mats + (size_t)mi * BB_PT_MAT_FLOATS;
                 base = v3(m[0], m[1], m[2]);
                 metallic = clampf(m[4], 0.0f, 1.0f);
                 roughness = clampf(m[5], 0.04f, 1.0f);
+                coat_weight = clampf(m[6], 0.0f, 1.0f);
+                coat_roughness = clampf(m[7], 0.04f, 1.0f);
                 emissive = v3(m[8], m[9], m[10]);
+                int32_t albedo_tex = -1;
+                int32_t rough_tex = -1;
+                bb_unpack_mat_tex_indices(m[11], &albedo_tex, &rough_tex);
+                if (job->tex_count > 0u) {
+                    if (albedo_tex >= 0) {
+                        bb_v3 tcol = bb_sample_tex_bilinear(job, albedo_tex, hit.uv_x, hit.uv_y, 0);
+                        base = v3_mul(base, tcol);
+                    }
+                    if (rough_tex >= 0) {
+                        bb_v3 rsamp = bb_sample_tex_bilinear(job, rough_tex, hit.uv_x, hit.uv_y, 1);
+                        roughness = clampf(roughness * rsamp.y, 0.04f, 1.0f);
+                    }
+                }
             }
         }
 
@@ -659,7 +855,7 @@ static bb_v3 bb_trace_ray(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, uint32_t *rn
         float ndotv = clampf(v3_dot(n, v), 0.001f, 1.0f);
         bb_v3 f0 = v3(lerpf(0.04f, base.x, metallic), lerpf(0.04f, base.y, metallic), lerpf(0.04f, base.z, metallic));
 
-        // Direct lighting (NEE) from area lights
+        // Direct lighting (NEE) from rectangular area lights, point lights, and spot lights.
         for (size_t li = 0; li < job->light_count && job->lights; ++li) {
             const float *l = job->lights + li * BB_PT_LIGHT_FLOATS;
             bb_v3 lpos = v3(l[0], l[1], l[2]);
@@ -671,9 +867,13 @@ static bb_v3 bb_trace_ray(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, uint32_t *rn
             bb_v3 lv = v3(l[12], l[13], l[14]);
             bb_v3 lcol = v3(l[15], l[16], l[17]);
 
-            float su = (bb_rng_f32(rng) * 2.0f - 1.0f) * hw;
-            float sv = (bb_rng_f32(rng) * 2.0f - 1.0f) * hh;
-            bb_v3 sp = v3_add(lpos, v3_add(v3_scale(lu, su), v3_scale(lv, sv)));
+            int is_area = (hw > 1.0e-5f && hh > 1.0e-5f);
+            bb_v3 sp = lpos;
+            if (is_area) {
+                float su = (bb_rng_f32(rng) * 2.0f - 1.0f) * hw;
+                float sv = (bb_rng_f32(rng) * 2.0f - 1.0f) * hh;
+                sp = v3_add(lpos, v3_add(v3_scale(lu, su), v3_scale(lv, sv)));
+            }
             bb_v3 to_l = v3_sub(sp, hit.pos);
             float dist2 = v3_dot(to_l, to_l);
             if (dist2 < 1.0e-5f) continue;
@@ -681,13 +881,30 @@ static bb_v3 bb_trace_ray(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, uint32_t *rn
             bb_v3 wi = v3_scale(to_l, 1.0f / dist);
             float ndotl = v3_dot(n, wi);
             if (ndotl <= 0.0f) continue;
-            float lcos = fmaxf(0.0f, -v3_dot(ldir, wi));
-            if (lcos <= 0.0f) continue;
+
+            float spot_outer = l[18];
+            float spot_inner = l[19];
+            float spot_atten = 1.0f;
+            if (spot_outer > 0.0f || spot_inner > 0.0f) {
+                float cos_theta = -v3_dot(ldir, wi);
+                if (cos_theta <= spot_outer) continue;
+                float span = fmaxf(spot_inner - spot_outer, 1.0e-4f);
+                float st = clampf((cos_theta - spot_outer) / span, 0.0f, 1.0f);
+                spot_atten = st * st * (3.0f - 2.0f * st);
+            }
+
+            float geom = 0.0f;
+            if (is_area) {
+                float lcos = fmaxf(0.0f, -v3_dot(ldir, wi));
+                if (lcos <= 0.0f) continue;
+                float area = fmaxf(4.0f * hw * hh, 0.01f);
+                geom = (ndotl * lcos * area * spot_atten) / dist2;
+            } else {
+                geom = (ndotl * spot_atten) / dist2;
+            }
 
             bb_v3 shadow_o = v3_add(hit.pos, v3_scale(n, 0.002f));
             if (!bb_trace_occluded(job, shadow_o, wi, dist - 0.004f)) {
-                float area = fmaxf(4.0f * hw * hh, 0.01f);
-                float geom = (ndotl * lcos * area) / dist2;
                 float a = roughness * roughness;
                 float a2 = a * a;
                 bb_v3 h = v3_norm(v3_add(v, wi));
@@ -697,9 +914,21 @@ static bb_v3 bb_trace_ray(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, uint32_t *rn
                 float D = a2 / (BB_PI * dd * dd + 1.0e-7f);
                 float k = (roughness + 1.0f) * (roughness + 1.0f) * 0.125f;
                 float G = (ndotv / (ndotv * (1.0f - k) + k)) * (ndotl / (ndotl * (1.0f - k) + k + 1.0e-7f));
-                float fr = powf(1.0f - vdoth, 5.0f);
+                float fr = powf(fmaxf(1.0f - vdoth, 0.0f), 5.0f);
                 bb_v3 F = v3(f0.x + (1.0f - f0.x) * fr, f0.y + (1.0f - f0.y) * fr, f0.z + (1.0f - f0.z) * fr);
                 bb_v3 spec = v3_scale(F, (D * G) / (4.0f * ndotv * ndotl + 1.0e-5f));
+                if (coat_weight > 0.001f) {
+                    float cr = clampf(coat_roughness, 0.04f, 1.0f);
+                    float ca = cr * cr;
+                    float ca2 = ca * ca;
+                    float cdd = ndoth * ndoth * (ca2 - 1.0f) + 1.0f;
+                    float cD = ca2 / (BB_PI * cdd * cdd + 1.0e-7f);
+                    float ck = (cr + 1.0f) * (cr + 1.0f) * 0.125f;
+                    float cG = (ndotv / (ndotv * (1.0f - ck) + ck)) * (ndotl / (ndotl * (1.0f - ck) + ck + 1.0e-7f));
+                    float cF = 0.04f + 0.96f * fr;
+                    float cs = coat_weight * cF * (cD * cG) / (4.0f * ndotv * ndotl + 1.0e-5f);
+                    spec = v3_add(spec, v3(cs, cs, cs));
+                }
                 bb_v3 diff = v3_scale(base, (1.0f - metallic) / BB_PI);
                 bb_v3 contrib = v3_mul(v3_scale(lcol, intensity * geom), v3_add(diff, spec));
                 radiance = v3_add(radiance, v3_mul(throughput, contrib));
@@ -724,6 +953,14 @@ static bb_v3 bb_trace_ray(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, uint32_t *rn
                     float D = a2 / (BB_PI * dd * dd + 1.0e-7f);
                     float spec_s = D * 0.25f;
                     bb_v3 spec = v3_scale(f0, spec_s);
+                    if (coat_weight > 0.001f) {
+                        float ca = coat_roughness * coat_roughness;
+                        float ca2 = ca * ca;
+                        float cdd = ndoth * ndoth * (ca2 - 1.0f) + 1.0f;
+                        float cD = ca2 / (BB_PI * cdd * cdd + 1.0e-7f);
+                        float cs = coat_weight * 0.04f * cD * 0.25f;
+                        spec = v3_add(spec, v3(cs, cs, cs));
+                    }
                     bb_v3 kcol = v3(2.8f, 2.66f, 2.48f);
                     radiance = v3_add(radiance, v3_mul(throughput, v3_mul(kcol, v3_scale(v3_add(diff, spec), ndotl))));
                 }
@@ -774,6 +1011,8 @@ typedef struct {
     bb_v3 cam_up;
     float tan_half_fov;
     float aspect;
+    float aperture;
+    float focus_dist;
 } bb_pt_ctx;
 
 static void bb_pt_tile_worker(uint32_t tx, uint32_t ty, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, void *vctx) {
@@ -796,6 +1035,7 @@ static void bb_pt_tile_worker(uint32_t tx, uint32_t ty, uint32_t x0, uint32_t y0
                 float jy = bb_rng_f32(&rng);
                 float ndc_x = (((float)x + jx) / (float)w) * 2.0f - 1.0f;
                 float ndc_y = 1.0f - (((float)y + jy) / (float)h) * 2.0f;
+                bb_v3 ray_o = c->cam_eye;
                 bb_v3 rd = v3_norm(v3_add(
                     c->cam_fwd,
                     v3_add(
@@ -803,8 +1043,22 @@ static void bb_pt_tile_worker(uint32_t tx, uint32_t ty, uint32_t x0, uint32_t y0
                         v3_scale(c->cam_up, ndc_y * c->tan_half_fov)
                     )
                 ));
+                if (c->aperture > 1.0e-6f) {
+                    float r1 = bb_rng_f32(&rng);
+                    float r2 = bb_rng_f32(&rng);
+                    float lr = sqrtf(r1) * c->aperture;
+                    float lphi = BB_TAU * r2;
+                    bb_v3 lens_off = v3_add(
+                        v3_scale(c->cam_right, cosf(lphi) * lr),
+                        v3_scale(c->cam_up, sinf(lphi) * lr)
+                    );
+                    float t_focus = c->focus_dist / fmaxf(v3_dot(rd, c->cam_fwd), 1.0e-4f);
+                    bb_v3 focus_pt = v3_add(c->cam_eye, v3_scale(rd, t_focus));
+                    ray_o = v3_add(c->cam_eye, lens_off);
+                    rd = v3_norm(v3_sub(focus_pt, ray_o));
+                }
                 float a = 1.0f;
-                bb_v3 col = bb_trace_ray(job, c->cam_eye, rd, &rng, &a);
+                bb_v3 col = bb_trace_ray(job, ray_o, rd, &rng, &a);
                 // Firefly clamp
                 col.x = fminf(col.x, 16.0f);
                 col.y = fminf(col.y, 16.0f);
@@ -884,6 +1138,22 @@ int32_t bb_cpu_trace_pt(const bb_pt_job *job, uint32_t requested_threads) {
     bb_v3 fwd = v3_norm(v3_sub(target, eye));
     bb_v3 right = v3_norm(v3_cross(fwd, up));
     bb_v3 cup = v3_cross(right, fwd);
+    float roll = job->params[29];
+    if (fabsf(roll) > 1.0e-6f) {
+        float cr = cosf(roll);
+        float sr = sinf(roll);
+        bb_v3 r0 = right;
+        bb_v3 u0 = cup;
+        right = v3_add(v3_scale(r0, cr), v3_scale(u0, sr));
+        cup   = v3_sub(v3_scale(u0, cr), v3_scale(r0, sr));
+    }
+    float aperture = fmaxf(job->params[27], 0.0f);
+    float focus_dist = job->params[28];
+    if (focus_dist <= 0.0f) {
+        bb_v3 delta = v3_sub(target, eye);
+        focus_dist = sqrtf(v3_dot(delta, delta));
+        if (focus_dist < 1.0e-4f) focus_dist = 1.0f;
+    }
 
     bb_pt_ctx pctx;
     pctx.job = job;
@@ -894,6 +1164,8 @@ int32_t bb_cpu_trace_pt(const bb_pt_job *job, uint32_t requested_threads) {
     pctx.cam_up = cup;
     pctx.tan_half_fov = tanf(fov_deg * BB_PI / 360.0f);
     pctx.aspect = (float)job->width / (float)job->height;
+    pctx.aperture = aperture;
+    pctx.focus_dist = focus_dist;
 
     bb_mt_run_tiles_c(job->width, job->height, 16u, requested_threads, bb_pt_tile_worker, &pctx);
 
@@ -909,21 +1181,28 @@ int32_t bb_cpu_trace_pt(const bb_pt_job *job, uint32_t requested_threads) {
     return 0;
 }
 
-int32_t bb_backend_trace_pt(
+int32_t bb_backend_trace_pt_tex(
     const float *nodes, size_t nodes_len,
     const float *tris, size_t tris_len,
     const int32_t *tri_mats, size_t tri_mats_len,
     const float *mats, size_t mats_len,
     const float *lights, size_t lights_len,
     const float *env_rgb, size_t env_len,
+    const uint8_t *tex_data, size_t tex_data_len,
+    const uint32_t *tex_meta, size_t tex_meta_len,
     const float *params, size_t params_len,
     int32_t backend_req,
     uint32_t requested_threads,
     uint8_t *out_rgba, size_t out_len
 ) {
-    if (!params || params_len < BB_PT_PARAM_FLOATS || !out_rgba) return -1;
-    uint32_t w = (uint32_t)params[16];
-    uint32_t h = (uint32_t)params[17];
+    if (!params || params_len < BB_PT_PARAM_MIN_FLOATS || !out_rgba) return -1;
+    float params_buf[BB_PT_PARAM_FLOATS];
+    memset(params_buf, 0, sizeof(params_buf));
+    size_t copy_p = params_len < BB_PT_PARAM_FLOATS ? params_len : BB_PT_PARAM_FLOATS;
+    memcpy(params_buf, params, copy_p * sizeof(float));
+
+    uint32_t w = (uint32_t)params_buf[16];
+    uint32_t h = (uint32_t)params_buf[17];
     if (w == 0u || h == 0u) return -1;
     size_t need_bytes = (size_t)w * (size_t)h * 4u;
     if (out_len < need_bytes) return -1;
@@ -939,23 +1218,33 @@ int32_t bb_backend_trace_pt(
     job.mat_count = mats_len / BB_PT_MAT_FLOATS;
     job.lights = (lights_len >= BB_PT_LIGHT_FLOATS) ? lights : NULL;
     job.light_count = lights_len / BB_PT_LIGHT_FLOATS;
-    job.env_w = (uint32_t)params[22];
-    job.env_h = (uint32_t)params[23];
+    job.env_w = (uint32_t)params_buf[22];
+    job.env_h = (uint32_t)params_buf[23];
     if (job.env_w > 0u && job.env_h > 0u && env_len >= (size_t)job.env_w * (size_t)job.env_h * 3u) {
         job.env_rgb = env_rgb;
     }
-    job.params = params;
+    job.params = params_buf;
     job.width = w;
     job.height = h;
-    job.samples = (uint32_t)params[18];
-    job.bounces = (uint32_t)params[19];
-    job.seed = (uint32_t)params[20];
-    job.flags = bb_u32_from_f32(params[21]);
+    job.samples = (uint32_t)params_buf[18];
+    job.bounces = (uint32_t)params_buf[19];
+    job.seed = (uint32_t)params_buf[20];
+    job.flags = bb_u32_from_f32(params_buf[21]);
     job.out_rgba = out_rgba;
+
+    uint32_t tex_count = (tex_data && tex_data_len > 0u && tex_meta && tex_meta_len >= BB_PT_TEX_META_INTS)
+        ? (uint32_t)(tex_meta_len / BB_PT_TEX_META_INTS)
+        : 0u;
+    if (tex_count > 0u) {
+        job.tex_data = tex_data;
+        job.tex_data_bytes = tex_data_len;
+        job.tex_meta = tex_meta;
+        job.tex_count = tex_count;
+    }
 
     // Try optional GPU compute backend (Metal / CUDA / Vulkan) first when requested/auto.
     if (backend_req != BB_BACKEND_CPU) {
-        if (bb_gpu_dispatch_pt(&job, backend_req) == 0) {
+        if (bb_gpu_dispatch_pt_tex(&job, job.tex_data, job.tex_data_bytes, job.tex_meta, job.tex_count, backend_req) == 0) {
             return bb_gpu_active_backend_id(backend_req);
         }
     }
@@ -965,96 +1254,341 @@ int32_t bb_backend_trace_pt(
     return (rc == 0) ? BB_BACKEND_CPU : rc;
 }
 
+int32_t bb_backend_trace_pt(
+    const float *nodes, size_t nodes_len,
+    const float *tris, size_t tris_len,
+    const int32_t *tri_mats, size_t tri_mats_len,
+    const float *mats, size_t mats_len,
+    const float *lights, size_t lights_len,
+    const float *env_rgb, size_t env_len,
+    const float *params, size_t params_len,
+    int32_t backend_req,
+    uint32_t requested_threads,
+    uint8_t *out_rgba, size_t out_len
+) {
+    return bb_backend_trace_pt_tex(
+        nodes, nodes_len,
+        tris, tris_len,
+        tri_mats, tri_mats_len,
+        mats, mats_len,
+        lights, lights_len,
+        env_rgb, env_len,
+        NULL, 0u,
+        NULL, 0u,
+        params, params_len,
+        backend_req, requested_threads,
+        out_rgba, out_len
+    );
+}
+
 // ---------------------------------------------------------------------------
-// Fast C median BVH builder for raw indexed meshes (bb_backend_render_mesh_pt)
+// Fast C 8-bin SAH BVH builder (bb_build_bvh_flat)
 // ---------------------------------------------------------------------------
+
+#define BB_SAH_BINS 8u
+#define BB_BVH_MAX_DEPTH 32u
+#define BB_BVH_LEAF_MAX 4u
 
 typedef struct {
+    float minx, miny, minz;
+    float maxx, maxy, maxz;
+    float cx, cy, cz;
+} bb_tri_bounds;
+
+typedef struct {
+    float minx, miny, minz;
+    float maxx, maxy, maxz;
+    uint32_t count;
+} bb_sah_bin;
+
+static inline void bb_aabb_reset(float *mnx, float *mny, float *mnz, float *mxx, float *mxy, float *mxz) {
+    *mnx = FLT_MAX; *mny = FLT_MAX; *mnz = FLT_MAX;
+    *mxx = -FLT_MAX; *mxy = -FLT_MAX; *mxz = -FLT_MAX;
+}
+
+static inline void bb_aabb_grow_box(
+    float *mnx, float *mny, float *mnz, float *mxx, float *mxy, float *mxz,
+    float bmnx, float bmny, float bmnz, float bmxx, float bmxy, float bmxz
+) {
+    if (bmnx < *mnx) *mnx = bmnx;
+    if (bmny < *mny) *mny = bmny;
+    if (bmnz < *mnz) *mnz = bmnz;
+    if (bmxx > *mxx) *mxx = bmxx;
+    if (bmxy > *mxy) *mxy = bmxy;
+    if (bmxz > *mxz) *mxz = bmxz;
+}
+
+static inline float bb_aabb_area(float mnx, float mny, float mnz, float mxx, float mxy, float mxz) {
+    float dx = mxx - mnx;
+    float dy = mxy - mny;
+    float dz = mxz - mnz;
+    if (dx < 0.0f) dx = 0.0f;
+    if (dy < 0.0f) dy = 0.0f;
+    if (dz < 0.0f) dz = 0.0f;
+    return 2.0f * (dx * dy + dy * dz + dz * dx);
+}
+
+typedef struct {
+    const bb_tri_bounds *tb;
+    uint32_t *order;
     float *nodes;
-    size_t node_count;
-    size_t node_cap;
-    float *tris;
-    int32_t *tri_mats;
-    bb_v3 *centroids;
-    bb_v3 *bmin;
-    bb_v3 *bmax;
-} bb_bvh_builder;
+    uint32_t node_count;
+    uint32_t max_nodes;
+    int overflow;
+} bb_sah_ctx;
 
-static int32_t bb_bvh_alloc_node(bb_bvh_builder *b) {
-    if (b->node_count >= b->node_cap) {
-        size_t ncap = b->node_cap ? b->node_cap * 2u : 128u;
-        float *nn = (float *)realloc(b->nodes, ncap * BB_PT_NODE_FLOATS * sizeof(float));
-        if (!nn) return -1;
-        b->nodes = nn;
-        b->node_cap = ncap;
+static int32_t bb_sah_build_rec(bb_sah_ctx *ctx, uint32_t start, uint32_t count, uint32_t depth) {
+    if (ctx->node_count >= ctx->max_nodes) {
+        ctx->overflow = 1;
+        return -1;
     }
-    return (int32_t)(b->node_count++);
-}
+    uint32_t ni = ctx->node_count++;
 
-static void bb_bvh_swap(bb_bvh_builder *b, size_t i, size_t j) {
-    if (i == j) return;
-    float tmp_t[BB_PT_TRI_FLOATS];
-    memcpy(tmp_t, b->tris + i * BB_PT_TRI_FLOATS, sizeof(tmp_t));
-    memcpy(b->tris + i * BB_PT_TRI_FLOATS, b->tris + j * BB_PT_TRI_FLOATS, sizeof(tmp_t));
-    memcpy(b->tris + j * BB_PT_TRI_FLOATS, tmp_t, sizeof(tmp_t));
+    float mnx, mny, mnz, mxx, mxy, mxz;
+    float cmnx, cmny, cmnz, cmxx, cmxy, cmxz;
+    bb_aabb_reset(&mnx, &mny, &mnz, &mxx, &mxy, &mxz);
+    bb_aabb_reset(&cmnx, &cmny, &cmnz, &cmxx, &cmxy, &cmxz);
 
-    int32_t tm = b->tri_mats[i]; b->tri_mats[i] = b->tri_mats[j]; b->tri_mats[j] = tm;
-    bb_v3 tc = b->centroids[i]; b->centroids[i] = b->centroids[j]; b->centroids[j] = tc;
-    bb_v3 tn = b->bmin[i]; b->bmin[i] = b->bmin[j]; b->bmin[j] = tn;
-    bb_v3 tx = b->bmax[i]; b->bmax[i] = b->bmax[j]; b->bmax[j] = tx;
-}
-
-static int32_t bb_bvh_build(bb_bvh_builder *b, size_t start, size_t count) {
-    int32_t ni = bb_bvh_alloc_node(b);
-    if (ni < 0) return -1;
-    bb_v3 mn = v3(FLT_MAX, FLT_MAX, FLT_MAX);
-    bb_v3 mx = v3(-FLT_MAX, -FLT_MAX, -FLT_MAX);
-    for (size_t i = start; i < start + count; ++i) {
-        mn.x = fminf(mn.x, b->bmin[i].x);
-        mn.y = fminf(mn.y, b->bmin[i].y);
-        mn.z = fminf(mn.z, b->bmin[i].z);
-        mx.x = fmaxf(mx.x, b->bmax[i].x);
-        mx.y = fmaxf(mx.y, b->bmax[i].y);
-        mx.z = fmaxf(mx.z, b->bmax[i].z);
+    const bb_tri_bounds *tb = ctx->tb;
+    uint32_t *ord = ctx->order;
+    for (uint32_t i = start; i < start + count; ++i) {
+        const bb_tri_bounds *b = &tb[ord[i]];
+        bb_aabb_grow_box(&mnx, &mny, &mnz, &mxx, &mxy, &mxz, b->minx, b->miny, b->minz, b->maxx, b->maxy, b->maxz);
+        if (b->cx < cmnx) cmnx = b->cx;
+        if (b->cy < cmny) cmny = b->cy;
+        if (b->cz < cmnz) cmnz = b->cz;
+        if (b->cx > cmxx) cmxx = b->cx;
+        if (b->cy > cmxy) cmxy = b->cy;
+        if (b->cz > cmxz) cmxz = b->cz;
     }
 
-    if (count <= 4u) {
-        float *nd = b->nodes + (size_t)ni * BB_PT_NODE_FLOATS;
-        nd[0] = mn.x; nd[1] = mn.y; nd[2] = mn.z;
+    float *nd = ctx->nodes + (size_t)ni * BB_PT_NODE_FLOATS;
+    if (count <= BB_BVH_LEAF_MAX || depth >= BB_BVH_MAX_DEPTH) {
+        nd[0] = mnx; nd[1] = mny; nd[2] = mnz;
         nd[3] = bb_f32_from_i32((int32_t)start);
-        nd[4] = mx.x; nd[5] = mx.y; nd[6] = mx.z;
+        nd[4] = mxx; nd[5] = mxy; nd[6] = mxz;
         nd[7] = bb_f32_from_i32((int32_t)count);
-        return ni;
+        return (int32_t)ni;
     }
 
-    float dx = mx.x - mn.x, dy = mx.y - mn.y, dz = mx.z - mn.z;
-    int axis = (dx >= dy && dx >= dz) ? 0 : (dy >= dz ? 1 : 2);
-    float split = (axis == 0) ? (mn.x + mx.x) * 0.5f : (axis == 1 ? (mn.y + mx.y) * 0.5f : (mn.z + mx.z) * 0.5f);
+    float parent_area = bb_aabb_area(mnx, mny, mnz, mxx, mxy, mxz);
+    float leaf_cost = (float)count * 1.5f;
+    float best_cost = FLT_MAX;
+    int best_axis = -1;
+    uint32_t best_split_bin = 0u;
+    float best_cmin = 0.0f;
+    float best_scale = 0.0f;
 
-    size_t mid = start;
-    for (size_t i = start; i < start + count; ++i) {
-        float c = (axis == 0) ? b->centroids[i].x : (axis == 1 ? b->centroids[i].y : b->centroids[i].z);
-        if (c < split) {
-            bb_bvh_swap(b, mid, i);
-            mid++;
+    float cmins[3] = { cmnx, cmny, cmnz };
+    float cext[3] = { cmxx - cmnx, cmxy - cmny, cmxz - cmnz };
+    int start_axis = 0;
+    int end_axis = 3;
+    // For nodes > 64 tris, split on the longest centroid axis (nearly identical SAH quality, ~2x faster build).
+    if (count > 64u) {
+        int longest = (cext[0] >= cext[1] && cext[0] >= cext[2]) ? 0 : (cext[1] >= cext[2] ? 1 : 2);
+        start_axis = longest;
+        end_axis = longest + 1;
+    }
+
+    for (int axis = start_axis; axis < end_axis; ++axis) {
+        float ext = cext[axis];
+        if (ext <= 1.0e-7f) continue;
+
+        bb_sah_bin bins[BB_SAH_BINS];
+        for (uint32_t k = 0u; k < BB_SAH_BINS; ++k) {
+            bb_aabb_reset(&bins[k].minx, &bins[k].miny, &bins[k].minz, &bins[k].maxx, &bins[k].maxy, &bins[k].maxz);
+            bins[k].count = 0u;
+        }
+        float scale = (float)BB_SAH_BINS / ext;
+        float cmin = cmins[axis];
+        for (uint32_t i = start; i < start + count; ++i) {
+            const bb_tri_bounds *b = &tb[ord[i]];
+            float c = (axis == 0) ? b->cx : (axis == 1 ? b->cy : b->cz);
+            int bi = (int)((c - cmin) * scale);
+            if (bi < 0) bi = 0;
+            if (bi >= (int)BB_SAH_BINS) bi = (int)BB_SAH_BINS - 1;
+            bb_sah_bin *bn = &bins[bi];
+            if (b->minx < bn->minx) bn->minx = b->minx;
+            if (b->miny < bn->miny) bn->miny = b->miny;
+            if (b->minz < bn->minz) bn->minz = b->minz;
+            if (b->maxx > bn->maxx) bn->maxx = b->maxx;
+            if (b->maxy > bn->maxy) bn->maxy = b->maxy;
+            if (b->maxz > bn->maxz) bn->maxz = b->maxz;
+            bn->count++;
+        }
+
+        // Sweep left-to-right and right-to-left across the 7 split planes.
+        float l_area[BB_SAH_BINS - 1u];
+        uint32_t l_cnt[BB_SAH_BINS - 1u];
+        float r_area[BB_SAH_BINS - 1u];
+        uint32_t r_cnt[BB_SAH_BINS - 1u];
+
+        float lx0, ly0, lz0, lx1, ly1, lz1;
+        bb_aabb_reset(&lx0, &ly0, &lz0, &lx1, &ly1, &lz1);
+        uint32_t lc = 0u;
+        for (uint32_t k = 0u; k < BB_SAH_BINS - 1u; ++k) {
+            if (bins[k].count > 0u) {
+                bb_aabb_grow_box(&lx0, &ly0, &lz0, &lx1, &ly1, &lz1,
+                                 bins[k].minx, bins[k].miny, bins[k].minz,
+                                 bins[k].maxx, bins[k].maxy, bins[k].maxz);
+                lc += bins[k].count;
+            }
+            l_cnt[k] = lc;
+            l_area[k] = (lc > 0u) ? bb_aabb_area(lx0, ly0, lz0, lx1, ly1, lz1) : 0.0f;
+        }
+
+        float rx0, ry0, rz0, rx1, ry1, rz1;
+        bb_aabb_reset(&rx0, &ry0, &rz0, &rx1, &ry1, &rz1);
+        uint32_t rc = 0u;
+        for (int k = (int)BB_SAH_BINS - 1; k >= 1; --k) {
+            if (bins[k].count > 0u) {
+                bb_aabb_grow_box(&rx0, &ry0, &rz0, &rx1, &ry1, &rz1,
+                                 bins[k].minx, bins[k].miny, bins[k].minz,
+                                 bins[k].maxx, bins[k].maxy, bins[k].maxz);
+                rc += bins[k].count;
+            }
+            r_cnt[k - 1] = rc;
+            r_area[k - 1] = (rc > 0u) ? bb_aabb_area(rx0, ry0, rz0, rx1, ry1, rz1) : 0.0f;
+        }
+
+        float inv_pa = (parent_area > 1.0e-12f) ? (1.0f / parent_area) : 0.0f;
+        for (uint32_t k = 0u; k < BB_SAH_BINS - 1u; ++k) {
+            if (l_cnt[k] == 0u || r_cnt[k] == 0u) continue;
+            float cost = 1.0f + 1.5f * inv_pa * (
+                (float)l_cnt[k] * l_area[k] + (float)r_cnt[k] * r_area[k]
+            );
+            if (cost < best_cost) {
+                best_cost = cost;
+                best_axis = axis;
+                best_split_bin = k + 1u;
+                best_cmin = cmin;
+                best_scale = scale;
+            }
         }
     }
-    size_t left_count = mid - start;
+
+    // For small nodes where SAH says splitting does not beat intersecting directly, emit leaf.
+    if (count <= 8u && best_axis >= 0 && best_cost >= leaf_cost) {
+        nd[0] = mnx; nd[1] = mny; nd[2] = mnz;
+        nd[3] = bb_f32_from_i32((int32_t)start);
+        nd[4] = mxx; nd[5] = mxy; nd[6] = mxz;
+        nd[7] = bb_f32_from_i32((int32_t)count);
+        return (int32_t)ni;
+    }
+
+    uint32_t left_count = 0u;
+    if (best_axis >= 0) {
+        uint32_t lo = start;
+        uint32_t hi = start + count;
+        while (lo < hi) {
+            const bb_tri_bounds *b = &tb[ord[lo]];
+            float c = (best_axis == 0) ? b->cx : (best_axis == 1 ? b->cy : b->cz);
+            int bi = (int)((c - best_cmin) * best_scale);
+            if (bi < 0) bi = 0;
+            if (bi >= (int)BB_SAH_BINS) bi = (int)BB_SAH_BINS - 1;
+            if ((uint32_t)bi < best_split_bin) {
+                lo++;
+            } else {
+                hi--;
+                uint32_t tmp = ord[lo];
+                ord[lo] = ord[hi];
+                ord[hi] = tmp;
+            }
+        }
+        left_count = lo - start;
+    }
+
     if (left_count == 0u || left_count == count) {
         left_count = count / 2u;
     }
 
-    int32_t left = bb_bvh_build(b, start, left_count);
-    int32_t right = bb_bvh_build(b, start + left_count, count - left_count);
-    if (left < 0 || right < 0) return -1;
+    int32_t left = bb_sah_build_rec(ctx, start, left_count, depth + 1u);
+    if (left < 0) return -1;
+    int32_t right = bb_sah_build_rec(ctx, start + left_count, count - left_count, depth + 1u);
+    if (right < 0) return -1;
 
-    float *nd = b->nodes + (size_t)ni * BB_PT_NODE_FLOATS;
-    nd[0] = mn.x; nd[1] = mn.y; nd[2] = mn.z;
+    // Recompute pointer in case caller inspects (nodes is fixed capacity, safe either way).
+    nd = ctx->nodes + (size_t)ni * BB_PT_NODE_FLOATS;
+    nd[0] = mnx; nd[1] = mny; nd[2] = mnz;
     nd[3] = bb_f32_from_i32(left);
-    nd[4] = mx.x; nd[5] = mx.y; nd[6] = mx.z;
+    nd[4] = mxx; nd[5] = mxy; nd[6] = mxz;
     nd[7] = bb_f32_from_i32(-right);
-    return ni;
+    return (int32_t)ni;
 }
+
+int32_t bb_build_bvh_flat(
+    const float *tris_f32,
+    uint32_t tri_count,
+    float *out_nodes_f32,
+    uint32_t max_nodes,
+    uint32_t *out_node_count,
+    uint32_t *out_tri_order
+) {
+    if (!out_node_count) return -1;
+    *out_node_count = 0u;
+    if (tri_count == 0u) return 0;
+    if (!tris_f32 || !out_nodes_f32 || max_nodes == 0u || !out_tri_order) return -1;
+
+    bb_tri_bounds *tb = (bb_tri_bounds *)malloc((size_t)tri_count * sizeof(bb_tri_bounds));
+    if (!tb) return -2;
+
+    for (uint32_t i = 0u; i < tri_count; ++i) {
+        const float *t = tris_f32 + (size_t)i * BB_PT_TRI_FLOATS;
+        float p0x = t[0], p0y = t[1], p0z = t[2];
+        float p1x = p0x + t[3], p1y = p0y + t[4], p1z = p0z + t[5];
+        float p2x = p0x + t[6], p2y = p0y + t[7], p2z = p0z + t[8];
+        tb[i].minx = fminf(p0x, fminf(p1x, p2x));
+        tb[i].miny = fminf(p0y, fminf(p1y, p2y));
+        tb[i].minz = fminf(p0z, fminf(p1z, p2z));
+        tb[i].maxx = fmaxf(p0x, fmaxf(p1x, p2x));
+        tb[i].maxy = fmaxf(p0y, fmaxf(p1y, p2y));
+        tb[i].maxz = fmaxf(p0z, fmaxf(p1z, p2z));
+        tb[i].cx = (p0x + p1x + p2x) * (1.0f / 3.0f);
+        tb[i].cy = (p0y + p1y + p2y) * (1.0f / 3.0f);
+        tb[i].cz = (p0z + p1z + p2z) * (1.0f / 3.0f);
+        out_tri_order[i] = i;
+    }
+
+    bb_sah_ctx ctx;
+    ctx.tb = tb;
+    ctx.order = out_tri_order;
+    ctx.nodes = out_nodes_f32;
+    ctx.node_count = 0u;
+    ctx.max_nodes = max_nodes;
+    ctx.overflow = 0;
+
+    int32_t root = bb_sah_build_rec(&ctx, 0u, tri_count, 0u);
+    free(tb);
+
+    if (root < 0) {
+        return ctx.overflow ? -3 : -1;
+    }
+    *out_node_count = ctx.node_count;
+    return 0;
+}
+
+int32_t bb_build_bvh_flat_slice(
+    const float *tris_f32, size_t tris_len,
+    uint32_t tri_count,
+    float *out_nodes_f32, size_t out_nodes_len,
+    uint32_t max_nodes,
+    uint32_t *out_node_count, size_t out_node_count_len,
+    uint32_t *out_tri_order, size_t out_tri_order_len
+) {
+    if (!out_node_count || out_node_count_len < 1u) return -1;
+    if (tri_count == 0u) {
+        out_node_count[0] = 0u;
+        return 0;
+    }
+    if (tris_len < (size_t)tri_count * BB_PT_TRI_FLOATS) return -1;
+    if (out_nodes_len < (size_t)max_nodes * BB_PT_NODE_FLOATS) return -1;
+    if (out_tri_order_len < (size_t)tri_count) return -1;
+    return bb_build_bvh_flat(tris_f32, tri_count, out_nodes_f32, max_nodes, out_node_count, out_tri_order);
+}
+
+// ---------------------------------------------------------------------------
+// High-level raw indexed mesh path trace (uses 8-bin SAH bb_build_bvh_flat)
+// ---------------------------------------------------------------------------
 
 int32_t bb_backend_render_mesh_pt(
     const float *positions, size_t pos_len,
@@ -1067,26 +1601,22 @@ int32_t bb_backend_render_mesh_pt(
     uint32_t requested_threads,
     uint8_t *out_rgba, size_t out_len
 ) {
-    if (!positions || !indices || !params || !out_rgba || params_len < BB_PT_PARAM_FLOATS) return -1;
+    if (!positions || !indices || !params || !out_rgba || params_len < BB_PT_PARAM_MIN_FLOATS) return -1;
     size_t vcount = pos_len / 3u;
     size_t tcount = idx_len / 3u;
     if (vcount == 0u || tcount == 0u) return -1;
     int has_nrm = (normals != NULL && nrm_len >= vcount * 3u);
 
-    bb_bvh_builder b;
-    memset(&b, 0, sizeof(b));
-    b.tris = (float *)calloc(tcount * BB_PT_TRI_FLOATS, sizeof(float));
-    b.tri_mats = (int32_t *)calloc(tcount, sizeof(int32_t));
-    b.centroids = (bb_v3 *)calloc(tcount, sizeof(bb_v3));
-    b.bmin = (bb_v3 *)calloc(tcount, sizeof(bb_v3));
-    b.bmax = (bb_v3 *)calloc(tcount, sizeof(bb_v3));
-    if (!b.tris || !b.tri_mats || !b.centroids || !b.bmin || !b.bmax) {
-        free(b.tris); free(b.tri_mats); free(b.centroids); free(b.bmin); free(b.bmax);
+    float *raw_tris = (float *)calloc(tcount * BB_PT_TRI_FLOATS, sizeof(float));
+    int32_t *raw_mats = (int32_t *)calloc(tcount, sizeof(int32_t));
+    if (!raw_tris || !raw_mats) {
+        free(raw_tris);
+        free(raw_mats);
         return -2;
     }
 
-    size_t valid_tris = 0;
-    for (size_t t = 0; t < tcount; ++t) {
+    size_t valid_tris = 0u;
+    for (size_t t = 0u; t < tcount; ++t) {
         uint32_t i0 = indices[t * 3u];
         uint32_t i1 = indices[t * 3u + 1u];
         uint32_t i2 = indices[t * 3u + 2u];
@@ -1101,40 +1631,52 @@ int32_t bb_backend_render_mesh_pt(
         bb_v3 n1 = has_nrm ? v3(normals[i1 * 3u], normals[i1 * 3u + 1u], normals[i1 * 3u + 2u]) : fn;
         bb_v3 n2 = has_nrm ? v3(normals[i2 * 3u], normals[i2 * 3u + 1u], normals[i2 * 3u + 2u]) : fn;
 
-        float *dt = b.tris + valid_tris * BB_PT_TRI_FLOATS;
+        float *dt = raw_tris + valid_tris * BB_PT_TRI_FLOATS;
         dt[0] = p0.x; dt[1] = p0.y; dt[2] = p0.z;
         dt[3] = e1.x; dt[4] = e1.y; dt[5] = e1.z;
         dt[6] = e2.x; dt[7] = e2.y; dt[8] = e2.z;
         dt[9] = n0.x; dt[10] = n0.y; dt[11] = n0.z;
         dt[12] = n1.x; dt[13] = n1.y; dt[14] = n1.z;
         dt[15] = n2.x; dt[16] = n2.y; dt[17] = n2.z;
-        b.tri_mats[valid_tris] = (tri_mats && t < tri_mats_len) ? tri_mats[t] : 0;
-        b.bmin[valid_tris] = v3(fminf(p0.x, fminf(p1.x, p2.x)), fminf(p0.y, fminf(p1.y, p2.y)), fminf(p0.z, fminf(p1.z, p2.z)));
-        b.bmax[valid_tris] = v3(fmaxf(p0.x, fmaxf(p1.x, p2.x)), fmaxf(p0.y, fmaxf(p1.y, p2.y)), fmaxf(p0.z, fmaxf(p1.z, p2.z)));
-        b.centroids[valid_tris] = v3((p0.x + p1.x + p2.x) * (1.0f / 3.0f), (p0.y + p1.y + p2.y) * (1.0f / 3.0f), (p0.z + p1.z + p2.z) * (1.0f / 3.0f));
+        raw_mats[valid_tris] = (tri_mats && t < tri_mats_len) ? tri_mats[t] : 0;
         valid_tris++;
     }
 
     int32_t rc = -1;
-    if (valid_tris > 0 && bb_bvh_build(&b, 0, valid_tris) >= 0) {
-        rc = bb_backend_trace_pt(
-            b.nodes, b.node_count * BB_PT_NODE_FLOATS,
-            b.tris, valid_tris * BB_PT_TRI_FLOATS,
-            b.tri_mats, valid_tris,
-            mats, mats_len,
-            NULL, 0,
-            NULL, 0,
-            params, params_len,
-            backend_req, requested_threads,
-            out_rgba, out_len
-        );
+    if (valid_tris > 0u) {
+        uint32_t max_nodes = (uint32_t)(valid_tris * 2u + 16u);
+        uint32_t node_count = 0u;
+        float *nodes = (float *)malloc((size_t)max_nodes * BB_PT_NODE_FLOATS * sizeof(float));
+        uint32_t *order = (uint32_t *)malloc(valid_tris * sizeof(uint32_t));
+        float *ord_tris = (float *)malloc(valid_tris * BB_PT_TRI_FLOATS * sizeof(float));
+        int32_t *ord_mats = (int32_t *)malloc(valid_tris * sizeof(int32_t));
+        if (nodes && order && ord_tris && ord_mats) {
+            if (bb_build_bvh_flat(raw_tris, (uint32_t)valid_tris, nodes, max_nodes, &node_count, order) == 0) {
+                for (size_t i = 0u; i < valid_tris; ++i) {
+                    uint32_t src = order[i];
+                    memcpy(ord_tris + i * BB_PT_TRI_FLOATS, raw_tris + (size_t)src * BB_PT_TRI_FLOATS, BB_PT_TRI_FLOATS * sizeof(float));
+                    ord_mats[i] = raw_mats[src];
+                }
+                rc = bb_backend_trace_pt(
+                    nodes, (size_t)node_count * BB_PT_NODE_FLOATS,
+                    ord_tris, valid_tris * BB_PT_TRI_FLOATS,
+                    ord_mats, valid_tris,
+                    mats, mats_len,
+                    NULL, 0u,
+                    NULL, 0u,
+                    params, params_len,
+                    backend_req, requested_threads,
+                    out_rgba, out_len
+                );
+            }
+        }
+        free(nodes);
+        free(order);
+        free(ord_tris);
+        free(ord_mats);
     }
 
-    free(b.nodes);
-    free(b.tris);
-    free(b.tri_mats);
-    free(b.centroids);
-    free(b.bmin);
-    free(b.bmax);
+    free(raw_tris);
+    free(raw_mats);
     return rc;
 }

@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-// Packed flat ABI structures shared across CPU (pthreads/Win32), CUDA PTX, and Vulkan SPIR-V.
+// Packed flat ABI structures shared across CPU (pthreads/Win32), CUDA PTX, Vulkan SPIR-V, and Metal.
 //
 // BVH node (8 x f32 = 32 bytes):
 //   [0..2] min.xyz
@@ -36,7 +36,17 @@ extern "C" {
 //   [6]      coat_weight
 //   [7]      coat_roughness
 //   [8..10]  emissive.rgb
-//   [11]     tex_idx (reserved, -1 if untextured)
+//   [11]     tex_idx (-1 if untextured; 0..65535 = albedo tex index;
+//                     >= 65536 = packed (albedo, roughness):
+//                     65536 + ((rough_idx + 1) << 11) + (albedo_idx + 1))
+//
+// Texture meta (4 x u32 = 16 bytes per texture):
+//   [0]      byte_offset (offset in bytes into concatenated tex_data)
+//   [1]      width
+//   [2]      height
+//   [3]      flags (bit 0 = RGB8 3Bpp instead of RGBA8 4Bpp,
+//                   bit 1 = linear data instead of sRGB,
+//                   bit 2 = flip V coordinate)
 //
 // AreaLight (20 x f32 = 80 bytes):
 //   [0..2]   pos.xyz
@@ -47,9 +57,10 @@ extern "C" {
 //   [11]     intensity
 //   [12..14] v.xyz (unit tangent along height)
 //   [15..17] color.rgb
-//   [18..19] reserved
+//   [18]     spot_outer_cos (0 = unrestricted unless spot_inner_cos > 0)
+//   [19]     spot_inner_cos (smoothstep cone falloff from outer to inner)
 //
-// Scene Params (28 x f32 = 112 bytes):
+// Scene Params (32 x f32 = 128 bytes; legacy 28-float callers zero-padded):
 //   [0..2]   eye.xyz
 //   [3]      fov_deg
 //   [4..6]   target.xyz
@@ -72,17 +83,27 @@ extern "C" {
 //   [22]     env_w (float)
 //   [23]     env_h (float)
 //   [24..26] bg_rgb (linear 0..1)
-//   [27]     reserved
+//   [27]     aperture (thin-lens radius in world units; 0 = pinhole)
+//   [28]     focus_dist (distance from eye to focal plane; <= 0 = |target - eye|)
+//   [29]     cam_roll_rad (camera roll angle around forward axis in radians)
+//   [30]     vol_density (homogeneous volumetric spotlight beam density; 0 = off)
+//   [31]     reserved
 
 #define BB_PT_NODE_FLOATS 8u
 #define BB_PT_TRI_FLOATS 24u
 #define BB_PT_MAT_FLOATS 12u
 #define BB_PT_LIGHT_FLOATS 20u
-#define BB_PT_PARAM_FLOATS 28u
+#define BB_PT_PARAM_MIN_FLOATS 28u
+#define BB_PT_PARAM_FLOATS 32u
+#define BB_PT_TEX_META_INTS 4u
 
 #define BB_PT_FLAG_TRANSPARENT 1u
 #define BB_PT_FLAG_DENOISE     2u
 #define BB_PT_FLAG_FLOOR       4u
+
+#define BB_TEX_FLAG_RGB8   1u
+#define BB_TEX_FLAG_LINEAR 2u
+#define BB_TEX_FLAG_FLIP_V 4u
 
 #define BB_BACKEND_AUTO   0
 #define BB_BACKEND_CPU    1
@@ -119,6 +140,10 @@ typedef struct {
     uint32_t seed;
     uint32_t flags;
     uint8_t *out_rgba;
+    const uint8_t *tex_data;
+    size_t tex_data_bytes;
+    const uint32_t *tex_meta;
+    uint32_t tex_count;
 } bb_pt_job;
 
 // Portable thread pool / tile scheduler
@@ -147,7 +172,7 @@ int32_t bb_mt_run_tiles_c(uint32_t width, uint32_t height, uint32_t tile_size, u
 // Multi-threaded CPU BVH path-tracer kernel
 int32_t bb_cpu_trace_pt(const bb_pt_job *job, uint32_t requested_threads);
 
-// Build a flat BVH from raw indexed mesh buffers and trace with the selected backend.
+// Trace a pre-built flat BVH with the selected backend (untextured).
 int32_t bb_backend_trace_pt(
     const float *nodes, size_t nodes_len,
     const float *tris, size_t tris_len,
@@ -159,6 +184,45 @@ int32_t bb_backend_trace_pt(
     int32_t backend_req,
     uint32_t requested_threads,
     uint8_t *out_rgba, size_t out_len
+);
+
+// Trace a pre-built flat BVH with packed UV albedo / optional roughness textures.
+// tex_meta layout: [byte_offset, width, height, flags] per texture (4 u32s each).
+int32_t bb_backend_trace_pt_tex(
+    const float *nodes, size_t nodes_len,
+    const float *tris, size_t tris_len,
+    const int32_t *tri_mats, size_t tri_mats_len,
+    const float *mats, size_t mats_len,
+    const float *lights, size_t lights_len,
+    const float *env_rgb, size_t env_len,
+    const uint8_t *tex_data, size_t tex_data_len,
+    const uint32_t *tex_meta, size_t tex_meta_len,
+    const float *params, size_t params_len,
+    int32_t backend_req,
+    uint32_t requested_threads,
+    uint8_t *out_rgba, size_t out_len
+);
+
+// Fast C 8-bin SAH BVH builder over packed flat triangles (24 f32 / tri).
+// Does not mutate tris_f32; outputs leaf-grouped permutation in out_tri_order[0..tri_count-1].
+// Returns 0 on success, -1 on invalid args, -2 on OOM, -3 if max_nodes is insufficient.
+int32_t bb_build_bvh_flat(
+    const float *tris_f32,
+    uint32_t tri_count,
+    float *out_nodes_f32,
+    uint32_t max_nodes,
+    uint32_t *out_node_count,
+    uint32_t *out_tri_order
+);
+
+// Blood slice-ABI wrapper for bb_build_bvh_flat.
+int32_t bb_build_bvh_flat_slice(
+    const float *tris_f32, size_t tris_len,
+    uint32_t tri_count,
+    float *out_nodes_f32, size_t out_nodes_len,
+    uint32_t max_nodes,
+    uint32_t *out_node_count, size_t out_node_count_len,
+    uint32_t *out_tri_order, size_t out_tri_order_len
 );
 
 // High-level helper: build BVH on CPU from raw mesh triangles and run path tracer.
@@ -196,13 +260,23 @@ int32_t bb_metal_render_pt_tex(
     const uint32_t *tex_meta,
     uint32_t tex_count
 );
+uint64_t bb_metal_tex_cache_hits(void);
 #endif
 
 int32_t bb_gpu_cuda_available(void);
 int32_t bb_gpu_vulkan_available(void);
 int32_t bb_gpu_metal_available(void);
 int32_t bb_gpu_active_backend_id(int32_t backend_req);
+uint64_t bb_gpu_metal_tex_cache_hits(void);
 int32_t bb_gpu_dispatch_pt(const bb_pt_job *job, int32_t backend_req);
+int32_t bb_gpu_dispatch_pt_tex(
+    const bb_pt_job *job,
+    const uint8_t *tex_data,
+    size_t tex_data_bytes,
+    const uint32_t *tex_meta,
+    uint32_t tex_count,
+    int32_t backend_req
+);
 int32_t bb_gpu_probe_json(uint8_t *out_buf, size_t out_cap);
 
 #ifdef __cplusplus

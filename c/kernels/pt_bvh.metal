@@ -4,8 +4,9 @@
 //   tri    = 24 x float (96 bytes): p0.xyz, e1.xyz, e2.xyz, n0.xyz, n1.xyz, n2.xyz, uv0.xy, uv1.xy, uv2.xy
 //   mat    = 12 x float (48 bytes): base_color.rgba, metallic, roughness, coat_weight, coat_roughness, emissive.rgb, tex_idx
 //   light  = 20 x float (80 bytes): pos.xyz, half_w, dir.xyz, half_h, u.xyz, intensity, v.xyz, color.rgb, spot_outer_cos, spot_inner_cos
-//   params = 28 x float (112 bytes): eye, fov, target, exposure, up, env_strength, env_rot, floor_y,
-//                                    floor_rough, floor_refl, w, h, samples, bounces, seed, flags, env_w, env_h, bg_rgb, reserved
+//   params = 32 x float (128 bytes): eye, fov, target, exposure, up, env_strength, env_rot, floor_y,
+//                                    floor_rough, floor_refl, w, h, samples, bounces, seed, flags, env_w, env_h,
+//                                    bg_rgb, aperture, focus_dist, cam_roll_rad, vol_density, reserved
 //
 // Embedded into c/kernels/pt_bvh_metal_src.h and runtime-compiled via Metal
 // so the single binary has zero external shader file dependencies.
@@ -17,11 +18,15 @@ constant uint BB_PT_NODE_FLOATS  = 8u;
 constant uint BB_PT_TRI_FLOATS   = 24u;
 constant uint BB_PT_MAT_FLOATS   = 12u;
 constant uint BB_PT_LIGHT_FLOATS = 20u;
-constant uint BB_PT_TEX_META_INTS = 4u; // offset_px, width, height, stride_bytes_or_fmt (0 = RGBA8, 1 = RGB8)
+constant uint BB_PT_TEX_META_INTS = 4u; // byte_offset, width, height, flags
 
 constant uint BB_PT_FLAG_TRANSPARENT = 1u;
 constant uint BB_PT_FLAG_DENOISE     = 2u;
 constant uint BB_PT_FLAG_FLOOR       = 4u;
+
+constant uint BB_TEX_FLAG_RGB8   = 1u;
+constant uint BB_TEX_FLAG_LINEAR = 2u;
+constant uint BB_TEX_FLAG_FLIP_V = 4u;
 
 constant float BB_PI  = 3.14159265358979323846f;
 constant float BB_TAU = 6.28318530717958647692f;
@@ -40,7 +45,7 @@ struct bb_pt_uniforms {
     uint env_w;
     uint env_h;
     uint tex_count;
-    uint pad0;
+    uint tex_data_bytes;
     uint pad1;
     uint pad2;
 };
@@ -127,34 +132,92 @@ static inline float bb_srgb_to_lin(float c) {
     return (c <= 0.04045f) ? (c * (1.0f / 12.92f)) : pow(max((c + 0.055f) * (1.0f / 1.055f), 0.0f), 2.4f);
 }
 
-static inline float3 bb_sample_albedo_tex(
+static inline void bb_unpack_mat_tex_indices(float raw, thread int &out_albedo, thread int &out_rough) {
+    if (raw < 0.0f) {
+        out_albedo = -1;
+        out_rough = -1;
+        return;
+    }
+    if (raw < 65536.0f) {
+        out_albedo = int(raw);
+        out_rough = -1;
+        return;
+    }
+    uint code = uint(raw - 65536.0f + 0.5f);
+    uint ap1 = code & 0x7FFu;
+    uint rp1 = (code >> 11u) & 0x7FFu;
+    out_albedo = (ap1 == 0u) ? -1 : int(ap1 - 1u);
+    out_rough  = (rp1 == 0u) ? -1 : int(rp1 - 1u);
+}
+
+static inline float3 bb_tex_fetch_rgb(
     device const uchar *tex_data,
+    uint byte_offset,
+    uint tw,
+    uint bpp,
+    uint px,
+    uint py,
+    bool is_linear
+) {
+    uint idx = byte_offset + (py * tw + px) * bpp;
+    float r = float(tex_data[idx]) * (1.0f / 255.0f);
+    float g = float(tex_data[idx + 1u]) * (1.0f / 255.0f);
+    float b = float(tex_data[idx + 2u]) * (1.0f / 255.0f);
+    if (is_linear) {
+        return float3(r, g, b);
+    }
+    return float3(bb_srgb_to_lin(r), bb_srgb_to_lin(g), bb_srgb_to_lin(b));
+}
+
+static inline float3 bb_sample_tex_bilinear(
+    device const uchar *tex_data,
+    uint tex_data_bytes,
     device const uint *tex_meta,
     uint tex_count,
     int tex_idx,
-    float2 uv
+    float2 uv,
+    bool force_linear
 ) {
     if (tex_idx < 0 || uint(tex_idx) >= tex_count) {
         return float3(1.0f);
     }
     uint base_m = uint(tex_idx) * BB_PT_TEX_META_INTS;
-    uint offset_px = tex_meta[base_m];
+    uint byte_offset = tex_meta[base_m];
     uint tw = tex_meta[base_m + 1u];
     uint th = tex_meta[base_m + 2u];
-    uint fmt = tex_meta[base_m + 3u];
+    uint flags = tex_meta[base_m + 3u];
     if (tw == 0u || th == 0u) return float3(1.0f);
+    uint bpp = ((flags & BB_TEX_FLAG_RGB8) != 0u) ? 3u : 4u;
+    uint tex_bytes = tw * th * bpp;
+    if (byte_offset > tex_data_bytes || tex_bytes > tex_data_bytes - byte_offset) {
+        return float3(1.0f);
+    }
 
     float u = uv.x - floor(uv.x);
     float v = uv.y - floor(uv.y);
-    uint px = min(uint(u * float(tw)), tw - 1u);
-    uint py = min(uint(v * float(th)), th - 1u);
-    uint bpp = (fmt == 1u) ? 3u : 4u;
-    uint idx = (offset_px + py * tw + px) * bpp;
-    return float3(
-        bb_srgb_to_lin(float(tex_data[idx]) * (1.0f / 255.0f)),
-        bb_srgb_to_lin(float(tex_data[idx + 1u]) * (1.0f / 255.0f)),
-        bb_srgb_to_lin(float(tex_data[idx + 2u]) * (1.0f / 255.0f))
-    );
+    if ((flags & BB_TEX_FLAG_FLIP_V) != 0u) v = 1.0f - v;
+
+    float fx = u * float(tw) - 0.5f;
+    float fy = v * float(th) - 0.5f;
+    int x0 = int(floor(fx));
+    int y0 = int(floor(fy));
+    float tx = fx - float(x0);
+    float ty = fy - float(y0);
+    int itw = int(tw);
+    int ith = int(th);
+    uint ix0 = uint(((x0 % itw) + itw) % itw);
+    uint iy0 = uint(((y0 % ith) + ith) % ith);
+    uint ix1 = (ix0 + 1u < tw) ? (ix0 + 1u) : 0u;
+    uint iy1 = (iy0 + 1u < th) ? (iy0 + 1u) : 0u;
+
+    bool is_linear = force_linear || ((flags & BB_TEX_FLAG_LINEAR) != 0u);
+    float3 c00 = bb_tex_fetch_rgb(tex_data, byte_offset, tw, bpp, ix0, iy0, is_linear);
+    float3 c10 = bb_tex_fetch_rgb(tex_data, byte_offset, tw, bpp, ix1, iy0, is_linear);
+    float3 c01 = bb_tex_fetch_rgb(tex_data, byte_offset, tw, bpp, ix0, iy1, is_linear);
+    float3 c11 = bb_tex_fetch_rgb(tex_data, byte_offset, tw, bpp, ix1, iy1, is_linear);
+    float3 cx0 = mix(c00, c10, tx);
+    float3 cx1 = mix(c01, c11, tx);
+    return mix(cx0, cx1, ty);
 }
 
 static inline float3 bb_eval_env(
@@ -215,6 +278,14 @@ static inline bool bb_ray_aabb_t(float3 ro, float3 inv_d, float3 bmin, float3 bm
     return thit >= max(tmin, 0.0f) && tmin <= tmax;
 }
 
+static inline int bb_decode_right_child(int rc) {
+    uint bits = as_type<uint>(rc);
+    if ((bits & 0xC0000000u) == 0x80000000u) {
+        return int(bits & 0x3FFFFFFFu);
+    }
+    return -rc;
+}
+
 static inline bool bb_ray_tri(
     float3 ro,
     float3 rd,
@@ -229,7 +300,7 @@ static inline bool bb_ray_tri(
     float3 e2 = float3(tri[6], tri[7], tri[8]);
     float3 h = cross(rd, e2);
     float a = dot(e1, h);
-    if (fabs(a) < 1.0e-7f) return false;
+    if (fabs(a) < 1.0e-10f) return false;
     float f = 1.0f / a;
     float3 s = ro - p0;
     float u = f * dot(s, h);
@@ -294,7 +365,7 @@ static inline bool bb_trace_closest(
                     }
                 }
             } else {
-                int right = -rc;
+                int right = bb_decode_right_child(rc);
                 if (lf >= 0 && uint(lf) < u.node_count && right >= 0 && uint(right) < u.node_count) {
                     device const float *nl = nodes + uint(lf) * BB_PT_NODE_FLOATS;
                     device const float *nr = nodes + uint(right) * BB_PT_NODE_FLOATS;
@@ -312,9 +383,9 @@ static inline bool bb_trace_closest(
                     } else if (hr) {
                         if (sp + 1 < 64) stack[sp++] = right;
                     }
-                } else if (sp + 2 < 64) {
-                    stack[sp++] = right;
-                    stack[sp++] = lf;
+                } else {
+                    if (right >= 0 && uint(right) < u.node_count && sp + 1 < 64) stack[sp++] = right;
+                    if (lf >= 0 && uint(lf) < u.node_count && sp + 1 < 64) stack[sp++] = lf;
                 }
             }
         }
@@ -396,9 +467,10 @@ static inline bool bb_trace_occluded(
                     return true;
                 }
             }
-        } else if (sp + 2 < 64) {
-            stack[sp++] = -rc;
-            stack[sp++] = lf;
+        } else {
+            int right = bb_decode_right_child(rc);
+            if (right >= 0 && uint(right) < u.node_count && sp + 1 < 64) stack[sp++] = right;
+            if (lf >= 0 && uint(lf) < u.node_count && sp + 1 < 64) stack[sp++] = lf;
         }
     }
     return false;
@@ -474,10 +546,60 @@ static inline float3 bb_trace_ray(
 
     for (uint bounce = 0u; bounce < max_bounces; ++bounce) {
         bb_hit hit;
-        if (!bb_trace_closest(nodes, tris, params, u, ro, rd, 1.0e20f, hit)) {
+        bool did_hit = bb_trace_closest(nodes, tris, params, u, ro, rd, 1.0e20f, hit);
+
+        // Optional homogeneous volumetric spotlight cone/beam scattering on primary ray.
+        if (bounce == 0u) {
+            float vol_density = params[30];
+            if (vol_density > 1.0e-5f && u.light_count > 0u) {
+                float t_march_end = did_hit ? min(hit.t, 40.0f) : 40.0f;
+                const uint VOL_STEPS = 8u;
+                float dt = t_march_end / float(VOL_STEPS);
+                float g = 0.55f;
+                float g2 = g * g;
+                float jitter = bb_rng_f32(rng);
+                for (uint vs = 0u; vs < VOL_STEPS; ++vs) {
+                    float t_s = (float(vs) + jitter) * dt;
+                    float3 vp = ro + rd * t_s;
+                    float trans = exp(-vol_density * t_s);
+                    for (uint li = 0u; li < u.light_count; ++li) {
+                        device const float *l = lights + li * BB_PT_LIGHT_FLOATS;
+                        float spot_outer = l[18];
+                        float spot_inner = l[19];
+                        if (spot_outer <= 0.0f && spot_inner <= 0.0f) continue;
+                        float3 lpos = float3(l[0], l[1], l[2]);
+                        float3 ldir = float3(l[4], l[5], l[6]);
+                        float intensity = l[11];
+                        float3 lcol = float3(l[15], l[16], l[17]);
+                        float3 to_l = lpos - vp;
+                        float d2 = dot(to_l, to_l);
+                        if (d2 < 1.0e-4f) continue;
+                        float dist = sqrt(d2);
+                        float3 wi = to_l / dist;
+                        float cos_theta = -dot(ldir, wi);
+                        if (cos_theta <= spot_outer) continue;
+                        float span = max(spot_inner - spot_outer, 1.0e-4f);
+                        float st = clamp((cos_theta - spot_outer) / span, 0.0f, 1.0f);
+                        float cone = st * st * (3.0f - 2.0f * st);
+                        if (!bb_trace_occluded(nodes, tris, u, vp, wi, dist - 0.004f)) {
+                            float cos_ph = dot(rd, -wi);
+                            float denom = max(1.0f + g2 - 2.0f * g * cos_ph, 1.0e-3f);
+                            float phase = (1.0f - g2) / (4.0f * BB_PI * denom * sqrt(denom));
+                            radiance += lcol * (intensity * cone * phase * vol_density * trans * dt / max(d2, 0.25f));
+                        }
+                    }
+                }
+                throughput *= exp(-vol_density * t_march_end);
+            }
+        }
+
+        if (!did_hit) {
             if (bounce == 0u && transparent) {
-                out_alpha = 0.0f;
-                return float3(0.0f);
+                if (dot(radiance, radiance) <= 1.0e-8f) {
+                    out_alpha = 0.0f;
+                    return float3(0.0f);
+                }
+                return radiance * exposure;
             }
             radiance += throughput * bb_eval_env(env_rgb, params, u.env_w, u.env_h, rd);
             break;
@@ -506,9 +628,17 @@ static inline float3 bb_trace_ray(
                 coat_weight = clamp(m[6], 0.0f, 1.0f);
                 coat_roughness = clamp(m[7], 0.04f, 1.0f);
                 emissive = float3(m[8], m[9], m[10]);
-                int tex_idx = int(m[11]);
-                if (tex_idx >= 0 && u.tex_count > 0u) {
-                    base *= bb_sample_albedo_tex(tex_data, tex_meta, u.tex_count, tex_idx, hit.uv);
+                int albedo_tex = -1;
+                int rough_tex = -1;
+                bb_unpack_mat_tex_indices(m[11], albedo_tex, rough_tex);
+                if (u.tex_count > 0u) {
+                    if (albedo_tex >= 0) {
+                        base *= bb_sample_tex_bilinear(tex_data, u.tex_data_bytes, tex_meta, u.tex_count, albedo_tex, hit.uv, false);
+                    }
+                    if (rough_tex >= 0) {
+                        float3 rsample = bb_sample_tex_bilinear(tex_data, u.tex_data_bytes, tex_meta, u.tex_count, rough_tex, hit.uv, true);
+                        roughness = clamp(roughness * rsample.y, 0.04f, 1.0f);
+                    }
                 }
             }
         }
@@ -548,23 +678,25 @@ static inline float3 bb_trace_ray(
             float ndotl = dot(n, wi);
             if (ndotl <= 0.0f) continue;
 
+            float spot_outer = l[18];
+            float spot_inner = l[19];
+            float spot_atten = 1.0f;
+            if (spot_outer > 0.0f || spot_inner > 0.0f) {
+                float cos_theta = -dot(ldir, wi);
+                if (cos_theta <= spot_outer) continue;
+                float span = max(spot_inner - spot_outer, 1.0e-4f);
+                float st = clamp((cos_theta - spot_outer) / span, 0.0f, 1.0f);
+                spot_atten = st * st * (3.0f - 2.0f * st);
+            }
+
             float geom = 0.0f;
             if (is_area) {
                 float lcos = max(0.0f, -dot(ldir, wi));
                 if (lcos <= 0.0f) continue;
                 float area = max(4.0f * hw * hh, 0.01f);
-                geom = (ndotl * lcos * area) / dist2;
+                geom = (ndotl * lcos * area * spot_atten) / dist2;
             } else {
-                float atten = 1.0f;
-                float spot_outer = l[18];
-                float spot_inner = l[19];
-                if (spot_outer > 0.0f) {
-                    float cos_theta = -dot(ldir, wi);
-                    if (cos_theta <= spot_outer) continue;
-                    float span = max(spot_inner - spot_outer, 1.0e-4f);
-                    atten = clamp((cos_theta - spot_outer) / span, 0.0f, 1.0f);
-                }
-                geom = (ndotl * atten) / dist2;
+                geom = (ndotl * spot_atten) / dist2;
             }
 
             float3 shadow_o = hit.pos + n * 0.002f;
@@ -666,8 +798,24 @@ kernel void bb_pt_bvh_kernel(
     float3 fwd = bb_norm(target - eye);
     float3 right = bb_norm(cross(fwd, up));
     float3 cup = cross(right, fwd);
+    float roll = params[29];
+    if (fabs(roll) > 1.0e-6f) {
+        float cr = cos(roll);
+        float sr = sin(roll);
+        float3 r0 = right;
+        float3 u0 = cup;
+        right = r0 * cr + u0 * sr;
+        cup   = u0 * cr - r0 * sr;
+    }
     float tan_half_fov = tan(fov_deg * BB_PI / 360.0f);
     float aspect = float(u.width) / float(u.height);
+    float aperture = max(params[27], 0.0f);
+    float focus_dist = params[28];
+    if (focus_dist <= 0.0f) {
+        float3 delta = target - eye;
+        focus_dist = sqrt(dot(delta, delta));
+        if (focus_dist < 1.0e-4f) focus_dist = 1.0f;
+    }
 
     uint spp = u.samples == 0u ? 1u : u.samples;
     float inv_spp = 1.0f / float(spp);
@@ -681,11 +829,23 @@ kernel void bb_pt_bvh_kernel(
         float jy = bb_rng_f32(rng);
         float ndc_x = ((float(gid.x) + jx) / float(u.width)) * 2.0f - 1.0f;
         float ndc_y = 1.0f - ((float(gid.y) + jy) / float(u.height)) * 2.0f;
+        float3 ray_o = eye;
         float3 rd = bb_norm(fwd + right * (ndc_x * aspect * tan_half_fov) + cup * (ndc_y * tan_half_fov));
+        if (aperture > 1.0e-6f) {
+            float r1 = bb_rng_f32(rng);
+            float r2 = bb_rng_f32(rng);
+            float lr = sqrt(r1) * aperture;
+            float lphi = BB_TAU * r2;
+            float3 lens_off = right * (cos(lphi) * lr) + cup * (sin(lphi) * lr);
+            float t_focus = focus_dist / max(dot(rd, fwd), 1.0e-4f);
+            float3 focus_pt = eye + rd * t_focus;
+            ray_o = eye + lens_off;
+            rd = bb_norm(focus_pt - ray_o);
+        }
         float a = 1.0f;
         float3 col = bb_trace_ray(
             nodes, tris, tri_mats, mats, lights, env_rgb, params, tex_data, tex_meta, u,
-            eye, rd, rng, a
+            ray_o, rd, rng, a
         );
         // Firefly clamp matching CPU path tracer.
         col = min(col, float3(16.0f));

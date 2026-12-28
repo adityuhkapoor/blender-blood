@@ -17,11 +17,16 @@ pub const NODE_FLOATS: u64 = 8u64
 pub const TRI_FLOATS: u64 = 24u64
 pub const MAT_FLOATS: u64 = 12u64
 pub const LIGHT_FLOATS: u64 = 20u64
-pub const PARAM_FLOATS: u64 = 28u64
+pub const PARAM_FLOATS: u64 = 32u64
+pub const TEX_META_INTS: u64 = 4u64
 
 pub const FLAG_TRANSPARENT: u32 = 1u32
 pub const FLAG_DENOISE: u32 = 2u32
 pub const FLAG_FLOOR: u32 = 4u32
+
+pub const TEX_FLAG_RGB8: u32 = 1u32
+pub const TEX_FLAG_LINEAR: u32 = 2u32
+pub const TEX_FLAG_FLIP_V: u32 = 4u32
 
 pub shareable extern service NativeBackend {
     fn mt_cpu_count() -> u32 = "bb_mt_cpu_count";
@@ -31,6 +36,7 @@ pub shareable extern service NativeBackend {
     fn gpu_cuda_available() -> i32 = "bb_gpu_cuda_available";
     fn gpu_vulkan_available() -> i32 = "bb_gpu_vulkan_available";
     fn gpu_metal_available() -> i32 = "bb_gpu_metal_available";
+    fn gpu_metal_tex_cache_hits() -> u64 = "bb_gpu_metal_tex_cache_hits";
     fn gpu_active_backend_id(backend_req: i32) -> i32 = "bb_gpu_active_backend_id";
     fn gpu_probe_json(mut out_buf: [u8]) -> i32 = "bb_gpu_probe_json";
     fn backend_trace_pt(
@@ -45,6 +51,28 @@ pub shareable extern service NativeBackend {
         threads: u32,
         mut out_rgba: [u8],
     ) -> i32 = "bb_backend_trace_pt";
+    fn backend_trace_pt_tex(
+        nodes: [f32],
+        tris: [f32],
+        tri_mats: [i32],
+        mats: [f32],
+        lights: [f32],
+        env_rgb: [f32],
+        tex_data: [u8],
+        tex_meta: [u32],
+        params: [f32],
+        backend_req: i32,
+        threads: u32,
+        mut out_rgba: [u8],
+    ) -> i32 = "bb_backend_trace_pt_tex";
+    fn build_bvh_flat_slice(
+        tris_f32: [f32],
+        tri_count: u32,
+        mut out_nodes_f32: [f32],
+        max_nodes: u32,
+        mut out_node_count: [u32],
+        mut out_tri_order: [u32],
+    ) -> i32 = "bb_build_bvh_flat_slice";
     fn backend_render_mesh_pt(
         positions: [f32],
         normals: [f32],
@@ -162,6 +190,10 @@ pub fn metal_available() -> bool needs { NativeBackend } {
     NativeBackend.gpu_metal_available() != 0i32
 }
 
+pub fn metal_tex_cache_hits() -> u64 needs { NativeBackend } {
+    NativeBackend.gpu_metal_tex_cache_hits()
+}
+
 pub fn dispatch_rows(total_rows: u32, chunk_rows: u32, threads: u32, cb_fn: u64, ctx: u64) -> i32 needs { NativeBackend } {
     NativeBackend.mt_parallel_for_rows(total_rows, chunk_rows, threads, cb_fn, ctx)
 }
@@ -204,6 +236,89 @@ pub fn trace_pt_flat(
         nodes, tris, tri_mats, mats, lights, env_rgb, params,
         backend_id(backend), threads, mut out_rgba,
     )
+}
+
+// Flat C-ABI path-tracer dispatch with packed RGBA8/RGB8 textures.
+// tex_meta layout: [byte_offset, width, height, flags] per texture (4 u32s each).
+pub fn trace_pt_flat_tex(
+    nodes: [f32],
+    tris: [f32],
+    tri_mats: [i32],
+    mats: [f32],
+    lights: [f32],
+    env_rgb: [f32],
+    tex_data: [u8],
+    tex_meta: [u32],
+    params: [f32],
+    backend: GpuBackend,
+    threads: u32,
+    mut out_rgba: [u8],
+) -> i32 needs { NativeBackend } {
+    NativeBackend.backend_trace_pt_tex(
+        nodes, tris, tri_mats, mats, lights, env_rgb,
+        tex_data, tex_meta, params,
+        backend_id(backend), threads, mut out_rgba,
+    )
+}
+
+// Encode optional (albedo_tex_idx, rough_tex_idx) into material float slot [11].
+// Backward-compatible with legacy single albedo index (-1.0 or 0.0..65535.0).
+pub fn pack_mat_tex_idx(albedo_idx: i32, rough_idx: i32) -> f32 {
+    if rough_idx < 0i32 {
+        return if albedo_idx < 0i32 { -1.0f32 } else { albedo_idx.to_f32() }
+    }
+    let ap1: u32 = if albedo_idx < 0i32 { 0u32 } else { (albedo_idx + 1i32).to_u32() }
+    let rp1: u32 = (rough_idx + 1i32).to_u32()
+    let code: u32 = (rp1 << 11u32) | (ap1 & 0x7FFu32)
+    (65536u32 + code).to_f32()
+}
+
+// Fast C 8-bin SAH BVH builder over flat packed triangles (24 f32 / tri).
+// Returns (nodes_f32, tri_order, ok). Caller permutes tris/tri_mats by tri_order.
+pub fn build_bvh_fast(tris_f32: [f32], tri_count: u32) -> (Vec<f32>, Vec<u32>, bool) needs { NativeBackend } {
+    if tri_count == 0u32 {
+        return (Vec.new<f32>(), Vec.new<u32>(), true)
+    }
+    let max_nodes: u32 = tri_count * 2u32 + 16u32
+    let nodes = Vec.filled<f32>(max_nodes.to_u64() * NODE_FLOATS, 0.0f32)
+    let order = Vec.filled<u32>(tri_count.to_u64(), 0u32)
+    let out_cnt = Vec.filled<u32>(1u64, 0u32)
+    let rc = NativeBackend.build_bvh_flat_slice(
+        tris_f32,
+        tri_count,
+        mut nodes.view_of_mut(),
+        max_nodes,
+        mut out_cnt.view_of_mut(),
+        mut order.view_of_mut(),
+    )
+    if rc != 0i32 {
+        return (Vec.new<f32>(), Vec.new<u32>(), false)
+    }
+    let used_floats = out_cnt[0u64].to_u64() * NODE_FLOATS
+    let trimmed = Vec.with_capacity<f32>(used_floats)
+    let i: u64 = 0u64
+    while i < used_floats && i < nodes.len() {
+        trimmed.push(nodes[i])
+        i = i + 1u64
+    }
+    (trimmed, order, true)
+}
+
+// Set thin-lens Depth of Field, camera roll, and volumetric spotlight beam density
+// on a packed params vector (must have length >= PARAM_FLOATS = 32).
+pub fn set_pt_camera_fx(
+    mut params: [f32],
+    aperture: f64,
+    focus_dist: f64,
+    cam_roll_rad: f64,
+    vol_density: f64,
+) {
+    if params.len() >= PARAM_FLOATS {
+        params[27u64] = aperture.to_f32()
+        params[28u64] = focus_dist.to_f32()
+        params[29u64] = cam_roll_rad.to_f32()
+        params[30u64] = vol_density.to_f32()
+    }
 }
 
 pub fn pack_pt_params(
