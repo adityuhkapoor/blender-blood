@@ -495,3 +495,88 @@ pub fn encode_obj_bytes(m: blender_blood.mesh.Mesh) -> Vec<u8> {
 
     out.into_vec()
 }
+
+pub struct ObjMaterialExt {
+    pub coat_weight: f64,
+    pub coat_roughness: f64,
+    pub emissive_strength: f64,
+    pub texture_file: str,
+}
+
+pub fn encode_mtl_bytes(
+    mats: Vec<blender_blood.mesh.Material>,
+    exts: Vec<ObjMaterialExt>,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(mats.len() * 160u64 + 64u64)
+    out.push_str("# Exported by blender-blood\n")
+    let i: u64 = 0u64
+    while i < mats.len() {
+        let m = mats[i]
+        out.push_str("\nnewmtl ")
+        out.push_str(m.name)
+        out.push_byte(10u8)
+
+        out.push_str("Kd ")
+        blender_blood.math3d.push_f64_fixed(mut out, m.base_color[0u64], 4u64); out.push_byte(32u8)
+        blender_blood.math3d.push_f64_fixed(mut out, m.base_color[1u64], 4u64); out.push_byte(32u8)
+        blender_blood.math3d.push_f64_fixed(mut out, m.base_color[2u64], 4u64); out.push_byte(10u8)
+
+        out.push_str("Pm ")
+        blender_blood.math3d.push_f64_fixed(mut out, m.metallic, 4u64); out.push_byte(10u8)
+        out.push_str("Pr ")
+        blender_blood.math3d.push_f64_fixed(mut out, m.roughness, 4u64); out.push_byte(10u8)
+        out.push_str("d ")
+        blender_blood.math3d.push_f64_fixed(mut out, m.base_color[3u64], 4u64); out.push_byte(10u8)
+
+        let em_str = if i < exts.len() { exts[i].emissive_strength } else { 1.0 }
+        let er = m.emissive[0u64] * em_str
+        let eg = m.emissive[1u64] * em_str
+        let eb = m.emissive[2u64] * em_str
+        if er > 1.0e-5 || eg > 1.0e-5 || eb > 1.0e-5 {
+            out.push_str("Ke ")
+            blender_blood.math3d.push_f64_fixed(mut out, er, 4u64); out.push_byte(32u8)
+            blender_blood.math3d.push_f64_fixed(mut out, eg, 4u64); out.push_byte(32u8)
+            blender_blood.math3d.push_f64_fixed(mut out, eb, 4u64); out.push_byte(10u8)
+        }
+        if i < exts.len() && exts[i].coat_weight > 0.0 {
+            out.push_str("Pcr ")
+            blender_blood.math3d.push_f64_fixed(mut out, exts[i].coat_weight, 4u64); out.push_byte(10u8)
+            out.push_str("Pc ")
+            blender_blood.math3d.push_f64_fixed(mut out, exts[i].coat_roughness, 4u64); out.push_byte(10u8)
+        }
+        let tex = if i < exts.len() && !exts[i].texture_file.is_empty() {
+            exts[i].texture_file
+        } else {
+            m.texture_name
+        }
+        if !tex.is_empty() {
+            out.push_str("map_Kd ")
+            out.push_str(tex)
+            out.push_byte(10u8)
+        }
+        i = i + 1u64
+    }
+    out.into_vec()
+}
+
+pub fn encode_obj_with_mtl(m: blender_blood.mesh.Mesh, mtl_filename: str) -> Vec<u8> {
+    let body = encode_obj_bytes(m)
+    if mtl_filename.is_empty() {
+        return move body
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + mtl_filename.len() + 32u64)
+    out.push_str("# Exported by blender-blood\nmtllib ")
+    out.push_str(mtl_filename)
+    out.push_byte(10u8)
+    // Skip duplicate header line if present
+    let start: u64 = 0u64
+    let view = body.view_of()
+    if view.len() > 28u64 && view[0u64] == 35u8 {
+        let nl = std.bytes.find_byte(view, 0u64, view.len(), 10u8)
+        if nl < view.len() {
+            start = nl + 1u64
+        }
+    }
+    out.push_bytes(view[start..view.len()])
+    out.into_vec()
+}

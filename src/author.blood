@@ -1,0 +1,2334 @@
+namespace blender_blood.author
+
+// Native Blood 3D authoring & declarative scene-build engine.
+// Covers procedural/raw mesh creation, concave 2D ear-clipping triangulation,
+// extruded beveled profiles, multi-ring lofted shells, relief shells,
+// 6-face/planar/cylindrical UV projection, sharp-edge crease splitting,
+// area-weighted corner normals, Principled BSDF materials with packed PNG
+// textures, rigid & skeletal (LBS) pose evaluation, and export to GLB/OBJ+MTL/
+// STL/PLY/.blend with zero external Blender dependency.
+
+pub struct AuthorMaterial {
+    pub mat: blender_blood.mesh.Material,
+    pub coat_weight: f64,
+    pub coat_roughness: f64,
+    pub emissive_strength: f64,
+    pub alpha_mode: str,
+    pub double_sided: bool,
+    pub texture_file: str,
+    pub png_bytes: Vec<u8>,
+    pub tex_width: u32,
+    pub tex_height: u32,
+}
+
+pub struct LoftRing {
+    pub points: Vec<blender_blood.math3d.Vec3>,
+    pub material_idx: i32,
+    pub smooth: bool,
+}
+
+pub struct AuthorBone {
+    pub name: str,
+    pub parent: i64,
+    pub translation: blender_blood.math3d.Vec3,
+    pub rotation: blender_blood.math3d.Quat,
+    pub scale: blender_blood.math3d.Vec3,
+    pub has_inverse_bind: bool,
+    pub inverse_bind: blender_blood.math3d.Mat4,
+}
+
+pub struct PoseDelta {
+    pub target: str,
+    pub has_translation: bool,
+    pub translation: blender_blood.math3d.Vec3,
+    pub has_rotation: bool,
+    pub rotation: blender_blood.math3d.Quat,
+    pub has_scale: bool,
+    pub scale: blender_blood.math3d.Vec3,
+}
+
+pub struct AuthorObject {
+    pub name: str,
+    pub parent_name: str,
+    pub parent_bone: str,
+    pub translation: blender_blood.math3d.Vec3,
+    pub rotation: blender_blood.math3d.Quat,
+    pub scale: blender_blood.math3d.Vec3,
+    pub mesh: blender_blood.mesh.Mesh,
+    pub face_smooth: Vec<bool>,
+    pub has_skin: bool,
+    pub joints: Vec<[u16; 4]>,
+    pub weights: Vec<[f64; 4]>,
+}
+
+pub struct AuthorScene {
+    pub name: str,
+    pub frame_start: i32,
+    pub frame_end: i32,
+    pub materials: Vec<AuthorMaterial>,
+    pub bones: Vec<AuthorBone>,
+    pub objects: Vec<AuthorObject>,
+    pub poses: Vec<PoseDelta>,
+}
+
+pub struct BuildSummary {
+    pub objects: u64,
+    pub vertices: u64,
+    pub triangles: u64,
+    pub materials: u64,
+    pub packed_textures: u64,
+    pub packed_texture_bytes: u64,
+    pub bones: u64,
+    pub pose_evaluated: bool,
+    pub format: str,
+    pub output: str,
+}
+
+// ============================================================================
+// Math helpers (Euler -> Quat, 3x3 cofactor normal transform, affine inverse)
+// ============================================================================
+
+pub fn quat_from_euler_deg(ex: f64, ey: f64, ez: f64) -> blender_blood.math3d.Quat {
+    let hx = blender_blood.math3d.deg_to_rad(ex) * 0.5
+    let hy = blender_blood.math3d.deg_to_rad(ey) * 0.5
+    let hz = blender_blood.math3d.deg_to_rad(ez) * 0.5
+    let cx = std.f64.cos(hx); let sx = std.f64.sin(hx)
+    let cy = std.f64.cos(hy); let sy = std.f64.sin(hy)
+    let cz = std.f64.cos(hz); let sz = std.f64.sin(hz)
+    blender_blood.math3d.Quat {
+        x: sx * cy * cz - cx * sy * sz,
+        y: cx * sy * cz + sx * cy * sz,
+        z: cx * cy * sz - sx * sy * cz,
+        w: cx * cy * cz + sx * sy * sz,
+    }.normalize()
+}
+
+pub fn quat_mul(a: blender_blood.math3d.Quat, b: blender_blood.math3d.Quat) -> blender_blood.math3d.Quat {
+    blender_blood.math3d.Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }.normalize()
+}
+
+// Transform a surface normal by the cofactor (adjugate-transpose) of the upper 3x3.
+pub fn transform_normal_cofactor(mat: blender_blood.math3d.Mat4, n: blender_blood.math3d.Vec3) -> blender_blood.math3d.Vec3 {
+    let a00 = mat.m[0u64]; let a10 = mat.m[1u64]; let a20 = mat.m[2u64]
+    let a01 = mat.m[4u64]; let a11 = mat.m[5u64]; let a21 = mat.m[6u64]
+    let a02 = mat.m[8u64]; let a12 = mat.m[9u64]; let a22 = mat.m[10u64]
+
+    let c00 = a11 * a22 - a12 * a21
+    let c01 = a12 * a20 - a10 * a22
+    let c02 = a10 * a21 - a11 * a20
+    let c10 = a02 * a21 - a01 * a22
+    let c11 = a00 * a22 - a02 * a20
+    let c12 = a01 * a20 - a00 * a21
+    let c20 = a01 * a12 - a02 * a11
+    let c21 = a02 * a10 - a00 * a12
+    let c22 = a00 * a11 - a01 * a10
+
+    let nx = c00 * n.x + c01 * n.y + c02 * n.z
+    let ny = c10 * n.x + c11 * n.y + c12 * n.z
+    let nz = c20 * n.x + c21 * n.y + c22 * n.z
+    let res = blender_blood.math3d.Vec3.new(nx, ny, nz).normalize()
+    if res.length_sq() < 1.0e-12 {
+        blender_blood.math3d.VEC3_Y
+    } else {
+        res
+    }
+}
+
+pub fn mat4_inverse_affine(mat: blender_blood.math3d.Mat4) -> blender_blood.math3d.Mat4 {
+    let a00 = mat.m[0u64]; let a10 = mat.m[1u64]; let a20 = mat.m[2u64]
+    let a01 = mat.m[4u64]; let a11 = mat.m[5u64]; let a21 = mat.m[6u64]
+    let a02 = mat.m[8u64]; let a12 = mat.m[9u64]; let a22 = mat.m[10u64]
+    let tx = mat.m[12u64]; let ty = mat.m[13u64]; let tz = mat.m[14u64]
+
+    let c00 = a11 * a22 - a12 * a21
+    let c01 = a12 * a20 - a10 * a22
+    let c02 = a10 * a21 - a11 * a20
+    let det = a00 * c00 + a01 * c01 + a02 * c02
+    if std.f64.abs(det) < 1.0e-12 {
+        return blender_blood.math3d.Mat4.identity()
+    }
+    let inv = 1.0 / det
+    let r00 = c00 * inv
+    let r01 = (a02 * a21 - a01 * a22) * inv
+    let r02 = (a01 * a12 - a02 * a11) * inv
+    let r10 = c01 * inv
+    let r11 = (a00 * a22 - a02 * a20) * inv
+    let r12 = (a02 * a10 - a00 * a12) * inv
+    let r20 = c02 * inv
+    let r21 = (a01 * a20 - a00 * a21) * inv
+    let r22 = (a00 * a11 - a01 * a10) * inv
+
+    blender_blood.math3d.Mat4 {
+        m: [
+            r00, r10, r20, 0.0,
+            r01, r11, r21, 0.0,
+            r02, r12, r22, 0.0,
+            -(r00 * tx + r01 * ty + r02 * tz),
+            -(r10 * tx + r11 * ty + r12 * tz),
+            -(r20 * tx + r21 * ty + r22 * tz),
+            1.0,
+        ],
+    }
+}
+
+priv fn path_basename(p: str) -> str {
+    let i = p.len()
+    while i > 0u64 {
+        let idx = i - 1u64
+        let b = p.byte(idx)
+        if b == 47u8 || b == 92u8 {
+            return p[i..p.len()].clone()
+        }
+        i = idx
+    }
+    p.clone()
+}
+
+priv fn axis_to_point(axis: str, u: f64, v: f64, d: f64) -> blender_blood.math3d.Vec3 {
+    if axis == "x" || axis == "X" {
+        blender_blood.math3d.Vec3.new(d, u, v)
+    } else if axis == "y" || axis == "Y" {
+        blender_blood.math3d.Vec3.new(u, d, v)
+    } else {
+        blender_blood.math3d.Vec3.new(u, v, d)
+    }
+}
+
+// ============================================================================
+// 2D Polygon Ear-Clipping Triangulation (supports concave simple polygons)
+// ============================================================================
+
+priv fn cross2(a: blender_blood.math3d.Vec2, b: blender_blood.math3d.Vec2, c: blender_blood.math3d.Vec2) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn poly_signed_area_2d(pts: Vec<blender_blood.math3d.Vec2>) -> f64 {
+    let n = pts.len()
+    if n < 3u64 { return 0.0 }
+    let sum = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        let j = (i + 1u64) % n
+        sum = sum + (pts[i].x * pts[j].y - pts[j].x * pts[i].y)
+        i = i + 1u64
+    }
+    sum * 0.5
+}
+
+priv fn point_in_tri_2d(
+    p: blender_blood.math3d.Vec2,
+    a: blender_blood.math3d.Vec2,
+    b: blender_blood.math3d.Vec2,
+    c: blender_blood.math3d.Vec2,
+) -> bool {
+    let c1 = cross2(a, b, p)
+    let c2 = cross2(b, c, p)
+    let c3 = cross2(c, a, p)
+    c1 >= -1.0e-9 && c2 >= -1.0e-9 && c3 >= -1.0e-9
+}
+
+// Returns CCW triangle index triples into `pts`. Handles CW input automatically.
+pub fn triangulate_polygon_2d(pts: Vec<blender_blood.math3d.Vec2>) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let n = pts.len()
+    if n < 3u64 { return move out }
+    if n == 3u64 {
+        if poly_signed_area_2d(pts) >= 0.0 {
+            return [0u32, 1u32, 2u32]
+        } else {
+            return [0u32, 2u32, 1u32]
+        }
+    }
+
+    let ccw = poly_signed_area_2d(pts) >= 0.0
+    let ring = Vec.with_capacity<u32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let idx = if ccw { i } else { n - 1u64 - i }
+        ring.push(idx.to_u32())
+        i = i + 1u64
+    }
+
+    let guard: u64 = n * n + 8u64
+    let step: u64 = 0u64
+    while ring.len() > 3u64 && step < guard {
+        step = step + 1u64
+        let m = ring.len()
+        let clipped = false
+        let k: u64 = 0u64
+        while k < m {
+            let i0 = ring[(k + m - 1u64) % m]
+            let i1 = ring[k]
+            let i2 = ring[(k + 1u64) % m]
+            let a = pts[i0.to_u64()]
+            let b = pts[i1.to_u64()]
+            let c = pts[i2.to_u64()]
+            if cross2(a, b, c) > 1.0e-10 {
+                let contains = false
+                let j: u64 = 0u64
+                while j < m {
+                    let cand = ring[j]
+                    if cand != i0 && cand != i1 && cand != i2 {
+                        if point_in_tri_2d(pts[cand.to_u64()], a, b, c) {
+                            contains = true
+                            break
+                        }
+                    }
+                    j = j + 1u64
+                }
+                if !contains {
+                    out.push(i0)
+                    out.push(i1)
+                    out.push(i2)
+                    try { let _ = ring.remove(k)? } catch { std.NotFound => break }
+                    clipped = true
+                    break
+                }
+            }
+            k = k + 1u64
+        }
+        if !clipped {
+            // Fallback fan for nearly-collinear vertices
+            let f: u64 = 1u64
+            while f + 1u64 < ring.len() {
+                out.push(ring[0u64])
+                out.push(ring[f])
+                out.push(ring[f + 1u64])
+                f = f + 1u64
+            }
+            return move out
+        }
+    }
+    if ring.len() == 3u64 {
+        out.push(ring[0u64])
+        out.push(ring[1u64])
+        out.push(ring[2u64])
+    }
+    out
+}
+
+// Inward/outward mitered 2D polygon offset (for extruded bevel rings).
+priv fn offset_polygon_2d(pts: Vec<blender_blood.math3d.Vec2>, inset: f64) -> Vec<blender_blood.math3d.Vec2> {
+    let n = pts.len()
+    let out = Vec.with_capacity<blender_blood.math3d.Vec2>(n)
+    if n < 3u64 || std.f64.abs(inset) < 1.0e-9 {
+        for p in pts { out.push(p) }
+        return move out
+    }
+    let ccw_sign = if poly_signed_area_2d(pts) >= 0.0 { 1.0 } else { -1.0 }
+    let i: u64 = 0u64
+    while i < n {
+        let p_prev = pts[(i + n - 1u64) % n]
+        let p_cur = pts[i]
+        let p_next = pts[(i + 1u64) % n]
+
+        let e0 = p_cur.sub(p_prev)
+        let l0 = std.f64.sqrt(e0.x * e0.x + e0.y * e0.y)
+        let e1 = p_next.sub(p_cur)
+        let l1 = std.f64.sqrt(e1.x * e1.x + e1.y * e1.y)
+
+        if l0 < 1.0e-9 || l1 < 1.0e-9 {
+            out.push(p_cur)
+        } else {
+            // Inward unit normals for CCW ring: (-dy, dx)
+            let n0 = blender_blood.math3d.Vec2.new(-e0.y / l0 * ccw_sign, e0.x / l0 * ccw_sign)
+            let n1 = blender_blood.math3d.Vec2.new(-e1.y / l1 * ccw_sign, e1.x / l1 * ccw_sign)
+            let bis = n0.add(n1)
+            let blen = std.f64.sqrt(bis.x * bis.x + bis.y * bis.y)
+            if blen < 1.0e-6 {
+                out.push(p_cur.add(n0.scale(inset)))
+            } else {
+                let bn = bis.scale(1.0 / blen)
+                let denom = bn.x * n0.x + bn.y * n0.y
+                let miter = if std.f64.abs(denom) > 0.35 {
+                    blender_blood.math3d.clamp_f64(inset / denom, -std.f64.abs(inset) * 2.5, std.f64.abs(inset) * 2.5)
+                } else {
+                    inset
+                }
+                out.push(p_cur.add(bn.scale(miter)))
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+// ============================================================================
+// Geometry Builders
+// ============================================================================
+
+pub fn make_plane(width: f64, depth: f64, seg_x: u32, seg_z: u32) -> blender_blood.mesh.Mesh {
+    let sx = if seg_x < 1u32 { 1u32 } else { seg_x }
+    let sz = if seg_z < 1u32 { 1u32 } else { seg_z }
+    let m = blender_blood.mesh.Mesh.new("authored")
+    let iz: u32 = 0u32
+    while iz <= sz {
+        let vf = iz.to_f64() / sz.to_f64()
+        let z = (vf - 0.5) * depth
+        let ix: u32 = 0u32
+        while ix <= sx {
+            let uf = ix.to_f64() / sx.to_f64()
+            let x = (uf - 0.5) * width
+            m.positions.push(blender_blood.math3d.Vec3.new(x, 0.0, z))
+            m.normals.push(blender_blood.math3d.VEC3_Y)
+            m.uvs.push(blender_blood.math3d.Vec2.new(uf, vf))
+            ix = ix + 1u32
+        }
+        iz = iz + 1u32
+    }
+    let row = sx + 1u32
+    let jz: u32 = 0u32
+    while jz < sz {
+        let jx: u32 = 0u32
+        while jx < sx {
+            let a = jz * row + jx
+            let b = a + 1u32
+            let c = a + row
+            let d = c + 1u32
+            m.indices.push(a); m.indices.push(c); m.indices.push(b)
+            m.indices.push(b); m.indices.push(c); m.indices.push(d)
+            jx = jx + 1u32
+        }
+        jz = jz + 1u32
+    }
+    blender_blood.mesh.ensure_tri_materials(mut m, 0i32)
+    m
+}
+
+pub fn make_cylinder(radius_bottom: f64, radius_top: f64, height: f64, sectors: u32) -> blender_blood.mesh.Mesh {
+    let s = if sectors < 3u32 { 3u32 } else { sectors }
+    let m = blender_blood.mesh.Mesh.new("authored")
+    let hy = height * 0.5
+    let i: u32 = 0u32
+    while i < s {
+        let t = i.to_f64() / s.to_f64()
+        let ang = t * blender_blood.math3d.TAU
+        let ca = std.f64.cos(ang)
+        let sa = std.f64.sin(ang)
+        m.positions.push(blender_blood.math3d.Vec3.new(ca * radius_bottom, -hy, sa * radius_bottom))
+        m.uvs.push(blender_blood.math3d.Vec2.new(t, 0.0))
+        m.positions.push(blender_blood.math3d.Vec3.new(ca * radius_top, hy, sa * radius_top))
+        m.uvs.push(blender_blood.math3d.Vec2.new(t, 1.0))
+        i = i + 1u32
+    }
+    let bot_c = m.positions.len().to_u32()
+    m.positions.push(blender_blood.math3d.Vec3.new(0.0, -hy, 0.0))
+    m.uvs.push(blender_blood.math3d.Vec2.new(0.5, 0.5))
+    let top_c = m.positions.len().to_u32()
+    m.positions.push(blender_blood.math3d.Vec3.new(0.0, hy, 0.0))
+    m.uvs.push(blender_blood.math3d.Vec2.new(0.5, 0.5))
+
+    let k: u32 = 0u32
+    while k < s {
+        let nk = (k + 1u32) % s
+        let b0 = k * 2u32
+        let t0 = b0 + 1u32
+        let b1 = nk * 2u32
+        let t1 = b1 + 1u32
+        // Side wall (outward)
+        m.indices.push(b0); m.indices.push(t0); m.indices.push(b1)
+        m.indices.push(b1); m.indices.push(t0); m.indices.push(t1)
+        // Bottom cap (-Y)
+        m.indices.push(bot_c); m.indices.push(b0); m.indices.push(b1)
+        // Top cap (+Y)
+        m.indices.push(top_c); m.indices.push(t1); m.indices.push(t0)
+        k = k + 1u32
+    }
+    blender_blood.mesh.ensure_tri_materials(mut m, 0i32)
+    blender_blood.mesh.recompute_normals(mut m)
+    m
+}
+
+// Compute signed volume; if negative on a closed shell, flip winding so normals face outward.
+pub fn recalc_winding_outward(mut m: blender_blood.mesh.Mesh) {
+    let tris = m.tri_count()
+    let vcount = m.vertex_count()
+    if tris == 0u64 || vcount == 0u64 { return }
+    let vol6 = 0.0
+    let t: u64 = 0u64
+    while t < tris {
+        let base = t * 3u64
+        let i0 = m.indices[base].to_u64()
+        let i1 = m.indices[base + 1u64].to_u64()
+        let i2 = m.indices[base + 2u64].to_u64()
+        if i0 < vcount && i1 < vcount && i2 < vcount {
+            let a = m.positions[i0]
+            let b = m.positions[i1]
+            let c = m.positions[i2]
+            vol6 = vol6 + a.dot(b.cross(c))
+        }
+        t = t + 1u64
+    }
+    if vol6 < -1.0e-9 {
+        blender_blood.mesh.flip_winding(mut m)
+    }
+}
+
+// Extrude a 2D polygon profile along `axis` ("x"|"y"|"z") from min_d to max_d with
+// optional multi-segment chamfer/rounded bevel fillet and dedicated bevel material.
+pub fn build_extruded_profile(
+    profile: Vec<blender_blood.math3d.Vec2>,
+    axis: str,
+    min_d: f64,
+    max_d: f64,
+    bevel_offset: f64,
+    bevel_segments: u32,
+    bevel_profile: f64,
+    body_mat: i32,
+    bevel_mat: i32,
+) -> (blender_blood.mesh.Mesh, Vec<bool>) {
+    let m = blender_blood.mesh.Mesh.new("authored")
+    let smooth = Vec.new<bool>()
+    let n = profile.len()
+    if n < 3u64 { return (move m, move smooth) }
+
+    let d0 = if min_d <= max_d { min_d } else { max_d }
+    let d1 = if min_d <= max_d { max_d } else { min_d }
+    let height = d1 - d0
+    let segs = if bevel_offset > 1.0e-6 {
+        if bevel_segments < 1u32 { 1u32 } else { bevel_segments }
+    } else {
+        0u32
+    }
+    let bv = if segs > 0u32 {
+        blender_blood.math3d.clamp_f64(bevel_offset, 0.0, height * 0.45)
+    } else {
+        0.0
+    }
+    let prof = blender_blood.math3d.clamp_f64(bevel_profile, 0.0, 1.0)
+
+    // Ensure profile is CCW in (u, v) plane
+    let pts = Vec.with_capacity<blender_blood.math3d.Vec2>(n)
+    if poly_signed_area_2d(profile) >= 0.0 {
+        for p in profile { pts.push(p) }
+    } else {
+        let ri: u64 = 0u64
+        while ri < n {
+            pts.push(profile[n - 1u64 - ri])
+            ri = ri + 1u64
+        }
+    }
+
+    // Build ordered ring stack: bottom bevel rings -> side wall -> top bevel rings
+    let rings = Vec.new<Vec<blender_blood.math3d.Vec3>>()
+    let strip_mats = Vec.new<i32>()
+    let strip_smooth = Vec.new<bool>()
+
+    if segs > 0u32 && bv > 1.0e-6 {
+        let si: u32 = 0u32
+        while si <= segs {
+            let t = si.to_f64() / segs.to_f64()
+            // t=0: innermost bottom cap ring; t=1: outer side wall start
+            let ang = t * (blender_blood.math3d.PI * 0.5)
+            let inset_lin = bv * (1.0 - t)
+            let inset_arc = bv * (1.0 - std.f64.sin(ang))
+            let inset = blender_blood.math3d.lerp_f64(inset_lin, inset_arc, prof)
+            let d_lin = d0 + bv * t
+            let d_arc = d0 + bv * (1.0 - std.f64.cos(ang))
+            let d = blender_blood.math3d.lerp_f64(d_lin, d_arc, prof)
+            let off = offset_polygon_2d(pts, inset)
+            let ring = Vec.with_capacity<blender_blood.math3d.Vec3>(n)
+            for p in off { ring.push(axis_to_point(axis, p.x, p.y, d)) }
+            rings.push(move ring)
+            if si > 0u32 {
+                strip_mats.push(bevel_mat)
+                strip_smooth.push(true)
+            }
+            si = si + 1u32
+        }
+        // Main side wall between bottom outer ring and top outer ring
+        strip_mats.push(body_mat)
+        strip_smooth.push(false)
+
+        let ti: u32 = 0u32
+        while ti <= segs {
+            let t = ti.to_f64() / segs.to_f64()
+            let ang = t * (blender_blood.math3d.PI * 0.5)
+            let inset_lin = bv * t
+            let inset_arc = bv * (1.0 - std.f64.cos(ang))
+            let inset = blender_blood.math3d.lerp_f64(inset_lin, inset_arc, prof)
+            let d_lin = (d1 - bv) + bv * t
+            let d_arc = (d1 - bv) + bv * std.f64.sin(ang)
+            let d = blender_blood.math3d.lerp_f64(d_lin, d_arc, prof)
+            let off = offset_polygon_2d(pts, inset)
+            let ring = Vec.with_capacity<blender_blood.math3d.Vec3>(n)
+            for p in off { ring.push(axis_to_point(axis, p.x, p.y, d)) }
+            rings.push(move ring)
+            if ti > 0u32 {
+                strip_mats.push(bevel_mat)
+                strip_smooth.push(true)
+            }
+            ti = ti + 1u32
+        }
+    } else {
+        let bot = Vec.with_capacity<blender_blood.math3d.Vec3>(n)
+        let top = Vec.with_capacity<blender_blood.math3d.Vec3>(n)
+        for p in pts {
+            bot.push(axis_to_point(axis, p.x, p.y, d0))
+            top.push(axis_to_point(axis, p.x, p.y, d1))
+        }
+        rings.push(move bot)
+        rings.push(move top)
+        strip_mats.push(body_mat)
+        strip_smooth.push(false)
+    }
+
+    // Emit vertices per ring
+    let ring_base = Vec.with_capacity<u32>(rings.len())
+    for r in rings {
+        ring_base.push(m.positions.len().to_u32())
+        for v in r {
+            m.positions.push(v)
+        }
+    }
+
+    // Connect adjacent rings
+    let ri: u64 = 0u64
+    while ri + 1u64 < rings.len() {
+        let b0 = ring_base[ri]
+        let b1 = ring_base[ri + 1u64]
+        let mat_i = strip_mats[ri]
+        let sm = strip_smooth[ri]
+        let j: u64 = 0u64
+        while j < n {
+            let nj = (j + 1u64) % n
+            let v00 = b0 + j.to_u32()
+            let v01 = b0 + nj.to_u32()
+            let v10 = b1 + j.to_u32()
+            let v11 = b1 + nj.to_u32()
+            m.indices.push(v00); m.indices.push(v01); m.indices.push(v11)
+            m.tri_materials.push(mat_i); smooth.push(sm)
+            m.indices.push(v00); m.indices.push(v11); m.indices.push(v10)
+            m.tri_materials.push(mat_i); smooth.push(sm)
+            j = j + 1u64
+        }
+        ri = ri + 1u64
+    }
+
+    // Cap bottom and top via ear-clipping triangulation
+    let cap_tris = triangulate_polygon_2d(pts)
+    let bot_base = ring_base[0u64]
+    let top_base = ring_base[rings.len() - 1u64]
+    let tc: u64 = 0u64
+    let tri_cnt = cap_tris.len() / 3u64
+    while tc < tri_cnt {
+        let a = cap_tris[tc * 3u64]
+        let b = cap_tris[tc * 3u64 + 1u64]
+        let c = cap_tris[tc * 3u64 + 2u64]
+        // Bottom cap (reversed winding)
+        m.indices.push(bot_base + a); m.indices.push(bot_base + c); m.indices.push(bot_base + b)
+        m.tri_materials.push(body_mat); smooth.push(false)
+        // Top cap (CCW winding)
+        m.indices.push(top_base + a); m.indices.push(top_base + b); m.indices.push(top_base + c)
+        m.tri_materials.push(body_mat); smooth.push(false)
+        tc = tc + 1u64
+    }
+
+    recalc_winding_outward(mut m)
+    blender_blood.mesh.recompute_normals(mut m)
+    (move m, move smooth)
+}
+
+pub fn str_field_or(cur: std.json.Cursor, key: str, fallback: str) -> str {
+    let opt: Option<str> = try { cur.opt_str(key)? } catch { std.json.Bad { .. } => Option.None }
+    opt ?? fallback.clone()
+}
+
+@derive(Copy)
+pub struct LoftOptions {
+    pub cap_start: bool,
+    pub cap_end: bool,
+}
+
+@derive(Copy)
+pub struct CornerNormalOptions {
+    pub crease_deg: f64,
+    pub weighted: bool,
+    pub weight_strength: f64,
+    pub keep_sharp: bool,
+    pub mat_boundary_sharp: bool,
+}
+
+// Build a closed or open multi-ring lofted shell. All rings must share the same vertex count >= 3.
+pub fn build_lofted_shell(
+    rings: Vec<LoftRing>,
+    opts: LoftOptions,
+) -> (blender_blood.mesh.Mesh, Vec<bool>) {
+    let cap_start = opts.cap_start
+    let cap_end = opts.cap_end
+    let m = blender_blood.mesh.Mesh.new("authored")
+    let smooth = Vec.new<bool>()
+    if rings.len() < 2u64 { return (move m, move smooth) }
+    let n = rings[0u64].points.len()
+    if n < 3u64 { return (move m, move smooth) }
+
+    let bases = Vec.with_capacity<u32>(rings.len())
+    for r in rings {
+        if r.points.len() != n { return (move m, move smooth) }
+        bases.push(m.positions.len().to_u32())
+        for p in r.points {
+            m.positions.push(p)
+        }
+    }
+
+    let ri: u64 = 0u64
+    while ri + 1u64 < rings.len() {
+        let b0 = bases[ri]
+        let b1 = bases[ri + 1u64]
+        let mat_i = rings[ri + 1u64].material_idx
+        let sm = rings[ri + 1u64].smooth
+        let j: u64 = 0u64
+        while j < n {
+            let nj = (j + 1u64) % n
+            m.indices.push(b0 + j.to_u32()); m.indices.push(b0 + nj.to_u32()); m.indices.push(b1 + nj.to_u32())
+            m.tri_materials.push(mat_i); smooth.push(sm)
+            m.indices.push(b0 + j.to_u32()); m.indices.push(b1 + nj.to_u32()); m.indices.push(b1 + j.to_u32())
+            m.tri_materials.push(mat_i); smooth.push(sm)
+            j = j + 1u64
+        }
+        ri = ri + 1u64
+    }
+
+    if cap_start {
+        let c = blender_blood.math3d.VEC3_ZERO
+        for p in rings[0u64].points { c = c.add(p) }
+        c = c.scale(1.0 / n.to_f64())
+        let ci = m.positions.len().to_u32()
+        m.positions.push(c)
+        let b0 = bases[0u64]
+        let mat_i = rings[0u64].material_idx
+        let j: u64 = 0u64
+        while j < n {
+            let nj = (j + 1u64) % n
+            m.indices.push(ci); m.indices.push(b0 + nj.to_u32()); m.indices.push(b0 + j.to_u32())
+            m.tri_materials.push(mat_i); smooth.push(false)
+            j = j + 1u64
+        }
+    }
+    if cap_end {
+        let last = rings.len() - 1u64
+        let c = blender_blood.math3d.VEC3_ZERO
+        for p in rings[last].points { c = c.add(p) }
+        c = c.scale(1.0 / n.to_f64())
+        let ci = m.positions.len().to_u32()
+        m.positions.push(c)
+        let bl = bases[last]
+        let mat_i = rings[last].material_idx
+        let j: u64 = 0u64
+        while j < n {
+            let nj = (j + 1u64) % n
+            m.indices.push(ci); m.indices.push(bl + j.to_u32()); m.indices.push(bl + nj.to_u32())
+            m.tri_materials.push(mat_i); smooth.push(false)
+            j = j + 1u64
+        }
+    }
+
+    if cap_start && cap_end {
+        recalc_winding_outward(mut m)
+    }
+    blender_blood.mesh.recompute_normals(mut m)
+    (move m, move smooth)
+}
+
+// Build a seated relief shell from a 2D contour (front face, inset ridge, back cap, rim skirt).
+pub fn build_relief_shell(
+    contour: Vec<blender_blood.math3d.Vec2>,
+    axis: str,
+    base_d: f64,
+    rim_height: f64,
+    cap_height: f64,
+    back_depth: f64,
+    inset_dist: f64,
+    front_mat: i32,
+    rim_mat: i32,
+) -> (blender_blood.mesh.Mesh, Vec<bool>) {
+    let m = blender_blood.mesh.Mesh.new("authored")
+    let smooth = Vec.new<bool>()
+    let n = contour.len()
+    if n < 3u64 { return (move m, move smooth) }
+
+    let pts = Vec.with_capacity<blender_blood.math3d.Vec2>(n)
+    if poly_signed_area_2d(contour) >= 0.0 {
+        for p in contour { pts.push(p) }
+    } else {
+        let ri: u64 = 0u64
+        while ri < n {
+            pts.push(contour[n - 1u64 - ri])
+            ri = ri + 1u64
+        }
+    }
+    let inner_pts = offset_polygon_2d(pts, inset_dist)
+
+    let back_base: u32 = 0u32
+    for p in pts { m.positions.push(axis_to_point(axis, p.x, p.y, base_d - back_depth)) }
+    let rim_base = m.positions.len().to_u32()
+    for p in pts { m.positions.push(axis_to_point(axis, p.x, p.y, base_d + rim_height)) }
+    let cap_base = m.positions.len().to_u32()
+    for p in inner_pts { m.positions.push(axis_to_point(axis, p.x, p.y, base_d + cap_height)) }
+
+    // Outer rim skirt (back -> rim)
+    let j: u64 = 0u64
+    while j < n {
+        let nj = (j + 1u64) % n
+        m.indices.push(back_base + j.to_u32()); m.indices.push(back_base + nj.to_u32()); m.indices.push(rim_base + nj.to_u32())
+        m.tri_materials.push(rim_mat); smooth.push(true)
+        m.indices.push(back_base + j.to_u32()); m.indices.push(rim_base + nj.to_u32()); m.indices.push(rim_base + j.to_u32())
+        m.tri_materials.push(rim_mat); smooth.push(true)
+        // Bevel shoulder (rim -> raised inner cap)
+        m.indices.push(rim_base + j.to_u32()); m.indices.push(rim_base + nj.to_u32()); m.indices.push(cap_base + nj.to_u32())
+        m.tri_materials.push(front_mat); smooth.push(true)
+        m.indices.push(rim_base + j.to_u32()); m.indices.push(cap_base + nj.to_u32()); m.indices.push(cap_base + j.to_u32())
+        m.tri_materials.push(front_mat); smooth.push(true)
+        j = j + 1u64
+    }
+
+    // Back cap & raised inner cap
+    let cap_tris = triangulate_polygon_2d(pts)
+    let t: u64 = 0u64
+    let tc = cap_tris.len() / 3u64
+    while t < tc {
+        let a = cap_tris[t * 3u64]
+        let b = cap_tris[t * 3u64 + 1u64]
+        let c = cap_tris[t * 3u64 + 2u64]
+        m.indices.push(back_base + a); m.indices.push(back_base + c); m.indices.push(back_base + b)
+        m.tri_materials.push(rim_mat); smooth.push(false)
+        m.indices.push(cap_base + a); m.indices.push(cap_base + b); m.indices.push(cap_base + c)
+        m.tri_materials.push(front_mat); smooth.push(true)
+        t = t + 1u64
+    }
+
+    recalc_winding_outward(mut m)
+    blender_blood.mesh.recompute_normals(mut m)
+    (move m, move smooth)
+}
+
+// ============================================================================
+// UV Projection (6-face triplanar box atlas, planar, cylindrical)
+// ============================================================================
+
+priv fn face_normal_of(m: blender_blood.mesh.Mesh, tri: u64) -> (blender_blood.math3d.Vec3, f64) {
+    let base = tri * 3u64
+    let p0 = m.positions[m.indices[base].to_u64()]
+    let p1 = m.positions[m.indices[base + 1u64].to_u64()]
+    let p2 = m.positions[m.indices[base + 2u64].to_u64()]
+    let cr = p1.sub(p0).cross(p2.sub(p0))
+    let area = cr.length() * 0.5
+    let n = cr.normalize()
+    if n.length_sq() < 1.0e-12 {
+        (blender_blood.math3d.VEC3_Y, 0.0)
+    } else {
+        (n, area)
+    }
+}
+
+// Splits shared vertices per triangle corner if needed so UV chart seams never stretch.
+pub fn project_uv_box(mut m: blender_blood.mesh.Mesh, padding_frac: f64, scale: f64) {
+    let tris = m.tri_count()
+    if tris == 0u64 { return }
+    let pad = blender_blood.math3d.clamp_f64(padding_frac, 0.0, 0.2)
+    let sc = if std.f64.abs(scale) > 1.0e-6 { scale } else { 1.0 }
+
+    // Classify every triangle into 6 axis faces: 0=-X, 1=+X, 2=-Y, 3=+Y, 4=-Z, 5=+Z
+    let charts = Vec.with_capacity<u64>(tris)
+    let min_u: [f64; 6] = [1.0e30; 6]
+    let min_v: [f64; 6] = [1.0e30; 6]
+    let max_u: [f64; 6] = [-1.0e30; 6]
+    let max_v: [f64; 6] = [-1.0e30; 6]
+
+    let t: u64 = 0u64
+    while t < tris {
+        let (fnrm, _) = face_normal_of(m, t)
+        let ax = std.f64.abs(fnrm.x)
+        let ay = std.f64.abs(fnrm.y)
+        let az = std.f64.abs(fnrm.z)
+        let cid: u64 = if ax >= ay && ax >= az {
+            if fnrm.x >= 0.0 { 1u64 } else { 0u64 }
+        } else if ay >= ax && ay >= az {
+            if fnrm.y >= 0.0 { 3u64 } else { 2u64 }
+        } else {
+            if fnrm.z >= 0.0 { 5u64 } else { 4u64 }
+        }
+        charts.push(cid)
+
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let p = m.positions[m.indices[t * 3u64 + k].to_u64()]
+            let u = if cid < 2u64 { p.z } else { p.x }
+            let v = if cid == 2u64 || cid == 3u64 { p.z } else { p.y }
+            if u < min_u[cid] { min_u[cid] = u }
+            if u > max_u[cid] { max_u[cid] = u }
+            if v < min_v[cid] { min_v[cid] = v }
+            if v > max_v[cid] { max_v[cid] = v }
+            k = k + 1u64
+        }
+        t = t + 1u64
+    }
+
+    // Expand to clean corner vertices so seams don't interpolate across 3x2 atlas tiles
+    let new_pos = Vec.with_capacity<blender_blood.math3d.Vec3>(tris * 3u64)
+    let new_nrm = Vec.with_capacity<blender_blood.math3d.Vec3>(tris * 3u64)
+    let new_uv = Vec.with_capacity<blender_blood.math3d.Vec2>(tris * 3u64)
+    let new_idx = Vec.with_capacity<u32>(tris * 3u64)
+    let has_nrm = m.normals.len() == m.positions.len()
+
+    let tile_w = 1.0 / 3.0
+    let tile_h = 0.5
+    let t2: u64 = 0u64
+    while t2 < tris {
+        let cid = charts[t2]
+        let col = (cid % 3u64).to_f64()
+        let row = (cid / 3u64).to_f64()
+        let du = max_u[cid] - min_u[cid]
+        let dv = max_v[cid] - min_v[cid]
+        let span_u = if du > 1.0e-6 { du } else { 1.0 }
+        let span_v = if dv > 1.0e-6 { dv } else { 1.0 }
+
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let vi = m.indices[t2 * 3u64 + k].to_u64()
+            let p = m.positions[vi]
+            let nrm = if has_nrm { m.normals[vi] } else { blender_blood.math3d.VEC3_Y }
+            let raw_u = if cid < 2u64 { p.z } else { p.x }
+            let raw_v = if cid == 2u64 || cid == 3u64 { p.z } else { p.y }
+            let lu = blender_blood.math3d.clamp_f64((raw_u - min_u[cid]) / span_u * sc, 0.0, 1.0)
+            let lv = blender_blood.math3d.clamp_f64((raw_v - min_v[cid]) / span_v * sc, 0.0, 1.0)
+            let au = (col + pad + lu * (1.0 - 2.0 * pad)) * tile_w
+            let av = (row + pad + lv * (1.0 - 2.0 * pad)) * tile_h
+            new_idx.push(new_pos.len().to_u32())
+            new_pos.push(p)
+            new_nrm.push(nrm)
+            new_uv.push(blender_blood.math3d.Vec2.new(au, av))
+            k = k + 1u64
+        }
+        t2 = t2 + 1u64
+    }
+    m.positions = move new_pos
+    m.normals = move new_nrm
+    m.uvs = move new_uv
+    m.indices = move new_idx
+}
+
+pub fn project_uv_planar(mut m: blender_blood.mesh.Mesh, axis: str, scale: f64) {
+    let bounds = blender_blood.mesh.compute_aabb(m)
+    if !bounds.valid { return }
+    let sz = bounds.size()
+    let sc = if std.f64.abs(scale) > 1.0e-6 { scale } else { 1.0 }
+    let uvs = Vec.with_capacity<blender_blood.math3d.Vec2>(m.positions.len())
+    for p in m.positions {
+        let u = if axis == "x" || axis == "X" {
+            if sz.z > 1.0e-6 { (p.z - bounds.min.z) / sz.z } else { 0.5 }
+        } else {
+            if sz.x > 1.0e-6 { (p.x - bounds.min.x) / sz.x } else { 0.5 }
+        }
+        let v = if axis == "y" || axis == "Y" {
+            if sz.z > 1.0e-6 { (p.z - bounds.min.z) / sz.z } else { 0.5 }
+        } else {
+            if sz.y > 1.0e-6 { (p.y - bounds.min.y) / sz.y } else { 0.5 }
+        }
+        uvs.push(blender_blood.math3d.Vec2.new(u * sc, v * sc))
+    }
+    m.uvs = move uvs
+}
+
+pub fn project_uv_cylindrical(mut m: blender_blood.mesh.Mesh, scale: f64) {
+    let bounds = blender_blood.mesh.compute_aabb(m)
+    if !bounds.valid { return }
+    let c = bounds.center()
+    let hy = bounds.size().y
+    let span_y = if hy > 1.0e-6 { hy } else { 1.0 }
+    let sc = if std.f64.abs(scale) > 1.0e-6 { scale } else { 1.0 }
+    let uvs = Vec.with_capacity<blender_blood.math3d.Vec2>(m.positions.len())
+    for p in m.positions {
+        let u = (std.f64.atan2(p.z - c.z, p.x - c.x) / blender_blood.math3d.TAU) + 0.5
+        let v = (p.y - bounds.min.y) / span_y
+        uvs.push(blender_blood.math3d.Vec2.new(u * sc, v * sc))
+    }
+    m.uvs = move uvs
+}
+
+// ============================================================================
+// Authored Corner Normals (crease splitting + area/plane WEIGHTED_NORMAL)
+// ============================================================================
+
+priv fn quantize_i64(x: f64, scale: f64) -> i64 {
+    std.f64.floor(x * scale + 0.5).to_i64()
+}
+
+priv fn corner_weld_key(p: blender_blood.math3d.Vec3, n: blender_blood.math3d.Vec3, uv: blender_blood.math3d.Vec2) -> str {
+    let px = quantize_i64(p.x, 100000.0)
+    let py = quantize_i64(p.y, 100000.0)
+    let pz = quantize_i64(p.z, 100000.0)
+    let nx = quantize_i64(n.x, 10000.0)
+    let ny = quantize_i64(n.y, 10000.0)
+    let nz = quantize_i64(n.z, 10000.0)
+    let ux = quantize_i64(uv.x, 100000.0)
+    let uy = quantize_i64(uv.y, 100000.0)
+    "$px,$py,$pz|$nx,$ny,$nz|$ux,$uy"
+}
+
+// Recompute authored corner normals with sharp crease angle splitting and optional
+// area-weighted (WEIGHTED_NORMAL equivalent) plane weighting, then weld identical
+// (position, normal, uv) corners so exported GLB/OBJ/.blend preserve split normals.
+pub fn apply_corner_normals(
+    mut m: blender_blood.mesh.Mesh,
+    face_smooth: Vec<bool>,
+    opts: CornerNormalOptions,
+) {
+    let crease_deg = opts.crease_deg
+    let weighted = opts.weighted
+    let weight_strength = opts.weight_strength
+    let keep_sharp = opts.keep_sharp
+    let mat_boundary_sharp = opts.mat_boundary_sharp
+    let vcount = m.vertex_count()
+    let tris = m.tri_count()
+    if vcount == 0u64 || tris == 0u64 { return }
+
+    let cos_thresh = std.f64.cos(blender_blood.math3d.deg_to_rad(blender_blood.math3d.clamp_f64(crease_deg, 0.0, 180.0)))
+    let w_pow = if weighted { blender_blood.math3d.clamp_f64(weight_strength, 0.1, 4.0) } else { 1.0 }
+
+    let f_nrm = Vec.with_capacity<blender_blood.math3d.Vec3>(tris)
+    let f_area = Vec.with_capacity<f64>(tris)
+    let f_mat = Vec.with_capacity<i32>(tris)
+    let f_sm = Vec.with_capacity<bool>(tris)
+    let adj = Vec.with_capacity<Vec<u64>>(vcount)
+    let vi: u64 = 0u64
+    while vi < vcount {
+        adj.push(Vec.new<u64>())
+        vi = vi + 1u64
+    }
+
+    let t: u64 = 0u64
+    while t < tris {
+        let (n, area) = face_normal_of(m, t)
+        f_nrm.push(n)
+        f_area.push(area)
+        f_mat.push(if t < m.tri_materials.len() { m.tri_materials[t] } else { -1i32 })
+        f_sm.push(if t < face_smooth.len() { face_smooth[t] } else { true })
+        let base = t * 3u64
+        adj[m.indices[base].to_u64()].push(t)
+        adj[m.indices[base + 1u64].to_u64()].push(t)
+        adj[m.indices[base + 2u64].to_u64()].push(t)
+        t = t + 1u64
+    }
+
+    let has_uv = m.uvs.len() == vcount
+    let out_pos = Vec.with_capacity<blender_blood.math3d.Vec3>(vcount)
+    let out_nrm = Vec.with_capacity<blender_blood.math3d.Vec3>(vcount)
+    let out_uv = Vec.with_capacity<blender_blood.math3d.Vec2>(vcount)
+    let out_idx = Vec.with_capacity<u32>(m.indices.len())
+    let weld_map = Map.new<str, u32>()
+
+    let t2: u64 = 0u64
+    while t2 < tris {
+        let base = t2 * 3u64
+        let n_self = f_nrm[t2]
+        let m_self = f_mat[t2]
+        let sm_self = f_sm[t2]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let ov = m.indices[base + k].to_u64()
+            let p = m.positions[ov]
+            let uv = if has_uv { m.uvs[ov] } else { blender_blood.math3d.VEC2_ZERO }
+            let cn = n_self
+            if sm_self {
+                let accum = blender_blood.math3d.VEC3_ZERO
+                for nf in adj[ov] {
+                    if !f_sm[nf] { continue }
+                    if mat_boundary_sharp && f_mat[nf] != m_self { continue }
+                    let n_other = f_nrm[nf]
+                    if keep_sharp && n_self.dot(n_other) < cos_thresh { continue }
+                    let a = f_area[nf]
+                    if a <= 1.0e-12 { continue }
+                    let w = if weighted { std.f64.pow(a, w_pow) } else { a }
+                    accum = accum.add(n_other.scale(w))
+                }
+                let norm = accum.normalize()
+                if norm.length_sq() > 1.0e-12 {
+                    cn = norm
+                }
+            }
+            let key = corner_weld_key(p, cn, uv)
+            if weld_map.lookup(key) is .Some(id) {
+                out_idx.push(id)
+            } else {
+                let id = out_pos.len().to_u32()
+                weld_map.insert(key, id)
+                out_pos.push(p)
+                out_nrm.push(cn)
+                if has_uv { out_uv.push(uv) }
+                out_idx.push(id)
+            }
+            k = k + 1u64
+        }
+        t2 = t2 + 1u64
+    }
+
+    m.positions = move out_pos
+    m.normals = move out_nrm
+    m.uvs = if has_uv { move out_uv } else { Vec.new<blender_blood.math3d.Vec2>() }
+    m.indices = move out_idx
+}
+
+// ============================================================================
+// Procedural PNG Texture Generation (pure Blood RFC 2083 PNG)
+// ============================================================================
+
+pub fn make_procedural_png(
+    kind: str,
+    width: u32,
+    height: u32,
+    color_a: [u8; 4],
+    color_b: [u8; 4],
+    scale: u32,
+    line_width: u32,
+) -> Vec<u8> {
+    let w = if width < 1u32 { 64u32 } else { width }
+    let h = if height < 1u32 { 64u32 } else { height }
+    let sc = if scale < 1u32 { 8u32 } else { scale }
+    let lw = if line_width < 1u32 { 1u32 } else { line_width }
+    let fb = blender_blood.render.Framebuffer.new(w, h)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let use_b = if kind == "solid" {
+                false
+            } else if kind == "grid" {
+                (x % sc) < lw || (y % sc) < lw
+            } else {
+                // checker
+                (((x / sc) + (y / sc)) % 2u32) == 1u32
+            }
+            let c = if use_b { color_b } else { color_a }
+            let p = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            fb.pixels[p] = c[0u64]
+            fb.pixels[p + 1u64] = c[1u64]
+            fb.pixels[p + 2u64] = c[2u64]
+            fb.pixels[p + 3u64] = c[3u64]
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    blender_blood.render.encode_png(fb)
+}
+
+// ============================================================================
+// Rigid & Armature Pose Evaluation (FK hierarchy + rigid attach + LBS)
+// ============================================================================
+
+pub fn evaluate_bone_matrices(
+    bones: Vec<AuthorBone>,
+    poses: Vec<PoseDelta>,
+) -> (Vec<blender_blood.math3d.Mat4>, Vec<blender_blood.math3d.Mat4>) {
+    let n = bones.len()
+    let world = Vec.with_capacity<blender_blood.math3d.Mat4>(n)
+    let skin = Vec.with_capacity<blender_blood.math3d.Mat4>(n)
+    let done = Vec.filled<bool>(n, false)
+
+    let pmap = Map.new<str, u64>()
+    let pi: u64 = 0u64
+    while pi < poses.len() {
+        pmap.insert(poses[pi].target.clone(), pi)
+        pi = pi + 1u64
+    }
+
+    let local = Vec.with_capacity<blender_blood.math3d.Mat4>(n)
+    let bind_world = Vec.with_capacity<blender_blood.math3d.Mat4>(n)
+    let bind_done = Vec.filled<bool>(n, false)
+
+    let i: u64 = 0u64
+    while i < n {
+        let b = bones[i]
+        let t = b.translation
+        let r = b.rotation
+        let s = b.scale
+        if pmap.lookup(b.name) is .Some(pidx) {
+            let pd = poses[pidx]
+            if pd.has_translation { t = pd.translation }
+            if pd.has_rotation { r = quat_mul(r, pd.rotation) }
+            if pd.has_scale { s = pd.scale }
+        }
+        local.push(blender_blood.math3d.Mat4.from_trs(t, r, s))
+        world.push(blender_blood.math3d.Mat4.identity())
+        bind_world.push(blender_blood.math3d.Mat4.identity())
+        skin.push(blender_blood.math3d.Mat4.identity())
+        i = i + 1u64
+    }
+
+    // Iterative topological resolution (supports arbitrary bone ordering up to depth n)
+    let pass: u64 = 0u64
+    while pass < n {
+        let progressed = false
+        let bi: u64 = 0u64
+        while bi < n {
+            let par = bones[bi].parent
+            if !done[bi] && (par < 0i64 || (par.to_u64() < n && done[par.to_u64()])) {
+                world[bi] = if par < 0i64 {
+                    local[bi]
+                } else {
+                    blender_blood.math3d.Mat4.mul(world[par.to_u64()], local[bi])
+                }
+                done[bi] = true
+                progressed = true
+            }
+            if !bind_done[bi] && (par < 0i64 || (par.to_u64() < n && bind_done[par.to_u64()])) {
+                let bl = blender_blood.math3d.Mat4.from_trs(bones[bi].translation, bones[bi].rotation, bones[bi].scale)
+                bind_world[bi] = if par < 0i64 {
+                    bl
+                } else {
+                    blender_blood.math3d.Mat4.mul(bind_world[par.to_u64()], bl)
+                }
+                bind_done[bi] = true
+            }
+            bi = bi + 1u64
+        }
+        if !progressed { break }
+        pass = pass + 1u64
+    }
+
+    let si: u64 = 0u64
+    while si < n {
+        let ibm = if bones[si].has_inverse_bind {
+            bones[si].inverse_bind
+        } else {
+            mat4_inverse_affine(bind_world[si])
+        }
+        skin[si] = blender_blood.math3d.Mat4.mul(world[si], ibm)
+        si = si + 1u64
+    }
+
+    (move world, move skin)
+}
+
+pub fn apply_rigid_transform(mut m: blender_blood.mesh.Mesh, mat: blender_blood.math3d.Mat4) {
+    let i: u64 = 0u64
+    while i < m.positions.len() {
+        m.positions[i] = mat.transform_point(m.positions[i])
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < m.normals.len() {
+        m.normals[j] = transform_normal_cofactor(mat, m.normals[j])
+        j = j + 1u64
+    }
+}
+
+pub fn apply_lbs_skinning(
+    mut m: blender_blood.mesh.Mesh,
+    joints: Vec<[u16; 4]>,
+    weights: Vec<[f64; 4]>,
+    skin_mats: Vec<blender_blood.math3d.Mat4>,
+) {
+    let vcount = m.positions.len()
+    let has_nrm = m.normals.len() == vcount
+    if joints.len() != vcount || weights.len() != vcount || skin_mats.is_empty() {
+        return
+    }
+    let i: u64 = 0u64
+    while i < vcount {
+        let p = m.positions[i]
+        let nrm = if has_nrm { m.normals[i] } else { blender_blood.math3d.VEC3_Y }
+        let js = joints[i]
+        let ws = weights[i]
+        let wsum = ws[0u64] + ws[1u64] + ws[2u64] + ws[3u64]
+        if wsum > 1.0e-9 {
+            let acc_p = blender_blood.math3d.VEC3_ZERO
+            let acc_n = blender_blood.math3d.VEC3_ZERO
+            let k: u64 = 0u64
+            while k < 4u64 {
+                let w = ws[k] / wsum
+                let ji = js[k].to_u64()
+                if w > 1.0e-9 && ji < skin_mats.len() {
+                    let sm = skin_mats[ji]
+                    acc_p = acc_p.add(sm.transform_point(p).scale(w))
+                    if has_nrm {
+                        acc_n = acc_n.add(transform_normal_cofactor(sm, nrm).scale(w))
+                    }
+                }
+                k = k + 1u64
+            }
+            m.positions[i] = acc_p
+            if has_nrm {
+                let nn = acc_n.normalize()
+                m.normals[i] = if nn.length_sq() > 1.0e-12 { nn } else { nrm }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// JSON Scene & Pose Parsing Helpers
+// ============================================================================
+
+priv fn read_f64_arr(mut c: std.json.Cursor) -> Vec<f64> fails { std.json.Bad } {
+    let out = Vec.new<f64>()
+    while true {
+        let elem = c.next_elem()?
+        let .Some(v) = elem else { break }
+        out.push(v.as_f64()?)
+    }
+    out
+}
+
+priv fn read_u64_arr(mut c: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
+    let out = Vec.new<u64>()
+    while true {
+        let elem = c.next_elem()?
+        let .Some(v) = elem else { break }
+        out.push(v.as_u64()?)
+    }
+    out
+}
+
+priv fn read_i32_arr(mut c: std.json.Cursor) -> Vec<i32> fails { std.json.Bad } {
+    let out = Vec.new<i32>()
+    while true {
+        let elem = c.next_elem()?
+        let .Some(v) = elem else { break }
+        out.push(v.as_i64()?.to_i32())
+    }
+    out
+}
+
+priv fn read_bool_arr(mut c: std.json.Cursor) -> Vec<bool> fails { std.json.Bad } {
+    let out = Vec.new<bool>()
+    while true {
+        let elem = c.next_elem()?
+        let .Some(v) = elem else { break }
+        out.push(v.as_bool()?)
+    }
+    out
+}
+
+priv fn read_vec3_field(cur: std.json.Cursor, field: str, fallback: blender_blood.math3d.Vec3) -> blender_blood.math3d.Vec3 {
+    let f_opt: Option<std.json.Cursor> = try { cur.opt_field(field)? } catch { std.json.Bad { .. } => Option.None }
+    if f_opt is .Some(fc_in) {
+        let fc = fc_in
+        let vals = try { read_f64_arr(mut fc)? } catch { std.json.Bad { .. } => Vec.new<f64>() }
+        if vals.len() >= 3u64 {
+            return blender_blood.math3d.Vec3.new(vals[0u64], vals[1u64], vals[2u64])
+        }
+    }
+    fallback
+}
+
+priv fn read_rot_field(cur: std.json.Cursor) -> (bool, blender_blood.math3d.Quat) {
+    let q_opt: Option<std.json.Cursor> = try { cur.opt_field("rotation_quat")? } catch { std.json.Bad { .. } => Option.None }
+    if q_opt is .Some(qc_in) {
+        let qc = qc_in
+        let vals = try { read_f64_arr(mut qc)? } catch { std.json.Bad { .. } => Vec.new<f64>() }
+        if vals.len() >= 4u64 {
+            return (true, blender_blood.math3d.Quat { x: vals[0u64], y: vals[1u64], z: vals[2u64], w: vals[3u64] }.normalize())
+        }
+    }
+    let e_opt: Option<std.json.Cursor> = try { cur.opt_field("rotation_euler_deg")? } catch { std.json.Bad { .. } => Option.None }
+    if e_opt is .Some(ec_in) {
+        let ec = ec_in
+        let vals = try { read_f64_arr(mut ec)? } catch { std.json.Bad { .. } => Vec.new<f64>() }
+        if vals.len() >= 3u64 {
+            return (true, quat_from_euler_deg(vals[0u64], vals[1u64], vals[2u64]))
+        }
+    }
+    (false, blender_blood.math3d.QUAT_IDENTITY)
+}
+
+priv fn read_vec2_list(cur: std.json.Cursor, field: str) -> Vec<blender_blood.math3d.Vec2> {
+    let out = Vec.new<blender_blood.math3d.Vec2>()
+    let f_opt: Option<std.json.Cursor> = try { cur.opt_field(field)? } catch { std.json.Bad { .. } => Option.None }
+    if f_opt is .Some(fc_in) {
+        let fc = fc_in
+        while true {
+            let elem = try { fc.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(ec_in) = elem else { break }
+            let ec = ec_in
+            let vals = try { read_f64_arr(mut ec)? } catch { std.json.Bad { .. } => Vec.new<f64>() }
+            if vals.len() >= 2u64 {
+                out.push(blender_blood.math3d.Vec2.new(vals[0u64], vals[1u64]))
+            }
+        }
+    }
+    out
+}
+
+priv fn read_vec3_list(cur: std.json.Cursor, field: str) -> Vec<blender_blood.math3d.Vec3> {
+    let out = Vec.new<blender_blood.math3d.Vec3>()
+    let f_opt: Option<std.json.Cursor> = try { cur.opt_field(field)? } catch { std.json.Bad { .. } => Option.None }
+    if f_opt is .Some(fc_in) {
+        let fc = fc_in
+        while true {
+            let elem = try { fc.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(ec_in) = elem else { break }
+            let ec = ec_in
+            let vals = try { read_f64_arr(mut ec)? } catch { std.json.Bad { .. } => Vec.new<f64>() }
+            if vals.len() >= 3u64 {
+                out.push(blender_blood.math3d.Vec3.new(vals[0u64], vals[1u64], vals[2u64]))
+            }
+        }
+    }
+    out
+}
+
+priv fn read_rgba_u8(cur: std.json.Cursor, field: str, fallback: [u8; 4]) -> [u8; 4] {
+    let f_opt: Option<std.json.Cursor> = try { cur.opt_field(field)? } catch { std.json.Bad { .. } => Option.None }
+    if f_opt is .Some(fc_in) {
+        let fc = fc_in
+        let vals = try { read_f64_arr(mut fc)? } catch { std.json.Bad { .. } => Vec.new<f64>() }
+        if vals.len() >= 3u64 {
+            let is_norm = vals[0u64] <= 1.0 && vals[1u64] <= 1.0 && vals[2u64] <= 1.0
+            let scale = if is_norm { 255.0 } else { 1.0 }
+            let r = blender_blood.math3d.clamp_f64(vals[0u64] * scale, 0.0, 255.0).to_u8()
+            let g = blender_blood.math3d.clamp_f64(vals[1u64] * scale, 0.0, 255.0).to_u8()
+            let b = blender_blood.math3d.clamp_f64(vals[2u64] * scale, 0.0, 255.0).to_u8()
+            let a = if vals.len() >= 4u64 {
+                let ascl = if vals[3u64] <= 1.0 { 255.0 } else { 1.0 }
+                blender_blood.math3d.clamp_f64(vals[3u64] * ascl, 0.0, 255.0).to_u8()
+            } else {
+                255u8
+            }
+            return [r, g, b, a]
+        }
+    }
+    fallback
+}
+
+priv fn parse_poses_cursor(mut pcur: std.json.Cursor) -> Vec<PoseDelta> {
+    let out = Vec.new<PoseDelta>()
+    while true {
+        let elem = try { pcur.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(po) = elem else { break }
+        let target = str_field_or(po, "target", "")
+        if target.is_empty() {
+            target = str_field_or(po, "bone", "")
+        }
+        if target.is_empty() { continue }
+        let has_t_opt: Option<std.json.Cursor> = try { po.opt_field("translation")? } catch { std.json.Bad { .. } => Option.None }
+        let has_t = has_t_opt.is_some()
+        let trans = read_vec3_field(po, "translation", blender_blood.math3d.VEC3_ZERO)
+        let (has_r, rot) = read_rot_field(po)
+        let has_s_opt: Option<std.json.Cursor> = try { po.opt_field("scale")? } catch { std.json.Bad { .. } => Option.None }
+        let has_s = has_s_opt.is_some()
+        let scl = read_vec3_field(po, "scale", blender_blood.math3d.VEC3_ONE)
+        out.push(PoseDelta {
+            target,
+            has_translation: has_t,
+            translation: trans,
+            has_rotation: has_r,
+            rotation: rot,
+            has_scale: has_s,
+            scale: scl,
+        })
+    }
+    out
+}
+
+pub fn parse_pose_json(data: [u8]) -> Vec<PoseDelta> fails { std.Malformed } {
+    if data.is_empty() { fail std.Malformed { at: 0u64 } }
+    let root = std.json.Cursor.new(data)
+    let p_opt: Option<std.json.Cursor> = try { root.opt_field("poses")? } catch { std.json.Bad { .. } => Option.None }
+    if p_opt is .Some(pc_in) {
+        let pc = pc_in
+        return parse_poses_cursor(mut pc)
+    }
+    let p2_opt: Option<std.json.Cursor> = try { root.opt_field("bones")? } catch { std.json.Bad { .. } => Option.None }
+    if p2_opt is .Some(pc2_in) {
+        let pc2 = pc2_in
+        return parse_poses_cursor(mut pc2)
+    }
+    Vec.new<PoseDelta>()
+}
+
+priv fn parse_object_mesh(oo: std.json.Cursor) -> (blender_blood.mesh.Mesh, Vec<bool>) {
+    let kind = try { oo.str_or("kind", "raw")? } catch { std.json.Bad { .. } => "raw" }
+    let mat_idx = (try { oo.i64_or("material_idx", 0i64)? } catch { std.json.Bad { .. } => 0i64 }).to_i32()
+    let smooth_default = try { oo.bool_or("smooth", true)? } catch { std.json.Bad { .. } => true }
+
+    if kind == "box" {
+        let sz = read_vec3_field(oo, "size", blender_blood.math3d.Vec3.new(1.0, 1.0, 1.0))
+        let m = blender_blood.mesh.make_box(sz.x, sz.y, sz.z)
+        m.tri_materials.clear()
+        blender_blood.mesh.ensure_tri_materials(mut m, mat_idx)
+        let sm = Vec.filled<bool>(m.tri_count(), false)
+        return (move m, move sm)
+    }
+    if kind == "sphere" {
+        let r = try { oo.f64_or("radius", 0.5)? } catch { std.json.Bad { .. } => 0.5 }
+        let rings = (try { oo.u64_or("rings", 16u64)? } catch { std.json.Bad { .. } => 16u64 }).to_u32()
+        let sectors = (try { oo.u64_or("sectors", 24u64)? } catch { std.json.Bad { .. } => 24u64 }).to_u32()
+        let m = blender_blood.mesh.make_uv_sphere(r, rings, sectors)
+        m.tri_materials.clear()
+        blender_blood.mesh.ensure_tri_materials(mut m, mat_idx)
+        let sm = Vec.filled<bool>(m.tri_count(), smooth_default)
+        return (move m, move sm)
+    }
+    if kind == "torus" {
+        let maj_r = try { oo.f64_or("major_radius", 1.0)? } catch { std.json.Bad { .. } => 1.0 }
+        let min_r = try { oo.f64_or("minor_radius", 0.3)? } catch { std.json.Bad { .. } => 0.3 }
+        let maj_s = (try { oo.u64_or("major_segments", 24u64)? } catch { std.json.Bad { .. } => 24u64 }).to_u32()
+        let min_s = (try { oo.u64_or("minor_segments", 12u64)? } catch { std.json.Bad { .. } => 12u64 }).to_u32()
+        let m = blender_blood.mesh.make_torus(maj_r, min_r, maj_s, min_s)
+        m.tri_materials.clear()
+        blender_blood.mesh.ensure_tri_materials(mut m, mat_idx)
+        let sm = Vec.filled<bool>(m.tri_count(), smooth_default)
+        return (move m, move sm)
+    }
+    if kind == "cylinder" {
+        let rb = try { oo.f64_or("radius_bottom", 0.5)? } catch { std.json.Bad { .. } => 0.5 }
+        let rt = try { oo.f64_or("radius_top", rb)? } catch { std.json.Bad { .. } => rb }
+        let h = try { oo.f64_or("height", 1.0)? } catch { std.json.Bad { .. } => 1.0 }
+        let sec = (try { oo.u64_or("sectors", 24u64)? } catch { std.json.Bad { .. } => 24u64 }).to_u32()
+        let m = make_cylinder(rb, rt, h, sec)
+        m.tri_materials.clear()
+        blender_blood.mesh.ensure_tri_materials(mut m, mat_idx)
+        let sm = Vec.filled<bool>(m.tri_count(), smooth_default)
+        return (move m, move sm)
+    }
+    if kind == "plane" {
+        let w = try { oo.f64_or("width", 1.0)? } catch { std.json.Bad { .. } => 1.0 }
+        let d = try { oo.f64_or("depth", 1.0)? } catch { std.json.Bad { .. } => 1.0 }
+        let sx = (try { oo.u64_or("segments_x", 1u64)? } catch { std.json.Bad { .. } => 1u64 }).to_u32()
+        let sz = (try { oo.u64_or("segments_z", 1u64)? } catch { std.json.Bad { .. } => 1u64 }).to_u32()
+        let m = make_plane(w, d, sx, sz)
+        m.tri_materials.clear()
+        blender_blood.mesh.ensure_tri_materials(mut m, mat_idx)
+        let sm = Vec.filled<bool>(m.tri_count(), false)
+        return (move m, move sm)
+    }
+    if kind == "extrude" {
+        let profile = read_vec2_list(oo, "profile")
+        let axis = try { oo.str_or("axis", "z")? } catch { std.json.Bad { .. } => "z" }
+        let min_d = try { oo.f64_or("min_d", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+        let max_d = try { oo.f64_or("max_d", 0.1)? } catch { std.json.Bad { .. } => 0.1 }
+        let bv_off = try { oo.f64_or("bevel_offset", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+        let bv_seg = (try { oo.u64_or("bevel_segments", 0u64)? } catch { std.json.Bad { .. } => 0u64 }).to_u32()
+        let bv_prof = try { oo.f64_or("bevel_profile", 0.55)? } catch { std.json.Bad { .. } => 0.55 }
+        let bv_mat = (try { oo.i64_or("bevel_material", mat_idx.to_i64())? } catch { std.json.Bad { .. } => mat_idx.to_i64() }).to_i32()
+        return build_extruded_profile(profile, axis, min_d, max_d, bv_off, bv_seg, bv_prof, mat_idx, bv_mat)
+    }
+    if kind == "loft" {
+        let rings = Vec.new<LoftRing>()
+        let r_opt: Option<std.json.Cursor> = try { oo.opt_field("rings")? } catch { std.json.Bad { .. } => Option.None }
+        if r_opt is .Some(rc_in) {
+            let rc = rc_in
+            while true {
+                let re = try { rc.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(ro) = re else { break }
+                let pts = read_vec3_list(ro, "points")
+                let rmat = (try { ro.i64_or("material_idx", mat_idx.to_i64())? } catch { std.json.Bad { .. } => mat_idx.to_i64() }).to_i32()
+                let rsm = try { ro.bool_or("smooth", smooth_default)? } catch { std.json.Bad { .. } => smooth_default }
+                rings.push(LoftRing { points: move pts, material_idx: rmat, smooth: rsm })
+            }
+        }
+        let cs = try { oo.bool_or("cap_start", false)? } catch { std.json.Bad { .. } => false }
+        let ce = try { oo.bool_or("cap_end", false)? } catch { std.json.Bad { .. } => false }
+        return build_lofted_shell(rings, LoftOptions { cap_start: cs, cap_end: ce })
+    }
+    if kind == "relief" {
+        let contour = read_vec2_list(oo, "contour")
+        let axis = try { oo.str_or("axis", "y")? } catch { std.json.Bad { .. } => "y" }
+        let base_d = try { oo.f64_or("base_d", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+        let rim_h = try { oo.f64_or("rim_height", 0.014)? } catch { std.json.Bad { .. } => 0.014 }
+        let cap_h = try { oo.f64_or("cap_height", 0.021)? } catch { std.json.Bad { .. } => 0.021 }
+        let back_d = try { oo.f64_or("back_depth", 0.008)? } catch { std.json.Bad { .. } => 0.008 }
+        let inset = try { oo.f64_or("inset", 0.01)? } catch { std.json.Bad { .. } => 0.01 }
+        let rim_mat = (try { oo.i64_or("rim_material", mat_idx.to_i64())? } catch { std.json.Bad { .. } => mat_idx.to_i64() }).to_i32()
+        return build_relief_shell(contour, axis, base_d, rim_h, cap_h, back_d, inset, mat_idx, rim_mat)
+    }
+
+    // Default: raw indexed/n-gon mesh
+    let m = blender_blood.mesh.Mesh.new("authored")
+    let sm = Vec.new<bool>()
+    m.positions = read_vec3_list(oo, "positions")
+    let raw_nrm = read_vec3_list(oo, "normals")
+    let raw_uv = read_vec2_list(oo, "uvs")
+    if raw_nrm.len() == m.positions.len() { m.normals = move raw_nrm }
+    if raw_uv.len() == m.positions.len() { m.uvs = move raw_uv }
+
+    let face_mats = Vec.new<i32>()
+    let fm_opt: Option<std.json.Cursor> = try { oo.opt_field("face_materials")? } catch { std.json.Bad { .. } => Option.None }
+    if fm_opt is .Some(fmc_in) {
+        let fmc = fmc_in
+        face_mats = try { read_i32_arr(mut fmc)? } catch { std.json.Bad { .. } => Vec.new<i32>() }
+    }
+    let face_sm = Vec.new<bool>()
+    let fs_opt: Option<std.json.Cursor> = try { oo.opt_field("face_smooth")? } catch { std.json.Bad { .. } => Option.None }
+    if fs_opt is .Some(fsc_in) {
+        let fsc = fsc_in
+        face_sm = try { read_bool_arr(mut fsc)? } catch { std.json.Bad { .. } => Vec.new<bool>() }
+    }
+
+    let f_opt: Option<std.json.Cursor> = try { oo.opt_field("faces")? } catch { std.json.Bad { .. } => Option.None }
+    if f_opt is .Some(fc_in) {
+        let fc = fc_in
+        let fi: u64 = 0u64
+        while true {
+            let elem = try { fc.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(fv_in) = elem else { break }
+            let fv = fv_in
+            let ids = try { read_u64_arr(mut fv)? } catch { std.json.Bad { .. } => Vec.new<u64>() }
+            if ids.len() >= 3u64 {
+                let fm = if fi < face_mats.len() { face_mats[fi] } else { mat_idx }
+                let fsm = if fi < face_sm.len() { face_sm[fi] } else { smooth_default }
+                let k: u64 = 1u64
+                while k + 1u64 < ids.len() {
+                    let i0 = ids[0u64]
+                    let i1 = ids[k]
+                    let i2 = ids[k + 1u64]
+                    if i0 < m.positions.len() && i1 < m.positions.len() && i2 < m.positions.len() {
+                        m.indices.push(i0.to_u32())
+                        m.indices.push(i1.to_u32())
+                        m.indices.push(i2.to_u32())
+                        m.tri_materials.push(fm)
+                        sm.push(fsm)
+                    }
+                    k = k + 1u64
+                }
+            }
+            fi = fi + 1u64
+        }
+    }
+    if m.normals.len() != m.positions.len() && !m.indices.is_empty() {
+        blender_blood.mesh.recompute_normals(mut m)
+    }
+    (move m, move sm)
+}
+
+pub fn parse_scene_json(data: [u8], base_dir: str) -> AuthorScene needs { std.sys.Fs } fails { std.Malformed } {
+    if data.is_empty() { fail std.Malformed { at: 0u64 } }
+    let root = std.json.Cursor.new(data)
+    let scene_name = try { root.str_or("name", "Scene")? } catch { std.json.Bad { .. } => fail std.Malformed { at: 0u64 } }
+    let fstart = (try { root.i64_or("frame_start", 1i64)? } catch { std.json.Bad { .. } => 1i64 }).to_i32()
+    let fend = (try { root.i64_or("frame_end", 1i64)? } catch { std.json.Bad { .. } => 1i64 }).to_i32()
+
+    let materials = Vec.new<AuthorMaterial>()
+    let mats_opt: Option<std.json.Cursor> = try { root.opt_field("materials")? } catch { std.json.Bad { .. } => Option.None }
+    if mats_opt is .Some(mcur_in) {
+        let mcur = mcur_in
+        let mi: u64 = 0u64
+        while true {
+            let elem = try { mcur.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(mo) = elem else { break }
+            let mname = try { mo.str_or("name", "Material_$mi")? } catch { std.json.Bad { .. } => "Material_$mi" }
+            let mat = blender_blood.mesh.Material.default_named(mname)
+            let bc_opt: Option<std.json.Cursor> = try { mo.opt_field("base_color")? } catch { std.json.Bad { .. } => Option.None }
+            if bc_opt is .Some(bc_in) {
+                let bc = bc_in
+                let vals = try { read_f64_arr(mut bc)? } catch { std.json.Bad { .. } => Vec.new<f64>() }
+                if vals.len() >= 3u64 {
+                    let a = if vals.len() >= 4u64 { vals[3u64] } else { 1.0 }
+                    mat.base_color = [vals[0u64], vals[1u64], vals[2u64], a]
+                }
+            }
+            mat.metallic = try { mo.f64_or("metallic", mat.metallic)? } catch { std.json.Bad { .. } => mat.metallic }
+            mat.roughness = try { mo.f64_or("roughness", mat.roughness)? } catch { std.json.Bad { .. } => mat.roughness }
+            let em_opt: Option<std.json.Cursor> = try { mo.opt_field("emissive")? } catch { std.json.Bad { .. } => Option.None }
+            if em_opt is .Some(ec_in) {
+                let ec = ec_in
+                let vals = try { read_f64_arr(mut ec)? } catch { std.json.Bad { .. } => Vec.new<f64>() }
+                if vals.len() >= 3u64 {
+                    mat.emissive = [vals[0u64], vals[1u64], vals[2u64]]
+                }
+            }
+            let coat_w = try { mo.f64_or("coat_weight", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+            let coat_r = try { mo.f64_or("coat_roughness", 0.19)? } catch { std.json.Bad { .. } => 0.19 }
+            let em_str = try { mo.f64_or("emissive_strength", 1.0)? } catch { std.json.Bad { .. } => 1.0 }
+            let alpha_mode = str_field_or(mo, "alpha_mode", "")
+            let ds = try { mo.bool_or("double_sided", false)? } catch { std.json.Bad { .. } => false }
+
+            let png_bytes = Vec.new<u8>()
+            let tex_file = ""
+            let tw: u32 = 0u32
+            let th: u32 = 0u32
+
+            let tp_opt: Option<str> = try { mo.opt_str("texture_path")? } catch { std.json.Bad { .. } => Option.None }
+            if tp_opt is .Some(tp) {
+                if !tp.is_empty() {
+                    let full_path = if tp.starts_with("/") || base_dir.is_empty() || base_dir == "." {
+                        tp.clone()
+                    } else {
+                        std.path.join(base_dir, tp)
+                    }
+                    let loaded_opt: Option<Vec<u8>> = try {
+                        Option.Some(std.sys.Fs.read(full_path)?)
+                    } catch {
+                        std.sys.IoError { .. } => Option.None
+                    }
+                    let .Some(bytes) = loaded_opt else { fail std.Malformed { at: mi } }
+                    png_bytes = move bytes
+                    tex_file = path_basename(tp)
+                }
+            }
+            let b64_opt: Option<str> = try { mo.opt_str("texture_base64")? } catch { std.json.Bad { .. } => Option.None }
+            if png_bytes.is_empty() && b64_opt is .Some(b64) {
+                if !b64.is_empty() {
+                    let dec_opt: Option<Vec<u8>> = try {
+                        Option.Some(std.enc.base64_decode_vec(b64, std.enc.Base64.Standard)?)
+                    } catch {
+                        std.Malformed { .. } => Option.None
+                    }
+                    let .Some(bytes) = dec_opt else { fail std.Malformed { at: mi } }
+                    png_bytes = move bytes
+                    tex_file = "${mname}_albedo.png"
+                }
+            }
+            let pt_opt: Option<std.json.Cursor> = try { mo.opt_field("procedural_texture")? } catch { std.json.Bad { .. } => Option.None }
+            if png_bytes.is_empty() && pt_opt is .Some(pto) {
+                let pkind = try { pto.str_or("kind", "checker")? } catch { std.json.Bad { .. } => "checker" }
+                let pw = (try { pto.u64_or("width", 64u64)? } catch { std.json.Bad { .. } => 64u64 }).to_u32()
+                let ph = (try { pto.u64_or("height", 64u64)? } catch { std.json.Bad { .. } => 64u64 }).to_u32()
+                let ca = read_rgba_u8(pto, "color_a", [220u8, 224u8, 232u8, 255u8])
+                let cb = read_rgba_u8(pto, "color_b", [40u8, 48u8, 64u8, 255u8])
+                let psc = (try { pto.u64_or("scale", 8u64)? } catch { std.json.Bad { .. } => 8u64 }).to_u32()
+                let plw = (try { pto.u64_or("line_width", 1u64)? } catch { std.json.Bad { .. } => 1u64 }).to_u32()
+                png_bytes = make_procedural_png(pkind, pw, ph, ca, cb, psc, plw)
+                tex_file = "${mname}.png"
+            }
+
+            if !png_bytes.is_empty() {
+                let pinfo_opt: Option<blender_blood.render.PngInfo> = try {
+                    Option.Some(blender_blood.render.validate_png(png_bytes.view_of())?)
+                } catch {
+                    std.Malformed { .. } => Option.None
+                }
+                if pinfo_opt is .Some(pi) {
+                    tw = pi.width
+                    th = pi.height
+                }
+                mat.has_base_color_tex = true
+                mat.texture_name = tex_file.clone()
+            }
+
+            materials.push(AuthorMaterial {
+                mat: move mat,
+                coat_weight: coat_w,
+                coat_roughness: coat_r,
+                emissive_strength: em_str,
+                alpha_mode,
+                double_sided: ds,
+                texture_file: tex_file,
+                png_bytes: move png_bytes,
+                tex_width: tw,
+                tex_height: th,
+            })
+            mi = mi + 1u64
+        }
+    }
+
+    let bones = Vec.new<AuthorBone>()
+    let b_opt: Option<std.json.Cursor> = try { root.opt_field("bones")? } catch { std.json.Bad { .. } => Option.None }
+    if b_opt is .Some(bcur_in) {
+        let bcur = bcur_in
+        let bi: u64 = 0u64
+        while true {
+            let elem = try { bcur.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(bo) = elem else { break }
+            let bname = try { bo.str_or("name", "Bone_$bi")? } catch { std.json.Bad { .. } => "Bone_$bi" }
+            let par = try { bo.i64_or("parent", -1i64)? } catch { std.json.Bad { .. } => -1i64 }
+            let btrans = read_vec3_field(bo, "translation", blender_blood.math3d.VEC3_ZERO)
+            let (_, brot) = read_rot_field(bo)
+            let bscl = read_vec3_field(bo, "scale", blender_blood.math3d.VEC3_ONE)
+            let has_ibm = false
+            let ibm = blender_blood.math3d.Mat4.identity()
+            let ibm_opt: Option<std.json.Cursor> = try { bo.opt_field("inverse_bind_matrix")? } catch { std.json.Bad { .. } => Option.None }
+            if ibm_opt is .Some(ic_in) {
+                let ic = ic_in
+                let mv = try { read_f64_arr(mut ic)? } catch { std.json.Bad { .. } => Vec.new<f64>() }
+                if mv.len() == 16u64 {
+                    has_ibm = true
+                    ibm = blender_blood.math3d.Mat4 {
+                        m: [
+                            mv[0u64], mv[1u64], mv[2u64], mv[3u64],
+                            mv[4u64], mv[5u64], mv[6u64], mv[7u64],
+                            mv[8u64], mv[9u64], mv[10u64], mv[11u64],
+                            mv[12u64], mv[13u64], mv[14u64], mv[15u64],
+                        ],
+                    }
+                }
+            }
+            bones.push(AuthorBone {
+                name: bname,
+                parent: par,
+                translation: btrans,
+                rotation: brot,
+                scale: bscl,
+                has_inverse_bind: has_ibm,
+                inverse_bind: ibm,
+            })
+            bi = bi + 1u64
+        }
+    }
+
+    let objects = Vec.new<AuthorObject>()
+    let o_opt: Option<std.json.Cursor> = try { root.opt_field("objects")? } catch { std.json.Bad { .. } => Option.None }
+    if o_opt is .Some(ocur_in) {
+        let ocur = ocur_in
+        let oi: u64 = 0u64
+        while true {
+            let elem = try { ocur.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(oo) = elem else { break }
+            let oname = try { oo.str_or("name", "Object_$oi")? } catch { std.json.Bad { .. } => "Object_$oi" }
+            let parent_name = str_field_or(oo, "parent", "")
+            let parent_bone = str_field_or(oo, "parent_bone", "")
+            let trans = read_vec3_field(oo, "translation", blender_blood.math3d.VEC3_ZERO)
+            let (_, rot) = read_rot_field(oo)
+            let scl = read_vec3_field(oo, "scale", blender_blood.math3d.VEC3_ONE)
+
+            let (mesh, face_smooth) = parse_object_mesh(oo)
+
+            // Optional UV projection
+            let uv_mode = str_field_or(oo, "uv_project", "")
+            if uv_mode == "box" {
+                let pad = try { oo.f64_or("uv_padding", 0.03)? } catch { std.json.Bad { .. } => 0.03 }
+                let sc = try { oo.f64_or("uv_scale", 1.0)? } catch { std.json.Bad { .. } => 1.0 }
+                project_uv_box(mut mesh, pad, sc)
+            } else if uv_mode == "planar" || uv_mode == "planar_x" || uv_mode == "planar_y" || uv_mode == "planar_z" {
+                let ax = if uv_mode == "planar_x" { "x" } else if uv_mode == "planar_y" { "y" } else if uv_mode == "planar_z" { "z" } else {
+                    try { oo.str_or("uv_axis", "z")? } catch { std.json.Bad { .. } => "z" }
+                }
+                let sc = try { oo.f64_or("uv_scale", 1.0)? } catch { std.json.Bad { .. } => 1.0 }
+                project_uv_planar(mut mesh, ax, sc)
+            } else if uv_mode == "cylindrical" {
+                let sc = try { oo.f64_or("uv_scale", 1.0)? } catch { std.json.Bad { .. } => 1.0 }
+                project_uv_cylindrical(mut mesh, sc)
+            }
+
+            // Optional corner-normal / weighted-normal pass (skip if explicit normals were authored and no override set)
+            let nrm_field_opt: Option<std.json.Cursor> = try { oo.opt_field("normals")? } catch { std.json.Bad { .. } => Option.None }
+            let has_explicit_nrm = nrm_field_opt.is_some()
+            let weighted = try { oo.bool_or("weighted_normals", false)? } catch { std.json.Bad { .. } => false }
+            let weight_str = try { oo.f64_or("weight_strength", 1.5)? } catch { std.json.Bad { .. } => 1.5 }
+            let crease_opt: Option<f64> = try { oo.opt_f64("crease_deg")? } catch { std.json.Bad { .. } => Option.None }
+            let keep_sharp = try { oo.bool_or("keep_sharp", true)? } catch { std.json.Bad { .. } => true }
+            let mat_sharp = try { oo.bool_or("mat_boundary_sharp", true)? } catch { std.json.Bad { .. } => true }
+            if weighted || crease_opt.is_some() || (!has_explicit_nrm && !face_smooth.is_empty()) {
+                let cd = crease_opt ?? 45.0
+                apply_corner_normals(
+                    mut mesh,
+                    face_smooth,
+                    CornerNormalOptions {
+                        crease_deg: cd,
+                        weighted,
+                        weight_strength: weight_str,
+                        keep_sharp,
+                        mat_boundary_sharp: mat_sharp,
+                    },
+                )
+            }
+
+            // Optional vertex skinning weights
+            let has_skin = false
+            let joints = Vec.new<[u16; 4]>()
+            let weights = Vec.new<[f64; 4]>()
+            let j_opt: Option<std.json.Cursor> = try { oo.opt_field("joints")? } catch { std.json.Bad { .. } => Option.None }
+            let w_opt: Option<std.json.Cursor> = try { oo.opt_field("weights")? } catch { std.json.Bad { .. } => Option.None }
+            if j_opt is .Some(jc_in) && w_opt is .Some(wc_in) {
+                let jc = jc_in
+                let wc = wc_in
+                while true {
+                    let je = try { jc.next_elem()? } catch { std.json.Bad { .. } => break }
+                    let .Some(jarr_in) = je else { break }
+                    let jarr = jarr_in
+                    let jv = try { read_u64_arr(mut jarr)? } catch { std.json.Bad { .. } => Vec.new<u64>() }
+                    let j0 = if jv.len() > 0u64 { jv[0u64].to_u16() } else { 0u16 }
+                    let j1 = if jv.len() > 1u64 { jv[1u64].to_u16() } else { 0u16 }
+                    let j2 = if jv.len() > 2u64 { jv[2u64].to_u16() } else { 0u16 }
+                    let j3 = if jv.len() > 3u64 { jv[3u64].to_u16() } else { 0u16 }
+                    joints.push([j0, j1, j2, j3])
+                }
+                while true {
+                    let we = try { wc.next_elem()? } catch { std.json.Bad { .. } => break }
+                    let .Some(warr_in) = we else { break }
+                    let warr = warr_in
+                    let wv = try { read_f64_arr(mut warr)? } catch { std.json.Bad { .. } => Vec.new<f64>() }
+                    let w0 = if wv.len() > 0u64 { wv[0u64] } else { 0.0 }
+                    let w1 = if wv.len() > 1u64 { wv[1u64] } else { 0.0 }
+                    let w2 = if wv.len() > 2u64 { wv[2u64] } else { 0.0 }
+                    let w3 = if wv.len() > 3u64 { wv[3u64] } else { 0.0 }
+                    weights.push([w0, w1, w2, w3])
+                }
+                if joints.len() == mesh.vertex_count() && weights.len() == mesh.vertex_count() {
+                    has_skin = true
+                }
+            }
+
+            objects.push(AuthorObject {
+                name: oname,
+                parent_name,
+                parent_bone,
+                translation: trans,
+                rotation: rot,
+                scale: scl,
+                mesh: move mesh,
+                face_smooth: move face_smooth,
+                has_skin,
+                joints: move joints,
+                weights: move weights,
+            })
+            oi = oi + 1u64
+        }
+    }
+
+    let poses = Vec.new<PoseDelta>()
+    let ps_opt: Option<std.json.Cursor> = try { root.opt_field("poses")? } catch { std.json.Bad { .. } => Option.None }
+    if ps_opt is .Some(pc_in) {
+        let pc = pc_in
+        poses = parse_poses_cursor(mut pc)
+    }
+
+    AuthorScene {
+        name: scene_name,
+        frame_start: fstart,
+        frame_end: fend,
+        materials,
+        bones,
+        objects,
+        poses,
+    }
+}
+
+// ============================================================================
+// Assemble & Export Scene
+// ============================================================================
+
+priv fn clone_u8_vec(src: Vec<u8>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    for b in src { out.push(b) }
+    out
+}
+
+priv fn clone_mesh_geom(src: blender_blood.mesh.Mesh) -> blender_blood.mesh.Mesh {
+    let dst = blender_blood.mesh.Mesh.new(src.source_format)
+    dst.positions.reserve(src.positions.len())
+    for p in src.positions { dst.positions.push(p) }
+    dst.normals.reserve(src.normals.len())
+    for n in src.normals { dst.normals.push(n) }
+    dst.uvs.reserve(src.uvs.len())
+    for u in src.uvs { dst.uvs.push(u) }
+    dst.indices.reserve(src.indices.len())
+    for id in src.indices { dst.indices.push(id) }
+    dst.tri_materials.reserve(src.tri_materials.len())
+    for mid in src.tri_materials { dst.tri_materials.push(mid) }
+    dst
+}
+
+priv fn clone_pose_delta(p: PoseDelta) -> PoseDelta {
+    PoseDelta {
+        target: p.target.clone(),
+        has_translation: p.has_translation,
+        translation: p.translation,
+        has_rotation: p.has_rotation,
+        rotation: p.rotation,
+        has_scale: p.has_scale,
+        scale: p.scale,
+    }
+}
+
+priv fn assemble_world_mesh(
+    scene: AuthorScene,
+    extra_poses: Vec<PoseDelta>,
+    bake_skin_pose: bool,
+) -> (
+    blender_blood.mesh.Mesh,
+    Vec<blender_blood.fmt_gltf.GlbMaterialExt>,
+    Option<blender_blood.fmt_gltf.GlbSkinData>,
+    Vec<blender_blood.blend_write.BlendObjectDesc>,
+    Vec<blender_blood.blend_write.BlendMeshDesc>,
+    bool,
+) {
+    let all_poses = Vec.new<PoseDelta>()
+    for p in scene.poses { all_poses.push(clone_pose_delta(p)) }
+    for p in extra_poses { all_poses.push(clone_pose_delta(p)) }
+    let pose_eval = !all_poses.is_empty()
+
+    let (bone_world, bone_skin) = evaluate_bone_matrices(scene.bones, all_poses)
+
+    let bone_idx_by_name = Map.new<str, u64>()
+    let bi: u64 = 0u64
+    while bi < scene.bones.len() {
+        bone_idx_by_name.insert(scene.bones[bi].name.clone(), bi)
+        bi = bi + 1u64
+    }
+
+    let obj_idx_by_name = Map.new<str, u64>()
+    let oi: u64 = 0u64
+    while oi < scene.objects.len() {
+        obj_idx_by_name.insert(scene.objects[oi].name.clone(), oi)
+        oi = oi + 1u64
+    }
+
+    // Resolve object world matrices supporting object parent chains AND rigid bone attachment
+    let n_obj = scene.objects.len()
+    let obj_local = Vec.with_capacity<blender_blood.math3d.Mat4>(n_obj)
+    let obj_world = Vec.filled<blender_blood.math3d.Mat4>(n_obj, blender_blood.math3d.Mat4.identity())
+    let obj_done = Vec.filled<bool>(n_obj, false)
+    let oi2: u64 = 0u64
+    while oi2 < n_obj {
+        let o = scene.objects[oi2]
+        obj_local.push(blender_blood.math3d.Mat4.from_trs(o.translation, o.rotation, o.scale))
+        oi2 = oi2 + 1u64
+    }
+    let pass: u64 = 0u64
+    while pass < n_obj {
+        let progressed = false
+        let k: u64 = 0u64
+        while k < n_obj {
+            if !obj_done[k] {
+                let o = scene.objects[k]
+                if !o.parent_bone.is_empty() && bone_idx_by_name.lookup(o.parent_bone) is .Some(bidx) {
+                    obj_world[k] = blender_blood.math3d.Mat4.mul(bone_world[bidx], obj_local[k])
+                    obj_done[k] = true
+                    progressed = true
+                } else if !o.parent_name.is_empty() && obj_idx_by_name.lookup(o.parent_name) is .Some(pidx) {
+                    if obj_done[pidx] {
+                        obj_world[k] = blender_blood.math3d.Mat4.mul(obj_world[pidx], obj_local[k])
+                        obj_done[k] = true
+                        progressed = true
+                    }
+                } else {
+                    obj_world[k] = obj_local[k]
+                    obj_done[k] = true
+                    progressed = true
+                }
+            }
+            k = k + 1u64
+        }
+        if !progressed { break }
+        pass = pass + 1u64
+    }
+
+    let combined = blender_blood.mesh.Mesh.new("authored")
+    let mat_exts = Vec.with_capacity<blender_blood.fmt_gltf.GlbMaterialExt>(scene.materials.len())
+    for am in scene.materials {
+        combined.materials.push(am.mat.clone_mat())
+        mat_exts.push(blender_blood.fmt_gltf.GlbMaterialExt {
+            coat_weight: am.coat_weight,
+            coat_roughness: am.coat_roughness,
+            emissive_strength: am.emissive_strength,
+            alpha_mode: am.alpha_mode.clone(),
+            double_sided: am.double_sided,
+            png_bytes: clone_u8_vec(am.png_bytes),
+        })
+    }
+    for b in scene.bones {
+        combined.bones.push(blender_blood.mesh.Bone {
+            name: b.name.clone(),
+            parent: b.parent,
+            translation: b.translation,
+            has_inverse_bind: b.has_inverse_bind,
+        })
+    }
+
+    let any_skin = false
+    for o in scene.objects {
+        if o.has_skin && !scene.bones.is_empty() { any_skin = true }
+    }
+    let comb_joints = Vec.new<[u16; 4]>()
+    let comb_weights = Vec.new<[f64; 4]>()
+
+    let blend_objs = Vec.with_capacity<blender_blood.blend_write.BlendObjectDesc>(n_obj)
+    let blend_meshes = Vec.with_capacity<blender_blood.blend_write.BlendMeshDesc>(n_obj)
+
+    let ok: u64 = 0u64
+    while ok < n_obj {
+        let o = scene.objects[ok]
+        let part = clone_mesh_geom(o.mesh)
+        blender_blood.mesh.ensure_tri_materials(mut part, 0i32)
+
+        // Preserve local mesh for .blend writer before world baking
+        let local_copy = clone_mesh_geom(part)
+
+        if o.has_skin && bake_skin_pose && !bone_skin.is_empty() {
+            apply_lbs_skinning(mut part, o.joints, o.weights, bone_skin)
+        }
+        apply_rigid_transform(mut part, obj_world[ok])
+
+        // Keep UV/normal buffers aligned across combined submeshes
+        if !combined.positions.is_empty() {
+            if combined.uvs.len() == combined.positions.len() && part.uvs.len() != part.positions.len() {
+                let fill_u: u64 = 0u64
+                while fill_u < part.positions.len() { part.uvs.push(blender_blood.math3d.VEC2_ZERO); fill_u = fill_u + 1u64 }
+            }
+            if combined.normals.len() == combined.positions.len() && part.normals.len() != part.positions.len() {
+                blender_blood.mesh.recompute_normals(mut part)
+            }
+        }
+        let v_before = part.positions.len()
+        blender_blood.mesh.append_part(mut combined, part, o.name)
+
+        if any_skin && !bake_skin_pose {
+            if o.has_skin {
+                for j in o.joints { comb_joints.push(j) }
+                for w in o.weights { comb_weights.push(w) }
+            } else {
+                let fj: u64 = 0u64
+                while fj < v_before {
+                    comb_joints.push([0u16, 0u16, 0u16, 0u16])
+                    comb_weights.push([1.0, 0.0, 0.0, 0.0])
+                    fj = fj + 1u64
+                }
+            }
+        }
+
+        let parent_idx: i64 = if !o.parent_name.is_empty() && obj_idx_by_name.lookup(o.parent_name) is .Some(pi) {
+            pi.to_i64()
+        } else {
+            -1i64
+        }
+        blend_meshes.push(blender_blood.blend_write.BlendMeshDesc {
+            name: o.name.clone(),
+            mesh: move local_copy,
+        })
+        blend_objs.push(blender_blood.blend_write.BlendObjectDesc {
+            name: o.name.clone(),
+            mesh_idx: ok.to_i64(),
+            parent_idx,
+            obmat: obj_world[ok],
+        })
+        ok = ok + 1u64
+    }
+
+    let skin_out: Option<blender_blood.fmt_gltf.GlbSkinData> = if any_skin && !bake_skin_pose {
+        let ibms = Vec.with_capacity<blender_blood.math3d.Mat4>(scene.bones.len())
+        for b in scene.bones {
+            ibms.push(if b.has_inverse_bind { blender_blood.math3d.Mat4 { m: b.inverse_bind.m } } else { blender_blood.math3d.Mat4.identity() })
+        }
+        .Some(blender_blood.fmt_gltf.GlbSkinData {
+            joint_indices: move comb_joints,
+            joint_weights: move comb_weights,
+            inverse_bind_mats: move ibms,
+        })
+    } else {
+        .None
+    }
+
+    (move combined, move mat_exts, move skin_out, move blend_objs, move blend_meshes, pose_eval)
+}
+
+pub fn format_summary_json(s: BuildSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"objects\": "); out.push_u64(s.objects)
+    out.push_str(", \"vertices\": "); out.push_u64(s.vertices)
+    out.push_str(", \"triangles\": "); out.push_u64(s.triangles)
+    out.push_str(", \"materials\": "); out.push_u64(s.materials)
+    out.push_str(", \"packed_textures\": "); out.push_u64(s.packed_textures)
+    out.push_str(", \"packed_texture_bytes\": "); out.push_u64(s.packed_texture_bytes)
+    out.push_str(", \"bones\": "); out.push_u64(s.bones)
+    out.push_str(", \"pose_evaluated\": "); out.push_str(if s.pose_evaluated { "true" } else { "false" })
+    out.push_str(", \"format\": \""); out.push_str(s.format)
+    out.push_str("\", \"output\": \""); out.push_str(s.output)
+    out.push_str("\"}\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}\n" }
+}
+
+pub fn run_build(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+    let scene_path = ""
+    let out_path = ""
+    let pose_path = ""
+    let mtl_path = ""
+    let tex_dir = ""
+    let fmt_override = ""
+    let summary = false
+    let bake_pose = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--summary" { summary = true; i = i + 1u64; continue }
+        if a == "--bake-pose" { bake_pose = true; i = i + 1u64; continue }
+        if a == "--pose" && i + 1u64 < args.len() { pose_path = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--mtl" && i + 1u64 < args.len() { mtl_path = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--write-textures" && i + 1u64 < args.len() { tex_dir = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--format" && i + 1u64 < args.len() { fmt_override = blender_blood.cli.to_ascii_lower(args[i + 1u64]); i = i + 2u64; continue }
+        if a.starts_with("-") { return blender_blood.cli.unknown_flag(a) }
+        if scene_path.is_empty() { scene_path = a.clone() }
+        else if out_path.is_empty() { out_path = a.clone() }
+        i = i + 1u64
+    }
+
+    if scene_path.is_empty() || out_path.is_empty() {
+        std.sys.Stdio.eprintln("blender-blood build: usage: blender-blood build <scene.json> <out.glb|obj|stl|ply|blend> [--pose pose.json] [--bake-pose] [--format FMT] [--mtl out.mtl] [--write-textures dir] [--summary]")
+        return 2i32
+    }
+
+    let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(scene_path)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(raw) = raw_opt else {
+        std.sys.Stdio.eprintln("blender-blood build: failed to read scene JSON: $scene_path")
+        return 1i32
+    }
+    let base_dir = try { std.path.parent(scene_path)? } catch { std.NotFound => "." }
+    let scene_opt: Option<AuthorScene> = try {
+        Option.Some(parse_scene_json(raw.view_of(), base_dir)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    let .Some(scene) = scene_opt else {
+        std.sys.Stdio.eprintln("blender-blood build: invalid scene JSON or missing texture: $scene_path")
+        return 1i32
+    }
+
+    let extra_poses = Vec.new<PoseDelta>()
+    if !pose_path.is_empty() {
+        let pr_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(pose_path)?) } catch { std.sys.IoError { .. } => Option.None }
+        let .Some(pr) = pr_opt else {
+            std.sys.Stdio.eprintln("blender-blood build: failed to read pose JSON: $pose_path")
+            return 1i32
+        }
+        let parsed_opt: Option<Vec<PoseDelta>> = try { Option.Some(parse_pose_json(pr.view_of())?) } catch { std.Malformed { .. } => Option.None }
+        let .Some(ps) = parsed_opt else {
+            std.sys.Stdio.eprintln("blender-blood build: invalid pose JSON: $pose_path")
+            return 1i32
+        }
+        extra_poses = move ps
+        bake_pose = true
+    }
+
+    let fmt_str = if !fmt_override.is_empty() {
+        fmt_override
+    } else {
+        let f = blender_blood.cli.detect_format_by_path(out_path)
+        match f {
+            blender_blood.cli.AssetFormat.Glb => "glb",
+            blender_blood.cli.AssetFormat.Obj => "obj",
+            blender_blood.cli.AssetFormat.Stl => "stl",
+            blender_blood.cli.AssetFormat.Ply => "ply",
+            blender_blood.cli.AssetFormat.Blend => "blend",
+            _ => {
+                blender_blood.cli.unsupported_hint()
+                std.sys.Stdio.eprintln("blender-blood build: unsupported output format for $out_path")
+                return 2i32
+            }
+        }
+    }
+
+    let packed_cnt: u64 = 0u64
+    let packed_bytes: u64 = 0u64
+    for am in scene.materials {
+        if !am.png_bytes.is_empty() {
+            packed_cnt = packed_cnt + 1u64
+            packed_bytes = packed_bytes + am.png_bytes.len()
+        }
+    }
+    let obj_cnt = scene.objects.len()
+    let bone_cnt = scene.bones.len()
+    let mat_cnt = scene.materials.len()
+
+    let should_bake = bake_pose || fmt_str == "obj" || fmt_str == "stl" || fmt_str == "ply"
+    let (combined, mat_exts, skin_opt, blend_objs, blend_meshes, pose_eval) = assemble_world_mesh(scene, extra_poses, should_bake)
+
+    let out_verts = combined.vertex_count()
+    let out_tris = combined.tri_count()
+
+    if !tex_dir.is_empty() {
+        let mi: u64 = 0u64
+        while mi < scene.materials.len() {
+            let am = scene.materials[mi]
+            if !am.png_bytes.is_empty() && !am.texture_file.is_empty() {
+                let tp = std.path.join(tex_dir, am.texture_file)
+                let _ = try { std.sys.Fs.write(tp, am.png_bytes)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            mi = mi + 1u64
+        }
+    }
+
+    let write_ok = true
+    if fmt_str == "glb" {
+        let bytes = blender_blood.fmt_gltf.encode_glb_with_ext(combined, mat_exts, skin_opt)
+        write_ok = try { std.sys.Fs.write(out_path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    } else if fmt_str == "obj" {
+        let target_mtl = if !mtl_path.is_empty() { mtl_path.clone() } else { "${out_path}.mtl" }
+        let mtl_base = path_basename(target_mtl)
+        let obj_bytes = blender_blood.fmt_obj.encode_obj_with_mtl(combined, mtl_base)
+        let obj_exts = Vec.with_capacity<blender_blood.fmt_obj.ObjMaterialExt>(scene.materials.len())
+        for am in scene.materials {
+            obj_exts.push(blender_blood.fmt_obj.ObjMaterialExt {
+                coat_weight: am.coat_weight,
+                coat_roughness: am.coat_roughness,
+                emissive_strength: am.emissive_strength,
+                texture_file: am.texture_file.clone(),
+            })
+        }
+        let mtl_bytes = blender_blood.fmt_obj.encode_mtl_bytes(combined.materials, obj_exts)
+        write_ok = try {
+            std.sys.Fs.write(out_path, obj_bytes)?
+            if !combined.materials.is_empty() {
+                std.sys.Fs.write(target_mtl, mtl_bytes)?
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    } else if fmt_str == "stl" {
+        let bytes = blender_blood.fmt_stl_ply.encode_stl_binary(combined)
+        write_ok = try { std.sys.Fs.write(out_path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    } else if fmt_str == "ply" {
+        let bytes = blender_blood.fmt_stl_ply.encode_ply_binary(combined)
+        write_ok = try { std.sys.Fs.write(out_path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    } else if fmt_str == "blend" {
+        let b_imgs = Vec.new<blender_blood.blend_write.BlendImageDesc>()
+        let b_mats = Vec.with_capacity<blender_blood.blend_write.BlendMaterialDesc>(scene.materials.len())
+        for am in scene.materials {
+            let img_idx: i64 = -1i64
+            if !am.png_bytes.is_empty() {
+                img_idx = b_imgs.len().to_i64()
+                b_imgs.push(blender_blood.blend_write.BlendImageDesc {
+                    name: am.texture_file.clone(),
+                    png_bytes: clone_u8_vec(am.png_bytes),
+                    width: am.tex_width,
+                    height: am.tex_height,
+                })
+            }
+            b_mats.push(blender_blood.blend_write.BlendMaterialDesc {
+                name: am.mat.name.clone(),
+                base_color: am.mat.base_color,
+                metallic: am.mat.metallic,
+                roughness: am.mat.roughness,
+                coat_weight: am.coat_weight,
+                coat_roughness: am.coat_roughness,
+                emissive: am.mat.emissive,
+                emissive_strength: am.emissive_strength,
+                image_idx: img_idx,
+            })
+        }
+        let spec = blender_blood.blend_write.BlendSceneSpec {
+            scene_name: scene.name,
+            frame_start: scene.frame_start,
+            frame_end: scene.frame_end,
+            objects: move blend_objs,
+            meshes: move blend_meshes,
+            materials: move b_mats,
+            images: move b_imgs,
+        }
+        let bytes = blender_blood.blend_write.encode_blend_bytes(spec)
+        write_ok = try { std.sys.Fs.write(out_path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        blender_blood.cli.unsupported_hint()
+        return 2i32
+    }
+
+    if !write_ok {
+        std.sys.Stdio.eprintln("blender-blood build: failed to write output: $out_path")
+        return 1i32
+    }
+
+    if summary {
+        let sjson = format_summary_json(BuildSummary {
+            objects: obj_cnt,
+            vertices: out_verts,
+            triangles: out_tris,
+            materials: mat_cnt,
+            packed_textures: packed_cnt,
+            packed_texture_bytes: packed_bytes,
+            bones: bone_cnt,
+            pose_evaluated: pose_eval,
+            format: fmt_str,
+            output: out_path,
+        })
+        let _ = try { std.sys.Stdio.write_out(sjson)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    0i32
+}
