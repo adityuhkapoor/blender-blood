@@ -113,28 +113,43 @@ EOF
 chmod +x "$TMP/fake_blender.sh"
 export HOME="$TMP/home"
 mkdir -p "$HOME"
-unset BLOOD_FALLBACK_REASON BLENDER_BLOOD_PASSTHROUGH BLOOD_USAGE_LOG
+unset BLOOD_FALLBACK_REASON BLENDER_BLOOD_PASSTHROUGH BLOOD_ALLOW_UPSTREAM BLOOD_USAGE_LOG
 export BLENDER_BLOOD_REAL_BIN="$TMP/fake_blender.sh"
 LOG="$HOME/.local/state/blood-usage.jsonl"
 HINT="gh pr list -R adityuhkapoor/blender-blood"
 
+# Automatic silent fallback on -P/--python must FAIL LOUDLY with exit 1
 set +e
 OUT_FB="$("$BIN" -b "$TMP/fake.blend" -P "$TMP/script.py" -- --custom 1 2>"$TMP/err")"
 RC_FB=$?
 set -e
-[ "$RC_FB" -eq 42 ] || fail "expected exit 42 from fallback binary, got $RC_FB"
-echo "$OUT_FB" | grep -q "FAKE_UPSTREAM_BLENDER ARGS: -b $TMP/fake.blend -P $TMP/script.py -- --custom 1" || fail "fallback argv mismatch: $OUT_FB"
-pass "safe pre-run execv fallback preserves exact argv and exit code"
+[ "$RC_FB" -eq 1 ] || fail "expected exit 1 on blocked automatic fallback, got $RC_FB"
+[ -z "$OUT_FB" ] || fail "upstream binary ran unexpectedly: $OUT_FB"
+grep -Fq "automatic fallback to upstream Blender is disabled" "$TMP/err" || fail "missing disabled fallback message"
+grep -Fq "blender-blood build" "$TMP/err" || fail "missing native command guidance"
+grep -Fq "BLOOD_ALLOW_UPSTREAM=1" "$TMP/err" || fail "missing opt-in env guidance"
+grep -Fq "$HINT" "$TMP/err" || fail "missing PR hint"
+[ ! -f "$LOG" ] || fail "blocked fallback must not write usage log"
+pass "automatic Python/bpy fallback fails loudly with exit 1 and native guidance"
 
-grep -Fq "$HINT" "$TMP/err" || fail "missing fallback hint"
-grep -Fq 'Python/bpy' "$LOG" || fail "missing automatic reason"
-if grep -Eq 'script.py|custom|fake.blend' "$LOG"; then fail "raw arguments in log"; fi
-pass "automatic fallback logs only a summary"
-
+# Explicit opt-in gates: BLOOD_ALLOW_UPSTREAM=1, BLENDER_BLOOD_PASSTHROUGH=1, --allow-upstream all require BLOOD_FALLBACK_REASON
 if "$BIN" --allow-upstream --version >"$TMP/out" 2>"$TMP/err"; then fail "ungated bypass"; fi
 grep -q BLOOD_FALLBACK_REASON "$TMP/err" || fail "missing bypass guidance"
 if BLOOD_FALLBACK_REASON=" " BLENDER_BLOOD_PASSTHROUGH=1 "$BIN" --version >"$TMP/out" 2>"$TMP/err"; then fail "ungated passthrough"; fi
 grep -q BLOOD_FALLBACK_REASON "$TMP/err" || fail "blank passthrough reason"
+if BLOOD_ALLOW_UPSTREAM=1 "$BIN" -P "$TMP/script.py" >"$TMP/out" 2>"$TMP/err"; then fail "ungated BLOOD_ALLOW_UPSTREAM"; fi
+grep -q BLOOD_FALLBACK_REASON "$TMP/err" || fail "missing BLOOD_ALLOW_UPSTREAM reason guidance"
+
+set +e
+OUT_FB="$(BLOOD_ALLOW_UPSTREAM=1 BLOOD_FALLBACK_REASON='upstream comparison' "$BIN" -b "$TMP/fake.blend" -P "$TMP/script.py" -- --custom 1 2>"$TMP/err")"
+RC_FB=$?
+set -e
+[ "$RC_FB" -eq 42 ] || fail "expected exit 42 from opted-in fallback binary, got $RC_FB"
+echo "$OUT_FB" | grep -q "FAKE_UPSTREAM_BLENDER ARGS: -b $TMP/fake.blend -P $TMP/script.py -- --custom 1" || fail "fallback argv mismatch: $OUT_FB"
+grep -Fq 'Python/bpy' "$LOG" || fail "missing Python/bpy summary"
+if grep -Eq 'script.py|custom|fake.blend' "$LOG"; then fail "raw arguments in log"; fi
+pass "BLOOD_ALLOW_UPSTREAM=1 preserves exact argv/exit and logs only summary"
+
 set +e
 OUT_FB="$(BLOOD_FALLBACK_REASON='test "quoted"' "$BIN" --allow-upstream --version 2>"$TMP/err")"
 RC_FB=$?
@@ -145,12 +160,12 @@ grep -Fq 'test \"quoted\"' "$LOG" || fail "escaped reason"
 pass "explicit upstream requests require a reason and log exactly once"
 
 set +e
-HOME="$TMP/bad.glb" "$BIN" -P script.py -- --allow-upstream >"$TMP/out" 2>"$TMP/err"
+HOME="$TMP/bad.glb" BLOOD_ALLOW_UPSTREAM=1 BLOOD_FALLBACK_REASON='unwritable log check' "$BIN" -P script.py -- --allow-upstream >"$TMP/out" 2>"$TMP/err"
 RC_FB=$?
 set -e
 [ "$RC_FB" -eq 42 ] && grep -Fq -- '-P script.py -- --allow-upstream' "$TMP/out" || fail "logging blocked script"
 grep -Fq 'could not append' "$TMP/err" || fail "missing log warning"
-pass "unwritable state directory does not block Python fallback"
+pass "unwritable state directory does not block opted-in Python fallback"
 
 if "$BIN" inspect "$TMP/sphere.glb" --missing-flag >"$TMP/out" 2>"$TMP/err"; then fail "ignored flag"; fi
 grep -Fq "$HINT" "$TMP/err" || fail "missing flag hint"
@@ -159,14 +174,14 @@ grep -Fq "$HINT" "$TMP/err" || fail "missing format hint"
 pass "unsupported native flags and formats prompt a PR on stderr"
 
 set +e
-BLOOD_USAGE_LOG="$TMP/custom.jsonl" "$BIN" --python-expr private_argument >"$TMP/out" 2>"$TMP/err"
+BLOOD_USAGE_LOG="$TMP/custom.jsonl" BLOOD_ALLOW_UPSTREAM=1 BLOOD_FALLBACK_REASON='custom log test' "$BIN" --python-expr private_argument >"$TMP/out" 2>"$TMP/err"
 RC_FB=$?
 set -e
-[ "$RC_FB" -eq 42 ] && grep -Fq "$HINT" "$TMP/err" || fail "unsupported API handoff"
+[ "$RC_FB" -eq 42 ] && grep -Fq 'falling back to upstream Blender' "$TMP/err" || fail "custom log handoff"
 grep -Fq 'Python/bpy' "$TMP/custom.jsonl" || fail "missing custom fallback record"
 if grep -q private_argument "$TMP/custom.jsonl"; then fail "argument leaked to usage log"; fi
 [ "$(wc -l < "$LOG")" -eq 2 ] || fail "custom log also wrote to default"
-pass "custom fallback log path, redacted arguments and API hint"
+pass "custom fallback log path, redacted arguments and exit code"
 
 cat >"$TMP/parts.obj" <<'EOF'
 v 0 0 0

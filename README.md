@@ -97,14 +97,14 @@ blender-blood turntable model.glb turnaround.png --width 320 --height 320 --view
 
 # Drop-in Blender CLI compatibility
 blender-blood -b scene.blend
-blender-blood -b scene.blend -P custom_script.py   # transparent pre-run execv fallback
+blender-blood -b scene.blend -P custom_script.py   # fails loudly (exit 1); opt in with BLOOD_ALLOW_UPSTREAM=1 + BLOOD_FALLBACK_REASON
 ```
 
 ### Environment Controls
 
-- `BLENDER_BLOOD_REAL_BIN=/path/to/Blender` — explicit upstream Blender path for pre-run `execv` fallback.
-- Prefix arguments with `--allow-upstream` or set `BLENDER_BLOOD_PASSTHROUGH=1` for an explicit bypass. Both require a nonblank `BLOOD_FALLBACK_REASON`. For example, `BLOOD_FALLBACK_REASON="compare renderer output" blender-blood --allow-upstream --version`.
-- Automatic pre-run fallback (including Python scripts) needs no configuration. Each handoff appends a UTC timestamp, tool, argument category and count, and supplied or inferred reason to `~/.local/state/blood-usage.jsonl`. Set `BLOOD_USAGE_LOG` to override the destination file in an existing directory. Keep reasons free of sensitive information. Logging failures warn on stderr and allow the handoff to proceed.
+- `BLENDER_BLOOD_REAL_BIN=/path/to/Blender` — explicit upstream Blender path for opted-in pre-run `execv` fallback.
+- Automatic silent fallback to upstream Blender is **disabled** by default: unrequested `-P`/`--python` or unsupported Blender CLI flags exit `1` and direct callers to native subcommands (`build`, `shots`, `blend-audit`, `reel`, `render`, `compare`, `sheet`, `inspect`, `sweep`).
+- To explicitly opt into upstream Blender when unavoidable, pass `--allow-upstream` or set `BLOOD_ALLOW_UPSTREAM=1` (or `BLENDER_BLOOD_PASSTHROUGH=1`) **and** provide a nonblank `BLOOD_FALLBACK_REASON`. For example: `BLOOD_ALLOW_UPSTREAM=1 BLOOD_FALLBACK_REASON="compare renderer output" blender-blood --version`. Each opted-in handoff appends a UTC timestamp, tool, argument category and count, and reason to `~/.local/state/blood-usage.jsonl` (or `BLOOD_USAGE_LOG`). Keep reasons free of sensitive information. Logging failures warn on stderr and allow the opted-in handoff to proceed.
 
 ## Architecture
 

@@ -45,7 +45,9 @@ priv fn dispatch(mut args: Vec<str>) -> i32
     if requested {
         try { let _ = args.remove(0u64)? } catch { std.NotFound => return 2i32 }
     }
-    let passthrough = requested || env_is_one("BLENDER_BLOOD_PASSTHROUGH")
+    let passthrough = requested
+        || env_is_one("BLENDER_BLOOD_PASSTHROUGH")
+        || env_is_one("BLOOD_ALLOW_UPSTREAM")
     let mode = blender_blood.cli.plan_dispatch(args, passthrough)
 
     match mode {
@@ -101,8 +103,14 @@ priv fn dispatch(mut args: Vec<str>) -> i32
             }
         }
         blender_blood.cli.DispatchMode.FallbackUpstream => {
-            if !passthrough { blender_blood.cli.unsupported_hint() }
-            if !blender_blood.fallback.authorize(args, passthrough) { return 2i32 }
+            if !passthrough {
+                std.sys.Stdio.eprintln("[blender-blood] automatic fallback to upstream Blender is disabled.")
+                std.sys.Stdio.eprintln("[blender-blood] use native subcommands: blender-blood build | shots | blend-audit | reel | render | compare | sheet | inspect | sweep")
+                std.sys.Stdio.eprintln("[blender-blood] if upstream Blender is truly unavoidable, rerun with: BLOOD_ALLOW_UPSTREAM=1 BLOOD_FALLBACK_REASON=\"<gap>\"")
+                blender_blood.cli.unsupported_hint()
+                return 1i32
+            }
+            if !blender_blood.fallback.authorize(args, true) { return 2i32 }
             if blender_blood.sys_native.discover_real_blender() is .Some(real_bin) {
                 return blender_blood.sys_native.exec_in_place(real_bin, args)
             }
