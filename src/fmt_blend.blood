@@ -1170,6 +1170,12 @@ priv fn extract_material(
         }
     }
 
+    // Blender 4.0+/5.x Principled BSDF defaults `Emission Color` to (1, 1, 1) with `Emission Strength` = 0.0.
+    // Clear raw emissive color whenever strength is non-positive so non-emissive meshes never glow white.
+    if emission_strength <= 0.0 {
+        emissive = [0.0, 0.0, 0.0]
+    }
+
     BlendMaterial {
         name,
         base_color,
@@ -1775,6 +1781,20 @@ priv fn compute_world_matrix(
 
 // Convert a decoded BlendMesh into a flat renderable/auditable Mesh with split corners
 // so exact authored corner normals and UVs are preserved without averaging.
+// Compute effective RGB emission from a BlendMaterial: returns `emissive * emission_strength`
+// when `emission_strength > 0.0`, otherwise `[0.0, 0.0, 0.0]`.
+pub fn effective_blend_emissive(mat: BlendMaterial) -> [f64; 3] {
+    if mat.emission_strength > 0.0 {
+        [
+            mat.emissive[0u64] * mat.emission_strength,
+            mat.emissive[1u64] * mat.emission_strength,
+            mat.emissive[2u64] * mat.emission_strength,
+        ]
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
 pub fn blend_mesh_to_mesh(
     bm: BlendMesh,
     scene: BlendScene,
@@ -1801,7 +1821,7 @@ pub fn blend_mesh_to_mesh(
                 base_color: mat.base_color,
                 metallic: mat.metallic,
                 roughness: mat.roughness,
-                emissive: mat.emissive,
+                emissive: effective_blend_emissive(mat),
                 has_base_color_tex: !mat.base_color_image_name.is_empty(),
                 texture_name: mat.base_color_image_name.clone(),
             })
@@ -1835,24 +1855,40 @@ priv fn is_default_backdrop_name(name: str) -> bool {
     name == "Cyc" || name == "Stage" || name == "Backdrop" || name == "StudioFloor"
 }
 
+priv fn name_in_filter_list(list: Vec<str>, name: str) -> bool {
+    for s in list {
+        if s == name { return true }
+    }
+    false
+}
+
 // Convert a decoded BlendScene into a single canonical Mesh plus optional GlbMaterialExt
 // entries containing embedded packed PNG textures and emission strengths.
 // Preserves object world transforms, authored corner normals, object material slot overrides,
-// submesh boundaries, and optional Z-up->Y-up / glTF V-flip conversions.
-pub fn blend_scene_to_mesh_with_exts(
+// submesh boundaries (named per object), and optional Z-up->Y-up / glTF V-flip conversions.
+// When `include_objects` is non-empty only matching object names are emitted; when
+// `exclude_objects` is non-empty matching object names are skipped. When both are empty,
+// default backdrop objects (Cyc/Stage/Backdrop/StudioFloor) are auto-skipped if other meshes exist.
+pub fn blend_scene_to_mesh_filtered(
     bscene: BlendScene,
     convert_yup: bool,
     flip_v: bool,
+    include_objects: Vec<str>,
+    exclude_objects: Vec<str>,
 ) -> (blender_blood.mesh.Mesh, Vec<blender_blood.fmt_gltf.GlbMaterialExt>) {
     let out = blender_blood.mesh.Mesh.new("blend")
     let mat_exts = Vec.new<blender_blood.fmt_gltf.GlbMaterialExt>()
     let mat_cache = Map.new<str, i32>()
+    let use_include = !include_objects.is_empty()
+    let use_exclude = !exclude_objects.is_empty()
 
     let has_non_backdrop = false
-    for obj in bscene.objects {
-        if obj.obj_type == 1i32 && !obj.hide_render && !obj.mesh_name.is_empty() && !is_default_backdrop_name(obj.name) {
-            has_non_backdrop = true
-            break
+    if !use_include {
+        for obj in bscene.objects {
+            if obj.obj_type == 1i32 && !obj.hide_render && !obj.mesh_name.is_empty() && !is_default_backdrop_name(obj.name) {
+                has_non_backdrop = true
+                break
+            }
         }
     }
 
@@ -1860,7 +1896,14 @@ pub fn blend_scene_to_mesh_with_exts(
         if obj.obj_type != 1i32 || obj.hide_render || obj.mesh_name.is_empty() {
             continue
         }
-        if has_non_backdrop && is_default_backdrop_name(obj.name) {
+        if use_include {
+            if !name_in_filter_list(include_objects, obj.name) {
+                continue
+            }
+        } else if !use_exclude && has_non_backdrop && is_default_backdrop_name(obj.name) {
+            continue
+        }
+        if use_exclude && name_in_filter_list(exclude_objects, obj.name) {
             continue
         }
         let .Some(mi) = bscene.find_mesh(obj.mesh_name) else { continue }
@@ -1894,8 +1937,9 @@ pub fn blend_scene_to_mesh_with_exts(
                     mat.base_color = bmat.base_color
                     mat.metallic = bmat.metallic
                     mat.roughness = bmat.roughness
-                    mat.emissive = bmat.emissive
-                    ext.emissive_strength = if bmat.emission_strength > 0.0 { bmat.emission_strength } else { 1.0 }
+                    mat.emissive = effective_blend_emissive(bmat)
+                    // Strength is already folded into mat.emissive; keep ext factor at 1.0 to avoid double multiplication.
+                    ext.emissive_strength = 1.0
                     if !bmat.base_color_image_name.is_empty() {
                         mat.has_base_color_tex = true
                         mat.texture_name = bmat.base_color_image_name.clone()
@@ -1972,6 +2016,14 @@ pub fn blend_scene_to_mesh_with_exts(
         })
     }
     (out, mat_exts)
+}
+
+pub fn blend_scene_to_mesh_with_exts(
+    bscene: BlendScene,
+    convert_yup: bool,
+    flip_v: bool,
+) -> (blender_blood.mesh.Mesh, Vec<blender_blood.fmt_gltf.GlbMaterialExt>) {
+    blend_scene_to_mesh_filtered(bscene, convert_yup, flip_v, Vec.new<str>(), Vec.new<str>())
 }
 
 pub fn blend_scene_to_mesh(bscene: BlendScene, convert_yup: bool) -> blender_blood.mesh.Mesh {
@@ -2073,7 +2125,7 @@ priv fn load_compact_blend_scene(
                 base_color: [r, g, b, a],
                 metallic,
                 roughness,
-                emissive: [er, eg, eb],
+                emissive: if em_str > 0.0 { [er, eg, eb] } else { [0.0, 0.0, 0.0] },
                 emission_strength: em_str,
                 base_color_image_name: img_name,
                 metallic_image_name: "",

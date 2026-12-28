@@ -718,4 +718,102 @@ if "$BIN" film "$TMP/demo_film.json" "$TMP/bad_shot.png" --shot nonexistent --fr
 if "$BIN" film "$TMP/demo_film.json" "$TMP/bad_eng.png" --engine invalid >/dev/null 2>&1; then fail "film accepted bad --engine"; fi
 pass "film-demo + multi-shot film engine (still PNG, mt, frames dir, streaming MP4+audio, ffprobe)"
 
+# 20. Production film upgrades: exclude_objects, hierarchical object_tracks, per-shot matte, PNG overlays alpha fade
+cat > "$TMP/rig_scene.json" << 'EOF'
+{
+  "name": "SegmentedRig",
+  "materials": [
+    { "name": "BodyMat", "base_color": [0.9, 0.25, 0.2, 1.0], "metallic": 0.2, "roughness": 0.35 },
+    { "name": "HeadMat", "base_color": [0.2, 0.75, 0.95, 1.0], "metallic": 0.3, "roughness": 0.25 },
+    { "name": "BackdropMat", "base_color": [0.05, 0.95, 0.1, 1.0], "metallic": 0.0, "roughness": 0.9 }
+  ],
+  "objects": [
+    { "name": "LowerTorso", "kind": "box", "size": [0.8, 0.9, 0.5], "translation": [0, 0.45, 0], "material_idx": 0 },
+    { "name": "UpperTorso", "kind": "box", "size": [0.7, 0.8, 0.45], "translation": [0, 1.3, 0], "material_idx": 1 },
+    { "name": "Cyc", "kind": "box", "size": [10.0, 10.0, 0.2], "translation": [0, 1.5, -1.5], "material_idx": 2 }
+  ]
+}
+EOF
+"$BIN" build "$TMP/rig_scene.json" "$TMP/seg_rig.blend" >/dev/null
+[ -s "$TMP/seg_rig.blend" ] || fail "seg_rig.blend empty"
+
+if command -v ffmpeg >/dev/null 2>&1; then
+    ffmpeg -loglevel error -y -f lavfi -i "color=c=0xffcc00@0.9:s=96x24:d=0.1,format=rgba" -frames:v 1 "$TMP/ov_caption.png"
+    cat > "$TMP/rig_film.json" << EOF
+{
+  "name": "RigOverlaysFilm",
+  "fps": 12,
+  "width": 120,
+  "height": 120,
+  "samples": 2,
+  "bounces": 2,
+  "enable_floor": false,
+  "matte": { "top_px": 20, "bottom_px": 20, "color": [0.03, 0.03, 0.03] },
+  "overlays": [
+    {
+      "path": "$TMP/ov_caption.png",
+      "start_frame": 0,
+      "end_frame": 4,
+      "alpha": [{"frame": 0, "value": 0.0}, {"frame": 2, "value": 1.0, "interp": "ease"}],
+      "x": 12,
+      "y": [{"frame": 0, "value": 12}, {"frame": 2, "value": 4, "interp": "ease"}]
+    }
+  ],
+  "assets": [
+    { "name": "rig", "path": "$TMP/seg_rig.blend", "exclude_objects": ["Cyc"] }
+  ],
+  "instances": [
+    {
+      "name": "hero",
+      "asset": "rig",
+      "object_tracks": [
+        { "object": "LowerTorso", "pivot": [0, 0, 0], "rot_deg": [[0, 0, 0, 0], [3, 0, 0, 35]] },
+        { "object": "UpperTorso", "parent": "LowerTorso", "rot_deg": [[0, 0, 0, 0], [3, 0, 25, 20]] }
+      ]
+    }
+  ],
+  "lights": [
+    { "name": "spot_key", "type": "spot", "pos": [2.0, 3.0, 3.5], "target": [0, 0.9, 0], "color": [1, 0.95, 0.9], "intensity": 8.0, "spot_angle_deg": 32.0, "spot_softness": 0.4 }
+  ],
+  "shots": [
+    {
+      "id": "act1",
+      "start_frame": 0,
+      "end_frame": 3,
+      "camera": { "eye": [0, 1.0, 4.2], "target": [0, 0.9, 0], "fov_deg": 42, "aperture": 0.05, "focus_dist": 0.0 },
+      "post_fx": { "bloom_strength": 0.25, "bloom_threshold": 0.65 }
+    },
+    {
+      "id": "act2",
+      "start_frame": 3,
+      "end_frame": 5,
+      "matte": { "top_px": 0, "bottom_px": 0 },
+      "camera": { "eye": [0, 1.0, 4.2], "target": [0, 0.9, 0], "fov_deg": 42 }
+    }
+  ]
+}
+EOF
+    "$BIN" film "$TMP/rig_film.json" "$TMP/rig_frames" --engine raster --quiet
+    for f in frame_0000.png frame_0001.png frame_0002.png frame_0003.png frame_0004.png; do
+        [ -s "$TMP/rig_frames/$f" ] || fail "missing $f from rig_film"
+        "$BIN" inspect "$TMP/rig_frames/$f" | grep -q '"format": "png"' || fail "$f invalid PNG"
+    done
+    # Frame 0 has overlay alpha 0 + matte; frame 2 has overlay alpha 1 + rotated rig -> must differ
+    cmp -s "$TMP/rig_frames/frame_0000.png" "$TMP/rig_frames/frame_0002.png" && fail "frame_0000 and frame_0002 unexpectedly identical"
+    # Frame 0 has matte top_px=20; frame 3 switches to full-bleed (matte disabled) -> must differ
+    cmp -s "$TMP/rig_frames/frame_0000.png" "$TMP/rig_frames/frame_0003.png" && fail "act1 matte and act2 full-bleed unexpectedly identical"
+    # Exact pixel check on frame_0002 top matte bar with yellow overlay (x=20,y=8) vs matte pixel (x=2,y=2)
+    ffmpeg -loglevel error -y -i "$TMP/rig_frames/frame_0002.png" -f rawvideo -pix_fmt rgba "$TMP/f2.raw"
+    ffmpeg -loglevel error -y -i "$TMP/rig_frames/frame_0003.png" -f rawvideo -pix_fmt rgba "$TMP/f3.raw"
+    # Read RGB at (x=2,y=2) of frame_0002 (matte bar ~8,8,8) and (x=20,y=8) of frame_0002 (yellow overlay ~230+)
+    OV_R="$(od -An -tu1 -j $(( (8 * 120 + 20) * 4 )) -N 1 "$TMP/f2.raw" | tr -d ' ')"
+    MT_R="$(od -An -tu1 -j $(( (2 * 120 + 2) * 4 )) -N 1 "$TMP/f2.raw" | tr -d ' ')"
+    [ "$OV_R" -gt 180 ] || fail "expected yellow overlay pixel R>180 at (20,8) on frame_0002, got $OV_R"
+    [ "$MT_R" -lt 20 ] || fail "expected dark matte pixel R<20 at (2,2) on frame_0002, got $MT_R"
+    # Ensure act2 (frame_0003) matte is off: top-left pixel differs from dark matte [8,8,8]
+    A2_B="$(od -An -tu1 -j $(( (2 * 120 + 2) * 4 + 2 )) -N 1 "$TMP/f3.raw" | tr -d ' ')"
+    [ "$A2_B" -gt 12 ] || fail "expected act2 full-bleed background B>12 at (2,2), got $A2_B"
+    pass "film exclude_objects, hierarchical object_tracks, per-shot matte, and PNG overlays alpha fade"
+fi
+
 echo "==> ALL $PASS CLI E2E TESTS PASSED!"
