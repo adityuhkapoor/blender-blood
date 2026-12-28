@@ -803,7 +803,7 @@ pub fn audit_blend_scene(
                             blank_faces = bf
                         } else {
                             let res: Option<blender_blood.png_decode.RgbaImage> = try {
-                                Option.Some(blender_blood.png_decode.decode_png(raw_im.packed_bytes.view_of())?)
+                                Option.Some(blender_blood.png_decode.decode_image(raw_im.packed_bytes.view_of())?)
                             } catch {
                                 std.Malformed { .. } => Option.None
                             }

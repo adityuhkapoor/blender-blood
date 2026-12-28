@@ -1,0 +1,1144 @@
+namespace blender_blood.modifiers
+
+// Deterministic pure-Blood procedural mesh modifier stack.
+// Preserves outward triangle winding, normals, UVs, and material indices.
+
+@derive(Copy, Eq, Show)
+pub enum Axis {
+    X,
+    Y,
+    Z,
+}
+
+@derive(Copy, Show)
+pub enum ModifierKind {
+    Mirror,
+    ArrayLinear,
+    ArrayRadial,
+    Solidify,
+    SubdivideLoop,
+    BevelEdges,
+}
+
+@derive(Copy, Show)
+pub struct ModifierSpec {
+    pub kind: ModifierKind,
+    pub axis: Axis,
+    pub count: u32,
+    pub amount: f64,
+    pub param: f64,
+    pub dx: f64,
+    pub dy: f64,
+    pub dz: f64,
+}
+
+pub fn parse_axis(s: str) -> Option<Axis> {
+    let low = blender_blood.cli.to_ascii_lower(s.trim())
+    if low == "x" { return .Some(Axis.X) }
+    if low == "y" { return .Some(Axis.Y) }
+    if low == "z" { return .Some(Axis.Z) }
+    .None
+}
+
+pub fn axis_coord(v: blender_blood.math3d.Vec3, axis: Axis) -> f64 {
+    match axis {
+        Axis.X => v.x,
+        Axis.Y => v.y,
+        Axis.Z => v.z,
+    }
+}
+
+pub fn set_axis_coord(v: blender_blood.math3d.Vec3, axis: Axis, val: f64) -> blender_blood.math3d.Vec3 {
+    match axis {
+        Axis.X => blender_blood.math3d.Vec3.new(val, v.y, v.z),
+        Axis.Y => blender_blood.math3d.Vec3.new(v.x, val, v.z),
+        Axis.Z => blender_blood.math3d.Vec3.new(v.x, v.y, val),
+    }
+}
+
+pub fn negate_axis(v: blender_blood.math3d.Vec3, axis: Axis) -> blender_blood.math3d.Vec3 {
+    match axis {
+        Axis.X => blender_blood.math3d.Vec3.new(-v.x, v.y, v.z),
+        Axis.Y => blender_blood.math3d.Vec3.new(v.x, -v.y, v.z),
+        Axis.Z => blender_blood.math3d.Vec3.new(v.x, v.y, -v.z),
+    }
+}
+
+priv fn rotate_vec_axis_deg(v: blender_blood.math3d.Vec3, axis: Axis, deg: f64) -> blender_blood.math3d.Vec3 {
+    let rad = blender_blood.math3d.deg_to_rad(deg)
+    let c = std.f64.cos(rad)
+    let s = std.f64.sin(rad)
+    match axis {
+        Axis.X => blender_blood.math3d.Vec3.new(v.x, v.y * c - v.z * s, v.y * s + v.z * c),
+        Axis.Y => blender_blood.math3d.Vec3.new(v.x * c + v.z * s, v.y, -v.x * s + v.z * c),
+        Axis.Z => blender_blood.math3d.Vec3.new(v.x * c - v.y * s, v.x * s + v.y * c, v.z),
+    }
+}
+
+pub fn clone_mesh(src: blender_blood.mesh.Mesh) -> blender_blood.mesh.Mesh {
+    let dst = blender_blood.mesh.Mesh.new(src.source_format)
+    dst.positions.reserve(src.positions.len())
+    for p in src.positions { dst.positions.push(p) }
+    dst.normals.reserve(src.normals.len())
+    for n in src.normals { dst.normals.push(n) }
+    dst.uvs.reserve(src.uvs.len())
+    for uv in src.uvs { dst.uvs.push(uv) }
+    dst.indices.reserve(src.indices.len())
+    for idx in src.indices { dst.indices.push(idx) }
+    dst.tri_materials.reserve(src.tri_materials.len())
+    for tm in src.tri_materials { dst.tri_materials.push(tm) }
+    for mat in src.materials { dst.materials.push(mat.clone_mat()) }
+    for sub in src.submeshes {
+        dst.submeshes.push(blender_blood.mesh.SubMesh {
+            name: sub.name.clone(),
+            material_idx: sub.material_idx,
+            tri_start: sub.tri_start,
+            tri_count: sub.tri_count,
+        })
+    }
+    for w in src.warnings { dst.warnings.push(w.clone()) }
+    dst
+}
+
+priv fn pack_edge_u64(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo.to_u64() << 32u64) | hi.to_u64()
+}
+
+priv fn pack_dir_edge_u64(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32u64) | b.to_u64()
+}
+
+priv fn ensured_normals(m: blender_blood.mesh.Mesh) -> Vec<blender_blood.math3d.Vec3> {
+    if m.normals.len() == m.positions.len() && !m.normals.is_empty() {
+        let out = Vec.with_capacity<blender_blood.math3d.Vec3>(m.normals.len())
+        for n in m.normals {
+            let nl = n.normalize()
+            out.push(if nl.length_sq() < 1.0e-12 { blender_blood.math3d.VEC3_Y } else { nl })
+        }
+        return out
+    }
+    let tmp = clone_mesh(m)
+    blender_blood.mesh.recompute_normals(mut tmp)
+    tmp.normals
+}
+
+priv fn tri_normal(
+    positions: Vec<blender_blood.math3d.Vec3>,
+    i0: u64,
+    i1: u64,
+    i2: u64,
+) -> blender_blood.math3d.Vec3 {
+    let e1 = positions[i1].sub(positions[i0])
+    let e2 = positions[i2].sub(positions[i0])
+    e1.cross(e2).normalize()
+}
+
+priv fn clamp_count(count: u32) -> u32 {
+    if count < 1u32 { 1u32 } else if count > 1024u32 { 1024u32 } else { count }
+}
+
+// ============================================================================
+// Mirror Modifier
+// ============================================================================
+// Mirrors geometry across the origin plane perpendicular to `axis`, flips
+// mirrored triangle winding so normals stay outward, and welds seam vertices
+// whose distance to the mirror plane is within `weld_eps` (when weld_eps > 0).
+pub fn mirror(m: blender_blood.mesh.Mesh, axis: Axis, weld_eps: f64) -> blender_blood.mesh.Mesh {
+    let vcount = m.positions.len()
+    let tcount = m.indices.len() / 3u64
+    if vcount == 0u64 || tcount == 0u64 {
+        return clone_mesh(m)
+    }
+
+    let has_nrm = m.normals.len() == vcount
+    let has_uv = m.uvs.len() == vcount
+    let eps = if weld_eps > 0.0 && std.f64.is_finite(weld_eps) { weld_eps } else { 0.0 }
+
+    let out = blender_blood.mesh.Mesh.new(m.source_format)
+    for mat in m.materials { out.materials.push(mat.clone_mat()) }
+    for w in m.warnings { out.warnings.push(w.clone()) }
+
+    out.positions.reserve(vcount * 2u64)
+    if has_nrm { out.normals.reserve(vcount * 2u64) }
+    if has_uv { out.uvs.reserve(vcount * 2u64) }
+
+    // Copy original vertices (snapping seam vertices to plane when welding)
+    let welded = Vec.filled<bool>(vcount, false)
+    let i: u64 = 0u64
+    while i < vcount {
+        let p = m.positions[i]
+        let c = axis_coord(p, axis)
+        if eps > 0.0 && std.f64.abs(c) <= eps {
+            out.positions.push(set_axis_coord(p, axis, 0.0))
+            welded[i] = true
+            if has_nrm {
+                let n = m.normals[i]
+                let n_seam = set_axis_coord(n, axis, 0.0).normalize()
+                out.normals.push(if n_seam.length_sq() < 1.0e-12 { n } else { n_seam })
+            }
+        } else {
+            out.positions.push(p)
+            if has_nrm { out.normals.push(m.normals[i]) }
+        }
+        if has_uv { out.uvs.push(m.uvs[i]) }
+        i = i + 1u64
+    }
+
+    // Build mirrored vertex map (reuse original index for welded seam vertices)
+    let map_idx = Vec.with_capacity<u32>(vcount)
+    let j: u64 = 0u64
+    while j < vcount {
+        if welded[j] {
+            map_idx.push(j.to_u32())
+        } else {
+            let new_id = out.positions.len().to_u32()
+            map_idx.push(new_id)
+            out.positions.push(negate_axis(m.positions[j], axis))
+            if has_nrm {
+                out.normals.push(negate_axis(m.normals[j], axis))
+            }
+            if has_uv {
+                out.uvs.push(m.uvs[j])
+            }
+        }
+        j = j + 1u64
+    }
+
+    out.indices.reserve(tcount * 6u64)
+    out.tri_materials.reserve(tcount * 2u64)
+
+    // Original triangles
+    let t: u64 = 0u64
+    while t < tcount {
+        let base = t * 3u64
+        out.indices.push(m.indices[base])
+        out.indices.push(m.indices[base + 1u64])
+        out.indices.push(m.indices[base + 2u64])
+        out.tri_materials.push(if t < m.tri_materials.len() { m.tri_materials[t] } else { 0i32 })
+        t = t + 1u64
+    }
+
+    // Mirrored triangles with flipped winding (i0, i2, i1)
+    let t2: u64 = 0u64
+    while t2 < tcount {
+        let base = t2 * 3u64
+        let i0 = m.indices[base].to_u64()
+        let i1 = m.indices[base + 1u64].to_u64()
+        let i2 = m.indices[base + 2u64].to_u64()
+        if i0 < vcount && i1 < vcount && i2 < vcount {
+            out.indices.push(map_idx[i0])
+            out.indices.push(map_idx[i2])
+            out.indices.push(map_idx[i1])
+            out.tri_materials.push(if t2 < m.tri_materials.len() { m.tri_materials[t2] } else { 0i32 })
+        }
+        t2 = t2 + 1u64
+    }
+
+    if !has_nrm {
+        blender_blood.mesh.recompute_normals(mut out)
+    }
+    out
+}
+
+// ============================================================================
+// Linear Array Modifier
+// ============================================================================
+pub fn array_linear(
+    m: blender_blood.mesh.Mesh,
+    count_in: u32,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> blender_blood.mesh.Mesh {
+    let vcount = m.positions.len()
+    let tcount = m.indices.len() / 3u64
+    let count = clamp_count(count_in)
+    if vcount == 0u64 || tcount == 0u64 || count == 1u32 {
+        return clone_mesh(m)
+    }
+
+    let has_nrm = m.normals.len() == vcount
+    let has_uv = m.uvs.len() == vcount
+    let n_u64 = count.to_u64()
+
+    let out = blender_blood.mesh.Mesh.new(m.source_format)
+    for mat in m.materials { out.materials.push(mat.clone_mat()) }
+    for w in m.warnings { out.warnings.push(w.clone()) }
+
+    out.positions.reserve(vcount * n_u64)
+    if has_nrm { out.normals.reserve(vcount * n_u64) }
+    if has_uv { out.uvs.reserve(vcount * n_u64) }
+    out.indices.reserve(tcount * 3u64 * n_u64)
+    out.tri_materials.reserve(tcount * n_u64)
+
+    let k: u64 = 0u64
+    while k < n_u64 {
+        let kf = k.to_f64()
+        let off = blender_blood.math3d.Vec3.new(dx * kf, dy * kf, dz * kf)
+        let v_off = (k * vcount).to_u32()
+
+        let vi: u64 = 0u64
+        while vi < vcount {
+            out.positions.push(m.positions[vi].add(off))
+            if has_nrm { out.normals.push(m.normals[vi]) }
+            if has_uv { out.uvs.push(m.uvs[vi]) }
+            vi = vi + 1u64
+        }
+
+        let ti: u64 = 0u64
+        while ti < tcount {
+            let base = ti * 3u64
+            out.indices.push(m.indices[base] + v_off)
+            out.indices.push(m.indices[base + 1u64] + v_off)
+            out.indices.push(m.indices[base + 2u64] + v_off)
+            out.tri_materials.push(if ti < m.tri_materials.len() { m.tri_materials[ti] } else { 0i32 })
+            ti = ti + 1u64
+        }
+        k = k + 1u64
+    }
+    out
+}
+
+// ============================================================================
+// Radial Array Modifier
+// ============================================================================
+pub fn array_radial(
+    m: blender_blood.mesh.Mesh,
+    count_in: u32,
+    axis: Axis,
+    step_deg: f64,
+) -> blender_blood.mesh.Mesh {
+    let vcount = m.positions.len()
+    let tcount = m.indices.len() / 3u64
+    let count = clamp_count(count_in)
+    if vcount == 0u64 || tcount == 0u64 || count == 1u32 {
+        return clone_mesh(m)
+    }
+
+    let has_nrm = m.normals.len() == vcount
+    let has_uv = m.uvs.len() == vcount
+    let n_u64 = count.to_u64()
+
+    let out = blender_blood.mesh.Mesh.new(m.source_format)
+    for mat in m.materials { out.materials.push(mat.clone_mat()) }
+    for w in m.warnings { out.warnings.push(w.clone()) }
+
+    out.positions.reserve(vcount * n_u64)
+    if has_nrm { out.normals.reserve(vcount * n_u64) }
+    if has_uv { out.uvs.reserve(vcount * n_u64) }
+    out.indices.reserve(tcount * 3u64 * n_u64)
+    out.tri_materials.reserve(tcount * n_u64)
+
+    let k: u64 = 0u64
+    while k < n_u64 {
+        let ang = k.to_f64() * step_deg
+        let v_off = (k * vcount).to_u32()
+
+        let vi: u64 = 0u64
+        while vi < vcount {
+            out.positions.push(rotate_vec_axis_deg(m.positions[vi], axis, ang))
+            if has_nrm { out.normals.push(rotate_vec_axis_deg(m.normals[vi], axis, ang).normalize()) }
+            if has_uv { out.uvs.push(m.uvs[vi]) }
+            vi = vi + 1u64
+        }
+
+        let ti: u64 = 0u64
+        while ti < tcount {
+            let base = ti * 3u64
+            out.indices.push(m.indices[base] + v_off)
+            out.indices.push(m.indices[base + 1u64] + v_off)
+            out.indices.push(m.indices[base + 2u64] + v_off)
+            out.tri_materials.push(if ti < m.tri_materials.len() { m.tri_materials[ti] } else { 0i32 })
+            ti = ti + 1u64
+        }
+        k = k + 1u64
+    }
+    out
+}
+
+// ============================================================================
+// Solidify Modifier
+// ============================================================================
+// Extrudes open/closed shells along vertex normals by `thickness`, flips inner
+// shell winding, and bridges directed boundary edges with outward rim quads.
+pub fn solidify(m: blender_blood.mesh.Mesh, thickness: f64) -> blender_blood.mesh.Mesh {
+    let vcount = m.positions.len()
+    let tcount = m.indices.len() / 3u64
+    if vcount == 0u64 || tcount == 0u64 || !std.f64.is_finite(thickness) || std.f64.abs(thickness) < 1.0e-12 {
+        return clone_mesh(m)
+    }
+
+    let nrms = ensured_normals(m)
+    let has_uv = m.uvs.len() == vcount
+    let v_u32 = vcount.to_u32()
+
+    // Ensure outer shell is strictly ahead of inner shell along +normal so rim winding stays outward
+    let outer_off = if thickness >= 0.0 { thickness } else { 0.0 }
+    let inner_off = if thickness >= 0.0 { 0.0 } else { thickness }
+
+    let out = blender_blood.mesh.Mesh.new(m.source_format)
+    for mat in m.materials { out.materials.push(mat.clone_mat()) }
+    for w in m.warnings { out.warnings.push(w.clone()) }
+
+    out.positions.reserve(vcount * 2u64)
+    out.normals.reserve(vcount * 2u64)
+    if has_uv { out.uvs.reserve(vcount * 2u64) }
+
+    // Outer shell vertices [0 .. vcount)
+    let i: u64 = 0u64
+    while i < vcount {
+        out.positions.push(m.positions[i].add(nrms[i].scale(outer_off)))
+        out.normals.push(nrms[i])
+        if has_uv { out.uvs.push(m.uvs[i]) }
+        i = i + 1u64
+    }
+
+    // Inner shell vertices [vcount .. 2 * vcount)
+    let j: u64 = 0u64
+    while j < vcount {
+        out.positions.push(m.positions[j].add(nrms[j].scale(inner_off)))
+        out.normals.push(nrms[j].neg())
+        if has_uv { out.uvs.push(m.uvs[j]) }
+        j = j + 1u64
+    }
+
+    // Track directed edges to find boundary edges (edge (a,b) present without reverse (b,a))
+    let dir_edges = Map.new<u64, i32>()
+    let t: u64 = 0u64
+    while t < tcount {
+        let base = t * 3u64
+        let i0 = m.indices[base]
+        let i1 = m.indices[base + 1u64]
+        let i2 = m.indices[base + 2u64]
+        let tm = if t < m.tri_materials.len() { m.tri_materials[t] } else { 0i32 }
+        dir_edges.insert(pack_dir_edge_u64(i0, i1), tm)
+        dir_edges.insert(pack_dir_edge_u64(i1, i2), tm)
+        dir_edges.insert(pack_dir_edge_u64(i2, i0), tm)
+        t = t + 1u64
+    }
+
+    // Outer shell triangles
+    let t1: u64 = 0u64
+    while t1 < tcount {
+        let base = t1 * 3u64
+        let tm = if t1 < m.tri_materials.len() { m.tri_materials[t1] } else { 0i32 }
+        out.indices.push(m.indices[base])
+        out.indices.push(m.indices[base + 1u64])
+        out.indices.push(m.indices[base + 2u64])
+        out.tri_materials.push(tm)
+        t1 = t1 + 1u64
+    }
+
+    // Inner shell triangles (flipped winding)
+    let t2: u64 = 0u64
+    while t2 < tcount {
+        let base = t2 * 3u64
+        let tm = if t2 < m.tri_materials.len() { m.tri_materials[t2] } else { 0i32 }
+        out.indices.push(m.indices[base] + v_u32)
+        out.indices.push(m.indices[base + 2u64] + v_u32)
+        out.indices.push(m.indices[base + 1u64] + v_u32)
+        out.tri_materials.push(tm)
+        t2 = t2 + 1u64
+    }
+
+    // Rim quads for boundary edges (a -> b present, b -> a absent)
+    let t3: u64 = 0u64
+    while t3 < tcount {
+        let base = t3 * 3u64
+        let tm = if t3 < m.tri_materials.len() { m.tri_materials[t3] } else { 0i32 }
+        let tri_e: [u32; 3] = [m.indices[base], m.indices[base + 1u64], m.indices[base + 2u64]]
+        let ek: u64 = 0u64
+        while ek < 3u64 {
+            let a = tri_e[ek]
+            let b = tri_e[(ek + 1u64) % 3u64]
+            if dir_edges.lookup(pack_dir_edge_u64(b, a)) is .None {
+                let a_in = a + v_u32
+                let b_in = b + v_u32
+                out.indices.push(a)
+                out.indices.push(a_in)
+                out.indices.push(b_in)
+                out.tri_materials.push(tm)
+
+                out.indices.push(a)
+                out.indices.push(b_in)
+                out.indices.push(b)
+                out.tri_materials.push(tm)
+            }
+            ek = ek + 1u64
+        }
+        t3 = t3 + 1u64
+    }
+
+    out
+}
+
+// ============================================================================
+// Loop Subdivision Modifier
+// ============================================================================
+priv struct LoopEdge {
+    pub mid_idx: u32,
+    pub count: u32,
+    pub opp0: u32,
+    pub opp1: u32,
+    pub v0: u32,
+    pub v1: u32,
+}
+
+priv fn add_unique_u32(mut list: Vec<u32>, val: u32) {
+    for x in list {
+        if x == val { return }
+    }
+    list.push(val)
+}
+
+priv fn subdivide_loop_once(m: blender_blood.mesh.Mesh) -> blender_blood.mesh.Mesh {
+    let vcount = m.positions.len()
+    let tcount = m.indices.len() / 3u64
+    if vcount == 0u64 || tcount == 0u64 {
+        return clone_mesh(m)
+    }
+
+    let has_uv = m.uvs.len() == vcount
+
+    let edge_map = Map.new<u64, u64>()
+    let edges = Vec.new<LoopEdge>()
+    let adj = Vec.with_capacity<Vec<u32>>(vcount)
+    let ai: u64 = 0u64
+    while ai < vcount {
+        adj.push(Vec.new<u32>())
+        ai = ai + 1u64
+    }
+
+    let t: u64 = 0u64
+    while t < tcount {
+        let base = t * 3u64
+        let i0 = m.indices[base]
+        let i1 = m.indices[base + 1u64]
+        let i2 = m.indices[base + 2u64]
+        if i0.to_u64() >= vcount || i1.to_u64() >= vcount || i2.to_u64() >= vcount {
+            t = t + 1u64
+            continue
+        }
+        let pairs_a: [u32; 3] = [i0, i1, i2]
+        let pairs_b: [u32; 3] = [i1, i2, i0]
+        let opps: [u32; 3] = [i2, i0, i1]
+        let ek: u64 = 0u64
+        while ek < 3u64 {
+            let a = pairs_a[ek]
+            let b = pairs_b[ek]
+            let op = opps[ek]
+            add_unique_u32(mut adj[a.to_u64()], b)
+            add_unique_u32(mut adj[b.to_u64()], a)
+            let key = pack_edge_u64(a, b)
+            if edge_map.lookup(key) is .Some(eidx) {
+                let ed = edges[eidx]
+                if ed.count == 1u32 {
+                    ed.opp1 = op
+                }
+                ed.count = ed.count + 1u32
+                edges[eidx] = ed
+            } else {
+                let eidx = edges.len()
+                let lo = if a < b { a } else { b }
+                let hi = if a < b { b } else { a }
+                edge_map.insert(key, eidx)
+                edges.push(LoopEdge {
+                    mid_idx: (vcount + eidx).to_u32(),
+                    count: 1u32,
+                    opp0: op,
+                    opp1: op,
+                    v0: lo,
+                    v1: hi,
+                })
+            }
+            ek = ek + 1u64
+        }
+        t = t + 1u64
+    }
+
+    // Track boundary neighbors per vertex
+    let bnd_adj = Vec.with_capacity<Vec<u32>>(vcount)
+    let bi: u64 = 0u64
+    while bi < vcount {
+        bnd_adj.push(Vec.new<u32>())
+        bi = bi + 1u64
+    }
+    for ed in edges {
+        if ed.count == 1u32 {
+            add_unique_u32(mut bnd_adj[ed.v0.to_u64()], ed.v1)
+            add_unique_u32(mut bnd_adj[ed.v1.to_u64()], ed.v0)
+        }
+    }
+
+    let out = blender_blood.mesh.Mesh.new(m.source_format)
+    for mat in m.materials { out.materials.push(mat.clone_mat()) }
+    for w in m.warnings { out.warnings.push(w.clone()) }
+
+    out.positions.reserve(vcount + edges.len())
+    if has_uv { out.uvs.reserve(vcount + edges.len()) }
+
+    // 1. Update original vertices (even vertices)
+    let vi: u64 = 0u64
+    while vi < vcount {
+        let p = m.positions[vi]
+        let bcnt = bnd_adj[vi].len()
+        if bcnt >= 2u64 {
+            if bcnt == 2u64 {
+                let p0 = m.positions[bnd_adj[vi][0u64].to_u64()]
+                let p1 = m.positions[bnd_adj[vi][1u64].to_u64()]
+                out.positions.push(p.scale(0.75).add(p0.add(p1).scale(0.125)))
+            } else {
+                out.positions.push(p)
+            }
+        } else {
+            let n = adj[vi].len()
+            if n == 0u64 {
+                out.positions.push(p)
+            } else {
+                let nf = n.to_f64()
+                let beta = if n == 3u64 {
+                    3.0 / 16.0
+                } else {
+                    let cs = 0.375 + 0.25 * std.f64.cos(blender_blood.math3d.TAU / nf)
+                    (0.625 - cs * cs) / nf
+                }
+                let sum = blender_blood.math3d.VEC3_ZERO
+                for nb in adj[vi] {
+                    sum = sum.add(m.positions[nb.to_u64()])
+                }
+                out.positions.push(p.scale(1.0 - nf * beta).add(sum.scale(beta)))
+            }
+        }
+        if has_uv { out.uvs.push(m.uvs[vi]) }
+        vi = vi + 1u64
+    }
+
+    // 2. Create edge midpoint vertices (odd vertices)
+    for ed in edges {
+        let p0 = m.positions[ed.v0.to_u64()]
+        let p1 = m.positions[ed.v1.to_u64()]
+        if ed.count == 2u32 {
+            let q0 = m.positions[ed.opp0.to_u64()]
+            let q1 = m.positions[ed.opp1.to_u64()]
+            out.positions.push(p0.add(p1).scale(0.375).add(q0.add(q1).scale(0.125)))
+        } else {
+            out.positions.push(p0.add(p1).scale(0.5))
+        }
+        if has_uv {
+            out.uvs.push(blender_blood.math3d.Vec2.lerp(m.uvs[ed.v0.to_u64()], m.uvs[ed.v1.to_u64()], 0.5))
+        }
+    }
+
+    // 3. Emit 4 subdivided triangles per input triangle
+    out.indices.reserve(tcount * 12u64)
+    out.tri_materials.reserve(tcount * 4u64)
+    let t2: u64 = 0u64
+    while t2 < tcount {
+        let base = t2 * 3u64
+        let i0 = m.indices[base]
+        let i1 = m.indices[base + 1u64]
+        let i2 = m.indices[base + 2u64]
+        let tm = if t2 < m.tri_materials.len() { m.tri_materials[t2] } else { 0i32 }
+        let e01_opt = edge_map.lookup(pack_edge_u64(i0, i1))
+        let e12_opt = edge_map.lookup(pack_edge_u64(i1, i2))
+        let e20_opt = edge_map.lookup(pack_edge_u64(i2, i0))
+        if e01_opt is .Some(k01) && e12_opt is .Some(k12) && e20_opt is .Some(k20) {
+            let m01 = edges[k01].mid_idx
+            let m12 = edges[k12].mid_idx
+            let m20 = edges[k20].mid_idx
+            out.indices.push(i0);  out.indices.push(m01); out.indices.push(m20); out.tri_materials.push(tm)
+            out.indices.push(m01); out.indices.push(i1);  out.indices.push(m12); out.tri_materials.push(tm)
+            out.indices.push(m20); out.indices.push(m12); out.indices.push(i2);  out.tri_materials.push(tm)
+            out.indices.push(m01); out.indices.push(m12); out.indices.push(m20); out.tri_materials.push(tm)
+        }
+        t2 = t2 + 1u64
+    }
+
+    blender_blood.mesh.recompute_normals(mut out)
+    out
+}
+
+// Clamps subdivision levels to [0, 2] to guarantee bounded memory and runtime.
+pub fn subdivide_loop(m: blender_blood.mesh.Mesh, levels: u32) -> blender_blood.mesh.Mesh {
+    let clamped = if levels > 2u32 { 2u32 } else { levels }
+    let cur = clone_mesh(m)
+    if levels > 2u32 {
+        cur.warnings.push("subdivide_loop clamped to max level 2")
+    }
+    let lv: u32 = 0u32
+    while lv < clamped {
+        if cur.tri_count() * 4u64 > 1000000u64 {
+            cur.warnings.push("subdivide_loop stopped early to stay under 1M triangles")
+            break
+        }
+        cur = subdivide_loop_once(cur)
+        lv = lv + 1u32
+    }
+    cur
+}
+
+// ============================================================================
+// Edge-Angle Bevel Modifier
+// ============================================================================
+priv struct BevelEdge {
+    pub v0: u32,
+    pub v1: u32,
+    pub t0: u64,
+    pub t1: u64,
+    pub count: u32,
+    pub sharp: bool,
+    // Directed orientation of edge in t0 (a -> b)
+    pub dir_a: u32,
+    pub dir_b: u32,
+}
+
+priv fn find_root(mut parent: Vec<u64>, x: u64) -> u64 {
+    let r = x
+    while parent[r] != r {
+        r = parent[r]
+    }
+    let c = x
+    while parent[c] != r {
+        let nxt = parent[c]
+        parent[c] = r
+        c = nxt
+    }
+    r
+}
+
+priv fn union_nodes(mut parent: Vec<u64>, a: u64, b: u64) {
+    let ra = find_root(mut parent, a)
+    let rb = find_root(mut parent, b)
+    if ra != rb {
+        parent[rb] = ra
+    }
+}
+
+priv fn make_ortho_basis(n: blender_blood.math3d.Vec3) -> (blender_blood.math3d.Vec3, blender_blood.math3d.Vec3) {
+    let up = if std.f64.abs(n.y) < 0.9 {
+        blender_blood.math3d.Vec3.new(0.0, 1.0, 0.0)
+    } else {
+        blender_blood.math3d.Vec3.new(1.0, 0.0, 0.0)
+    }
+    let u = up.cross(n).normalize()
+    let v = n.cross(u).normalize()
+    (u, v)
+}
+
+// Edge-angle threshold bevel (chamfer) on sharp edges of arbitrary meshes.
+// Preserves outward triangle winding, normals, UVs, and material indices.
+pub fn bevel_edges(m: blender_blood.mesh.Mesh, width: f64, angle_deg: f64) -> blender_blood.mesh.Mesh {
+    let vcount = m.positions.len()
+    let tcount = m.indices.len() / 3u64
+    if vcount == 0u64 || tcount == 0u64 || !std.f64.is_finite(width) || width <= 1.0e-9 {
+        return clone_mesh(m)
+    }
+
+    let has_uv = m.uvs.len() == vcount
+    let thresh_rad = blender_blood.math3d.deg_to_rad(blender_blood.math3d.clamp_f64(angle_deg, 1.0, 179.0))
+    let cos_thresh = std.f64.cos(thresh_rad)
+
+    // Precompute unit face normals and face centroids
+    let fnrms = Vec.with_capacity<blender_blood.math3d.Vec3>(tcount)
+    let fcents = Vec.with_capacity<blender_blood.math3d.Vec3>(tcount)
+    let t: u64 = 0u64
+    while t < tcount {
+        let base = t * 3u64
+        let i0 = m.indices[base].to_u64()
+        let i1 = m.indices[base + 1u64].to_u64()
+        let i2 = m.indices[base + 2u64].to_u64()
+        if i0 < vcount && i1 < vcount && i2 < vcount {
+            fnrms.push(tri_normal(m.positions, i0, i1, i2))
+            fcents.push(m.positions[i0].add(m.positions[i1]).add(m.positions[i2]).scale(1.0 / 3.0))
+        } else {
+            fnrms.push(blender_blood.math3d.VEC3_Y)
+            fcents.push(blender_blood.math3d.VEC3_ZERO)
+        }
+        t = t + 1u64
+    }
+
+    // Build edge table and mark sharp manifold edges
+    let edge_map = Map.new<u64, u64>()
+    let edges = Vec.new<BevelEdge>()
+    let min_edge_len = Vec.filled<f64>(vcount, 1.0e30)
+    let incident_tris = Vec.with_capacity<Vec<u64>>(vcount)
+    let ii: u64 = 0u64
+    while ii < vcount {
+        incident_tris.push(Vec.new<u64>())
+        ii = ii + 1u64
+    }
+
+    let t_e: u64 = 0u64
+    while t_e < tcount {
+        let base = t_e * 3u64
+        let tri_v: [u32; 3] = [m.indices[base], m.indices[base + 1u64], m.indices[base + 2u64]]
+        let ek: u64 = 0u64
+        while ek < 3u64 {
+            let a = tri_v[ek]
+            let b = tri_v[(ek + 1u64) % 3u64]
+            if a.to_u64() >= vcount || b.to_u64() >= vcount { ek = ek + 1u64; continue }
+            incident_tris[a.to_u64()].push(t_e)
+            let elen = m.positions[b.to_u64()].sub(m.positions[a.to_u64()]).length()
+            if elen > 1.0e-9 {
+                if elen < min_edge_len[a.to_u64()] { min_edge_len[a.to_u64()] = elen }
+                if elen < min_edge_len[b.to_u64()] { min_edge_len[b.to_u64()] = elen }
+            }
+            let key = pack_edge_u64(a, b)
+            if edge_map.lookup(key) is .Some(eidx) {
+                let ed = edges[eidx]
+                if ed.count == 1u32 {
+                    ed.t1 = t_e
+                }
+                ed.count = ed.count + 1u32
+                edges[eidx] = ed
+            } else {
+                let eidx = edges.len()
+                let lo = if a < b { a } else { b }
+                let hi = if a < b { b } else { a }
+                edge_map.insert(key, eidx)
+                edges.push(BevelEdge {
+                    v0: lo,
+                    v1: hi,
+                    t0: t_e,
+                    t1: t_e,
+                    count: 1u32,
+                    sharp: false,
+                    dir_a: a,
+                    dir_b: b,
+                })
+            }
+            ek = ek + 1u64
+        }
+        t_e = t_e + 1u64
+    }
+
+    let sharp_count: u64 = 0u64
+    let vert_sharp_edges = Vec.with_capacity<Vec<u64>>(vcount)
+    let vs: u64 = 0u64
+    while vs < vcount {
+        vert_sharp_edges.push(Vec.new<u64>())
+        vs = vs + 1u64
+    }
+    let e_i: u64 = 0u64
+    while e_i < edges.len() {
+        let ed = edges[e_i]
+        if ed.count == 2u32 {
+            let n0 = fnrms[ed.t0]
+            let n1 = fnrms[ed.t1]
+            let d = blender_blood.math3d.clamp_f64(n0.dot(n1), -1.0, 1.0)
+            if d <= cos_thresh {
+                let ev0 = ed.v0.to_u64()
+                let ev1 = ed.v1.to_u64()
+                ed.sharp = true
+                edges[e_i] = ed
+                vert_sharp_edges[ev0].push(e_i)
+                vert_sharp_edges[ev1].push(e_i)
+                sharp_count = sharp_count + 1u64
+            }
+        }
+        e_i = e_i + 1u64
+    }
+
+    if sharp_count == 0u64 {
+        return clone_mesh(m)
+    }
+
+    // For each vertex, split incident triangles into smooth regions connected across non-sharp edges
+    let corner_vid = Vec.filled<u32>(tcount * 3u64, 0u32)
+    let out = blender_blood.mesh.Mesh.new(m.source_format)
+    for mat in m.materials { out.materials.push(mat.clone_mat()) }
+    for w in m.warnings { out.warnings.push(w.clone()) }
+
+    let cap_tris_a = Vec.new<u32>()
+    let cap_tris_b = Vec.new<u32>()
+    let cap_tris_c = Vec.new<u32>()
+    let cap_mats = Vec.new<i32>()
+
+    let v: u64 = 0u64
+    while v < vcount {
+        let inc = incident_tris[v]
+        if inc.is_empty() {
+            v = v + 1u64
+            continue
+        }
+        let v_u32 = v.to_u32()
+        let v_sharp = vert_sharp_edges[v]
+        if v_sharp.is_empty() {
+            // Unsplit smooth/interior vertex
+            let new_id = out.positions.len().to_u32()
+            out.positions.push(m.positions[v])
+            if has_uv { out.uvs.push(m.uvs[v]) }
+            for ti in inc {
+                let base = ti * 3u64
+                let ck: u64 = 0u64
+                while ck < 3u64 {
+                    if m.indices[base + ck] == v_u32 {
+                        corner_vid[base + ck] = new_id
+                    }
+                    ck = ck + 1u64
+                }
+            }
+            v = v + 1u64
+            continue
+        }
+
+        // Union incident triangles sharing a non-sharp edge incident to `v`
+        let n_inc = inc.len()
+        let uf = Vec.with_capacity<u64>(n_inc)
+        let tri_local = Map.new<u64, u64>()
+        let li: u64 = 0u64
+        while li < n_inc {
+            uf.push(li)
+            tri_local.insert(inc[li], li)
+            li = li + 1u64
+        }
+
+        for ti in inc {
+            let base = ti * 3u64
+            let ck: u64 = 0u64
+            while ck < 3u64 {
+                let u = m.indices[base + ck]
+                if u != v_u32 {
+                    if edge_map.lookup(pack_edge_u64(v_u32, u)) is .Some(eidx) {
+                        let ed = edges[eidx]
+                        if !ed.sharp && ed.count == 2u32 {
+                            if tri_local.lookup(ed.t0) is .Some(la) && tri_local.lookup(ed.t1) is .Some(lb) {
+                                union_nodes(mut uf, la, lb)
+                            }
+                        }
+                    }
+                }
+                ck = ck + 1u64
+            }
+        }
+
+        // Collect unique regions
+        let root_to_reg = Map.new<u64, u64>()
+        let reg_tris = Vec.new<Vec<u64>>()
+        let tri_reg = Vec.filled<u64>(n_inc, 0u64)
+        let ri: u64 = 0u64
+        while ri < n_inc {
+            let rt = find_root(mut uf, ri)
+            if root_to_reg.lookup(rt) is .Some(rg) {
+                tri_reg[ri] = rg
+                reg_tris[rg].push(inc[ri])
+            } else {
+                let rg = reg_tris.len()
+                root_to_reg.insert(rt, rg)
+                tri_reg[ri] = rg
+                let rlist = Vec.new<u64>()
+                rlist.push(inc[ri])
+                reg_tris.push(move rlist)
+            }
+            ri = ri + 1u64
+        }
+
+        let num_regs = reg_tris.len()
+        let max_w = if min_edge_len[v] < 1.0e20 { min_edge_len[v] * 0.35 } else { width }
+        let w_eff = if width < max_w { width } else { max_w }
+        let v_pos = m.positions[v]
+        let reg_new_ids = Vec.with_capacity<u32>(num_regs)
+
+        // Compute average vertex normal for corner-cap ordering
+        let avg_nv = blender_blood.math3d.VEC3_ZERO
+        for ti in inc { avg_nv = avg_nv.add(fnrms[ti]) }
+        avg_nv = avg_nv.normalize()
+        if avg_nv.length_sq() < 1.0e-12 { avg_nv = blender_blood.math3d.VEC3_Y }
+
+        let rg: u64 = 0u64
+        while rg < num_regs {
+            let rtris = reg_tris[rg]
+            let r_nrm = blender_blood.math3d.VEC3_ZERO
+            let r_cent = blender_blood.math3d.VEC3_ZERO
+            for ti in rtris {
+                r_nrm = r_nrm.add(fnrms[ti])
+                r_cent = r_cent.add(fcents[ti])
+            }
+            r_nrm = r_nrm.normalize()
+            if r_nrm.length_sq() < 1.0e-12 { r_nrm = avg_nv }
+            r_cent = r_cent.scale(1.0 / rtris.len().to_f64())
+            let to_cent = r_cent.sub(v_pos)
+
+            // Collect inward tangent normals from sharp edges bounding this region
+            let in_dirs = Vec.new<blender_blood.math3d.Vec3>()
+            for eidx in v_sharp {
+                let ed = edges[eidx]
+                let touches = false
+                for ti in rtris {
+                    if ti == ed.t0 || ti == ed.t1 { touches = true; break }
+                }
+                if !touches { continue }
+                let other = if ed.v0 == v_u32 { ed.v1 } else { ed.v0 }
+                let ed_dir = m.positions[other.to_u64()].sub(v_pos).normalize()
+                let in_d = r_nrm.cross(ed_dir).normalize()
+                if in_d.length_sq() < 1.0e-12 { continue }
+                if in_d.dot(to_cent) < 0.0 {
+                    in_d = in_d.neg()
+                }
+                in_dirs.push(in_d)
+            }
+
+            let off = blender_blood.math3d.VEC3_ZERO
+            if in_dirs.len() == 1u64 {
+                off = in_dirs[0u64].scale(w_eff)
+            } else if in_dirs.len() == 2u64 {
+                let d0 = in_dirs[0u64]
+                let d1 = in_dirs[1u64]
+                // Solve in_0.dot(off) = w_eff and in_1.dot(off) = w_eff in tangent plane
+                let (tu, tv) = make_ortho_basis(r_nrm)
+                let a00 = d0.dot(tu); let a01 = d0.dot(tv)
+                let a10 = d1.dot(tu); let a11 = d1.dot(tv)
+                let det = a00 * a11 - a01 * a10
+                if std.f64.abs(det) > 1.0e-5 {
+                    let xu = (a11 - a01) * w_eff / det
+                    let xv = (a00 - a10) * w_eff / det
+                    off = tu.scale(xu).add(tv.scale(xv))
+                    let olen = off.length()
+                    let cap_len = w_eff * 2.5
+                    if olen > cap_len { off = off.scale(cap_len / olen) }
+                } else {
+                    off = d0.add(d1).normalize().scale(w_eff)
+                }
+            } else if in_dirs.len() > 2u64 {
+                let sum = blender_blood.math3d.VEC3_ZERO
+                for dd in in_dirs { sum = sum.add(dd) }
+                let s_dir = sum.normalize()
+                if s_dir.length_sq() > 1.0e-12 {
+                    off = s_dir.scale(w_eff)
+                }
+            }
+
+            let new_id = out.positions.len().to_u32()
+            out.positions.push(v_pos.add(off))
+            if has_uv { out.uvs.push(m.uvs[v]) }
+            reg_new_ids.push(new_id)
+
+            for ti in rtris {
+                let base = ti * 3u64
+                let ck: u64 = 0u64
+                while ck < 3u64 {
+                    if m.indices[base + ck] == v_u32 {
+                        corner_vid[base + ck] = new_id
+                    }
+                    ck = ck + 1u64
+                }
+            }
+            rg = rg + 1u64
+        }
+
+        // Emit outward CCW corner cap polygon when 3+ distinct regions meet at vertex v
+        if num_regs >= 3u64 {
+            let (bu, bv) = make_ortho_basis(avg_nv)
+            let angs = Vec.with_capacity<f64>(num_regs)
+            let order = Vec.with_capacity<u64>(num_regs)
+            let k: u64 = 0u64
+            while k < num_regs {
+                let dp = out.positions[reg_new_ids[k].to_u64()].sub(v_pos)
+                angs.push(std.f64.atan2(dp.dot(bv), dp.dot(bu)))
+                order.push(k)
+                k = k + 1u64
+            }
+            // Insertion sort by angle (num_regs is tiny, typically 3..8)
+            let a_i: u64 = 1u64
+            while a_i < num_regs {
+                let key_idx = order[a_i]
+                let key_ang = angs[key_idx]
+                let pos = a_i
+                while pos > 0u64 && angs[order[pos - 1u64]] > key_ang {
+                    order[pos] = order[pos - 1u64]
+                    pos = pos - 1u64
+                }
+                order[pos] = key_idx
+                a_i = a_i + 1u64
+            }
+            let cap_mat = if inc[0u64] < m.tri_materials.len() { m.tri_materials[inc[0u64]] } else { 0i32 }
+            let id0 = reg_new_ids[order[0u64]]
+            let fk: u64 = 1u64
+            while fk + 1u64 < num_regs {
+                let id1 = reg_new_ids[order[fk]]
+                let id2 = reg_new_ids[order[fk + 1u64]]
+                let fn_cap = out.positions[id1.to_u64()].sub(out.positions[id0.to_u64()])
+                    .cross(out.positions[id2.to_u64()].sub(out.positions[id0.to_u64()]))
+                if fn_cap.dot(avg_nv) >= 0.0 {
+                    cap_tris_a.push(id0); cap_tris_b.push(id1); cap_tris_c.push(id2)
+                } else {
+                    cap_tris_a.push(id0); cap_tris_b.push(id2); cap_tris_c.push(id1)
+                }
+                cap_mats.push(cap_mat)
+                fk = fk + 1u64
+            }
+        }
+
+        v = v + 1u64
+    }
+
+    // 1. Emit original triangles using split corner vertices
+    let t_out: u64 = 0u64
+    while t_out < tcount {
+        let base = t_out * 3u64
+        let tm = if t_out < m.tri_materials.len() { m.tri_materials[t_out] } else { 0i32 }
+        out.indices.push(corner_vid[base])
+        out.indices.push(corner_vid[base + 1u64])
+        out.indices.push(corner_vid[base + 2u64])
+        out.tri_materials.push(tm)
+        t_out = t_out + 1u64
+    }
+
+    // 2. Emit bevel quads along every sharp edge
+    for ed in edges {
+        if !ed.sharp { continue }
+        let a0: u32 = 0u32; let b0: u32 = 0u32; let has_t0a = false; let has_t0b = false
+        let a1: u32 = 0u32; let b1: u32 = 0u32; let has_t1a = false; let has_t1b = false
+        let b0_tri = ed.t0 * 3u64
+        let b1_tri = ed.t1 * 3u64
+        let k: u64 = 0u64
+        while k < 3u64 {
+            if m.indices[b0_tri + k] == ed.dir_a { a0 = corner_vid[b0_tri + k]; has_t0a = true }
+            if m.indices[b0_tri + k] == ed.dir_b { b0 = corner_vid[b0_tri + k]; has_t0b = true }
+            if m.indices[b1_tri + k] == ed.dir_a { a1 = corner_vid[b1_tri + k]; has_t1a = true }
+            if m.indices[b1_tri + k] == ed.dir_b { b1 = corner_vid[b1_tri + k]; has_t1b = true }
+            k = k + 1u64
+        }
+        if has_t0a && has_t0b && has_t1a && has_t1b && (a0 != a1 || b0 != b1) {
+            let tm = if ed.t0 < m.tri_materials.len() { m.tri_materials[ed.t0] } else { 0i32 }
+            out.indices.push(a0); out.indices.push(a1); out.indices.push(b1); out.tri_materials.push(tm)
+            out.indices.push(a0); out.indices.push(b1); out.indices.push(b0); out.tri_materials.push(tm)
+        }
+    }
+
+    // 3. Emit corner cap triangles
+    let ci: u64 = 0u64
+    while ci < cap_tris_a.len() {
+        out.indices.push(cap_tris_a[ci])
+        out.indices.push(cap_tris_b[ci])
+        out.indices.push(cap_tris_c[ci])
+        out.tri_materials.push(cap_mats[ci])
+        ci = ci + 1u64
+    }
+
+    blender_blood.mesh.recompute_normals(mut out)
+    out
+}
+
+// Apply a single ModifierSpec to a mesh.
+pub fn apply_modifier(m: blender_blood.mesh.Mesh, spec: ModifierSpec) -> blender_blood.mesh.Mesh {
+    match spec.kind {
+        ModifierKind.Mirror => mirror(m, spec.axis, spec.amount),
+        ModifierKind.ArrayLinear => array_linear(m, spec.count, spec.dx, spec.dy, spec.dz),
+        ModifierKind.ArrayRadial => array_radial(m, spec.count, spec.axis, spec.amount),
+        ModifierKind.Solidify => solidify(m, spec.amount),
+        ModifierKind.SubdivideLoop => subdivide_loop(m, spec.count),
+        ModifierKind.BevelEdges => bevel_edges(m, spec.amount, spec.param),
+    }
+}
+
+// Apply a sequence of ModifierSpecs in order.
+pub fn apply_stack(m: blender_blood.mesh.Mesh, specs: Vec<ModifierSpec>) -> blender_blood.mesh.Mesh {
+    let cur = clone_mesh(m)
+    for sp in specs {
+        cur = apply_modifier(cur, sp)
+    }
+    cur
+}

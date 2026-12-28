@@ -245,6 +245,14 @@ pub fn decode_png(data: [u8]) -> RgbaImage fails { std.Malformed } {
     RgbaImage { width, height, pixels: rgba }
 }
 
+// Unified image decoder: auto-detects baseline JPEG (0xFF 0xD8) and PNG (RFC 2083).
+pub fn decode_image(data: [u8]) -> RgbaImage fails { std.Malformed } {
+    if blender_blood.jpg_decode.is_jpeg(data) {
+        return blender_blood.jpg_decode.decode_jpeg(data)?
+    }
+    decode_png(data)?
+}
+
 // Wrap UV coordinate into [0, 1).
 priv fn frac_wrap(x: f64) -> f64 {
     let f = x - std.f64.floor(x)

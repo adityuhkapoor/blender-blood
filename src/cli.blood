@@ -88,6 +88,7 @@ pub fn is_native_subcmd(arg: str) -> bool {
         || arg == "blend-audit"
         || arg == "convert"
         || arg == "merge"
+        || arg == "modify"
         || arg == "decimate"
         || arg == "sweep"
         || arg == "lod"
@@ -252,9 +253,33 @@ priv fn encode_mesh_as_blend(move m: blender_blood.mesh.Mesh, mat_exts: Vec<blen
                 } catch {
                     std.Malformed { .. } => Option.None
                 }
-                let iw: u32 = if pinfo is .Some(pi) { pi.width } else { 0u32 }
-                let ih: u32 = if pinfo is .Some(pi) { pi.height } else { 0u32 }
-                let iname = if mat.texture_name.is_empty() { "${mat.name}.png" } else { mat.texture_name.clone() }
+                let iw: u32 = if pinfo is .Some(pi) {
+                    pi.width
+                } else {
+                    let jdim: Option<(u32, u32)> = try {
+                        Option.Some(blender_blood.jpg_decode.probe_jpeg_dims(mat_exts[mi].png_bytes.view_of())?)
+                    } catch {
+                        std.Malformed { .. } => Option.None
+                    }
+                    if jdim is .Some((jw, _)) { jw } else { 0u32 }
+                }
+                let ih: u32 = if pinfo is .Some(pi) {
+                    pi.height
+                } else {
+                    let jdim: Option<(u32, u32)> = try {
+                        Option.Some(blender_blood.jpg_decode.probe_jpeg_dims(mat_exts[mi].png_bytes.view_of())?)
+                    } catch {
+                        std.Malformed { .. } => Option.None
+                    }
+                    if jdim is .Some((_, jh)) { jh } else { 0u32 }
+                }
+                let iname = if !mat.texture_name.is_empty() {
+                    mat.texture_name.clone()
+                } else if blender_blood.jpg_decode.is_jpeg(mat_exts[mi].png_bytes.view_of()) {
+                    "${mat.name}.jpg"
+                } else {
+                    "${mat.name}.png"
+                }
                 let png_copy = Vec.with_capacity<u8>(mat_exts[mi].png_bytes.len())
                 for pb in mat_exts[mi].png_bytes { png_copy.push(pb) }
                 img_idx = imgs.len().to_i64()
@@ -343,6 +368,9 @@ pub fn help_text() -> str {
     s.push("                          [--center] [--ground] [--recompute-normals] [--flip-winding] [--triangulate]\n")
     s.push("  blender-blood merge     <out> <in1> <in2> ... [options]       Merge multiple assets into one GLB/glTF/OBJ/STL/PLY/.blend\n")
     s.push("                          [--scale S] [--axis zup-to-yup|yup-to-zup] [--center] [--ground] [--recompute-normals]\n")
+    s.push("  blender-blood modify    <in> <out> [options]                  Apply procedural mesh modifiers (GLB/glTF/OBJ/STL/PLY/.blend)\n")
+    s.push("                          [--mirror x|y|z] [--weld-eps E] [--solidify T] [--subdivide N]\n")
+    s.push("                          [--array N,dx,dy,dz] [--array-radial N,axis,step_deg] [--bevel W,angle]\n")
     s.push("  blender-blood decimate  <in> <out> [--ratio R | --target-tris N]\n")
     s.push("                          [--budgets N,N,...] [--weights FILE] [--silhouette S] [--view X,Y,Z]\n")
     s.push("  blender-blood sweep     FRAME... [--against MESH]... [--clearance D] [--views N] [--size N]\n")
@@ -361,7 +389,7 @@ pub fn help_text() -> str {
     s.push("                          [--title T] [--left L] [--right R] [--width W] [--height H] [--gap G]\n")
     s.push("  blender-blood sheet     <out.png> <img1.png> ... [options]    Contact-sheet grid PNG [--cols N] [--width W] [--height H] [--labels A,B,...]\n")
     s.push("  blender-blood reel      <in> <out.mp4> [options]              Orbit turnaround video via ffmpeg (+ optional mobile-video)\n")
-    s.push("                          [--frames N] [--fps F] [--width W] [--height H] [--elevation DEG] [--mobile|--no-mobile]\n")
+    s.push("                          [--frames N] [--fps F] [--width W] [--height H] [--elevation DEG] [--mobile|--fast-mobile|--no-mobile]\n")
     s.push("  blender-blood demo      <out.glb|obj> [--shape sphere|torus|box] [--rings N] [--sectors N]\n")
     s.push("                                                                Generate a clean procedural 3D test mesh\n")
     s.push("  blender-blood fallback-stats [--json] [--clear]               Summarize recorded unsupported flags/gaps/bypasses (alias: gaps)\n")
@@ -435,6 +463,20 @@ pub fn run_inspect_or_audit(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.
         let ct = pi.color_type
         let pjson = "{\"format\": \"png\", \"width\": $w, \"height\": $h, \"bit_depth\": $bd, \"color_type\": $ct}\n"
         return if write_out_checked(pjson) { 0i32 } else { 1i32 }
+    }
+    let low_path = to_ascii_lower(path)
+    if low_path.ends_with(".jpg") || low_path.ends_with(".jpeg") {
+        let jdim_opt: Option<(u32, u32)> = try {
+            Option.Some(blender_blood.jpg_decode.probe_jpeg_dims(raw.view_of())?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        let .Some((jw, jh)) = jdim_opt else {
+            std.sys.Stdio.eprintln("blender-blood: invalid or corrupt JPEG file: $path")
+            return 1i32
+        }
+        let jjson = "{\"format\": \"jpeg\", \"width\": $jw, \"height\": $jh}\n"
+        return if write_out_checked(jjson) { 0i32 } else { 1i32 }
     }
     let fmt = if ext_fmt != AssetFormat.Unknown { ext_fmt } else { detect_format_by_magic(raw.view_of()) }
     if fmt == AssetFormat.Blend {
@@ -1331,4 +1373,134 @@ pub fn run_blend_audit(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, s
         return 1i32
     }
     if strict && !passed { 1i32 } else { 0i32 }
+}
+
+pub fn run_modify(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let in_path = ""
+    let out_path = ""
+    let weld_eps = 0.0001
+    let specs = Vec.new<blender_blood.modifiers.ModifierSpec>()
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--weld-eps" && i + 1u64 < args.len() {
+            let .Some(v) = parse_f64_arg(args[i + 1u64]) else { return invalid("invalid --weld-eps value") }
+            if !std.f64.is_finite(v) || v < 0.0 { return invalid("--weld-eps must be non-negative") }
+            weld_eps = v
+            i = i + 2u64
+            continue
+        }
+        if a == "--mirror" && i + 1u64 < args.len() {
+            let .Some(ax) = blender_blood.modifiers.parse_axis(args[i + 1u64]) else {
+                return invalid("expected x, y, or z for --mirror")
+            }
+            specs.push(blender_blood.modifiers.ModifierSpec {
+                kind: blender_blood.modifiers.ModifierKind.Mirror,
+                axis: ax, count: 1u32, amount: weld_eps, param: 0.0, dx: 0.0, dy: 0.0, dz: 0.0,
+            })
+            i = i + 2u64
+            continue
+        }
+        if a == "--solidify" && i + 1u64 < args.len() {
+            let .Some(th) = parse_f64_arg(args[i + 1u64]) else { return invalid("invalid --solidify thickness") }
+            if !std.f64.is_finite(th) { return invalid("invalid --solidify thickness") }
+            specs.push(blender_blood.modifiers.ModifierSpec {
+                kind: blender_blood.modifiers.ModifierKind.Solidify,
+                axis: blender_blood.modifiers.Axis.X, count: 1u32, amount: th, param: 0.0, dx: 0.0, dy: 0.0, dz: 0.0,
+            })
+            i = i + 2u64
+            continue
+        }
+        if a == "--subdivide" && i + 1u64 < args.len() {
+            let .Some(lv) = parse_u64_arg(args[i + 1u64]) else { return invalid("invalid --subdivide level") }
+            specs.push(blender_blood.modifiers.ModifierSpec {
+                kind: blender_blood.modifiers.ModifierKind.SubdivideLoop,
+                axis: blender_blood.modifiers.Axis.X, count: lv.to_u32(), amount: 0.0, param: 0.0, dx: 0.0, dy: 0.0, dz: 0.0,
+            })
+            i = i + 2u64
+            continue
+        }
+        if a == "--array" && i + 1u64 < args.len() {
+            let parts = args[i + 1u64].split(",")
+            if parts.len() != 4u64 { return invalid("expected N,dx,dy,dz for --array") }
+            let .Some(cnt) = parse_u64_arg(parts[0u64].trim()) else { return invalid("invalid count for --array") }
+            let .Some(dx) = parse_f64_arg(parts[1u64].trim()) else { return invalid("invalid dx for --array") }
+            let .Some(dy) = parse_f64_arg(parts[2u64].trim()) else { return invalid("invalid dy for --array") }
+            let .Some(dz) = parse_f64_arg(parts[3u64].trim()) else { return invalid("invalid dz for --array") }
+            if cnt == 0u64 { return invalid("count for --array must be >= 1") }
+            specs.push(blender_blood.modifiers.ModifierSpec {
+                kind: blender_blood.modifiers.ModifierKind.ArrayLinear,
+                axis: blender_blood.modifiers.Axis.X, count: cnt.to_u32(), amount: 0.0, param: 0.0, dx, dy, dz,
+            })
+            i = i + 2u64
+            continue
+        }
+        if a == "--array-radial" && i + 1u64 < args.len() {
+            let parts = args[i + 1u64].split(",")
+            if parts.len() != 3u64 { return invalid("expected N,axis,step_deg for --array-radial") }
+            let .Some(cnt) = parse_u64_arg(parts[0u64].trim()) else { return invalid("invalid count for --array-radial") }
+            let .Some(ax) = blender_blood.modifiers.parse_axis(parts[1u64].trim()) else { return invalid("expected x, y, or z axis for --array-radial") }
+            let .Some(step) = parse_f64_arg(parts[2u64].trim()) else { return invalid("invalid step_deg for --array-radial") }
+            if cnt == 0u64 { return invalid("count for --array-radial must be >= 1") }
+            specs.push(blender_blood.modifiers.ModifierSpec {
+                kind: blender_blood.modifiers.ModifierKind.ArrayRadial,
+                axis: ax, count: cnt.to_u32(), amount: step, param: 0.0, dx: 0.0, dy: 0.0, dz: 0.0,
+            })
+            i = i + 2u64
+            continue
+        }
+        if a == "--bevel" && i + 1u64 < args.len() {
+            let parts = args[i + 1u64].split(",")
+            if parts.len() < 1u64 || parts.len() > 2u64 { return invalid("expected W,angle or W for --bevel") }
+            let .Some(w) = parse_f64_arg(parts[0u64].trim()) else { return invalid("invalid width for --bevel") }
+            let ang = if parts.len() == 2u64 {
+                let .Some(av) = parse_f64_arg(parts[1u64].trim()) else { return invalid("invalid angle for --bevel") }
+                av
+            } else {
+                35.0
+            }
+            if !std.f64.is_finite(w) || w < 0.0 || !std.f64.is_finite(ang) { return invalid("invalid --bevel parameters") }
+            specs.push(blender_blood.modifiers.ModifierSpec {
+                kind: blender_blood.modifiers.ModifierKind.BevelEdges,
+                axis: blender_blood.modifiers.Axis.X, count: 1u32, amount: w, param: ang, dx: 0.0, dy: 0.0, dz: 0.0,
+            })
+            i = i + 2u64
+            continue
+        }
+        if a.starts_with("-") { return unknown_flag(a) }
+        if in_path.is_empty() { in_path = a.clone() }
+        else if out_path.is_empty() { out_path = a.clone() }
+        i = i + 1u64
+    }
+
+    if in_path.is_empty() || out_path.is_empty() {
+        std.sys.Stdio.eprintln("blender-blood modify: usage: blender-blood modify <in> <out> [--mirror x|y|z] [--weld-eps E] [--solidify T] [--subdivide N] [--array N,dx,dy,dz] [--array-radial N,axis,step_deg] [--bevel W,angle]")
+        return 2i32
+    }
+
+    let out_fmt = detect_format_by_path(out_path)
+    let flip_blend_v = out_fmt == AssetFormat.Glb || out_fmt == AssetFormat.Gltf
+    let loaded_opt: Option<(blender_blood.mesh.Mesh, Vec<blender_blood.fmt_gltf.GlbMaterialExt>)> = try {
+        Option.Some(load_mesh_and_exts(in_path, flip_blend_v)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+    }
+    let .Some((mesh, mat_exts)) = loaded_opt else {
+        std.sys.Stdio.eprintln("blender-blood modify: failed to load input: $in_path")
+        return 1i32
+    }
+
+    let modified = if specs.is_empty() { mesh } else { blender_blood.modifiers.apply_stack(mesh, specs) }
+    let saved = try {
+        save_mesh_file_with_exts(out_path, modified, mat_exts)?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => false
+    }
+    if !saved {
+        std.sys.Stdio.eprintln("blender-blood modify: failed to write output: $out_path")
+        return 1i32
+    }
+    0i32
 }

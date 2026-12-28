@@ -106,7 +106,7 @@ pub fn blend_scene_to_render_scene(
                             let bimg = bscene.images[bimg_i]
                             if !bimg.packed_bytes.is_empty() {
                                 let dec_opt: Option<blender_blood.png_decode.RgbaImage> = try {
-                                    Option.Some(blender_blood.png_decode.decode_png(bimg.packed_bytes.view_of())?)
+                                    Option.Some(blender_blood.png_decode.decode_image(bimg.packed_bytes.view_of())?)
                                 } catch {
                                     std.Malformed { .. } => Option.None
                                 }
@@ -211,7 +211,68 @@ pub fn load_render_scene(
         std.sys.IoError { .. } | std.Malformed { .. } => Option.None
     }
     let .Some(mesh) = mesh_opt else { return .None }
-    .Some(blender_blood.render.RenderScene.from_mesh(mesh))
+    let sc = blender_blood.render.RenderScene.from_mesh(mesh)
+    if ext == blender_blood.cli.AssetFormat.Glb {
+        let raw_opt: Option<Vec<u8>> = try {
+            Option.Some(std.sys.Fs.read(path)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        if raw_opt is .Some(raw) {
+            let (mat_tex, imgs) = blender_blood.fmt_gltf.extract_glb_textures(raw.view_of())
+            if !imgs.is_empty() {
+                sc.textures = move imgs
+                sc.flip_v = false
+                let mi: u64 = 0u64
+                while mi < mat_tex.len() && mi < sc.materials.len() {
+                    if mat_tex[mi] >= 0i64 {
+                        sc.materials[mi].tex_idx = mat_tex[mi]
+                    }
+                    mi = mi + 1u64
+                }
+            }
+        }
+    } else if ext == blender_blood.cli.AssetFormat.Gltf {
+        let (mat_tex, imgs) = blender_blood.fmt_gltf.extract_gltf_textures_file(path)
+        if !imgs.is_empty() {
+            sc.textures = move imgs
+            sc.flip_v = false
+            let mi: u64 = 0u64
+            while mi < mat_tex.len() && mi < sc.materials.len() {
+                if mat_tex[mi] >= 0i64 {
+                    sc.materials[mi].tex_idx = mat_tex[mi]
+                }
+                mi = mi + 1u64
+            }
+        }
+    } else if ext == blender_blood.cli.AssetFormat.Obj {
+        let parent_dir = try { std.path.parent(path)? } catch { std.NotFound => "." }
+        let mi: u64 = 0u64
+        while mi < mesh.materials.len() && mi < sc.materials.len() {
+            let tname = mesh.materials[mi].texture_name
+            if !tname.is_empty() {
+                let tpath = if tname.starts_with("/") { tname.clone() } else { std.path.join(parent_dir, tname) }
+                let raw_opt: Option<Vec<u8>> = try {
+                    Option.Some(std.sys.Fs.read(tpath)?)
+                } catch {
+                    std.sys.IoError { .. } => Option.None
+                }
+                if raw_opt is .Some(raw) {
+                    let dec_opt: Option<blender_blood.png_decode.RgbaImage> = try {
+                        Option.Some(blender_blood.png_decode.decode_image(raw.view_of())?)
+                    } catch {
+                        std.Malformed { .. } => Option.None
+                    }
+                    if dec_opt is .Some(rgba) {
+                        sc.materials[mi].tex_idx = sc.textures.len().to_i64()
+                        sc.textures.push(rgba)
+                    }
+                }
+            }
+            mi = mi + 1u64
+        }
+    }
+    .Some(move sc)
 }
 
 pub struct ShotSpec {
@@ -477,7 +538,7 @@ priv fn load_png_fb(path: str) -> Option<blender_blood.render.Framebuffer> needs
     }
     let .Some(raw) = raw_opt else { return .None }
     let img_opt: Option<blender_blood.png_decode.RgbaImage> = try {
-        Option.Some(blender_blood.png_decode.decode_png(raw.view_of())?)
+        Option.Some(blender_blood.png_decode.decode_image(raw.view_of())?)
     } catch {
         std.Malformed { .. } => Option.None
     }
@@ -707,6 +768,21 @@ pub fn run_shots(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys
     0i32
 }
 
+// Determine whether a post-encode mobile-video transcode pass is needed.
+// Skips redundant re-encoding when fast_mobile already produced a +faststart
+// VBV-capped mobile stream at <= 540p30 (landscape or portrait).
+pub fn should_run_mobile_post_encode(fast_mobile: bool, run_mobile: bool, w: u32, h: u32, fps: u32) -> bool {
+    if !run_mobile {
+        return false
+    }
+    let short_side = if w < h { w } else { h }
+    let long_side = if w > h { w } else { h }
+    if fast_mobile && short_side <= 540u32 && long_side <= 960u32 && fps <= 30u32 {
+        return false
+    }
+    true
+}
+
 // CLI: blender-blood reel <in> <out.mp4> [--frames N] [--fps F] [--width W] [--height H] [--elevation DEG] [--prop-filter P] [--include PREFIX] [--exclude A,B] [--mobile|--fast-mobile|--no-mobile] [--no-shadows] [--ssao] [--bg RRGGBB]
 pub fn run_reel(args: Vec<str>) -> i32
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, blender_blood.sys_native.NativeSys }
@@ -776,7 +852,7 @@ pub fn run_reel(args: Vec<str>) -> i32
         i = i + 1u64
     }
     if in_path.is_empty() || out_path.is_empty() {
-        std.sys.Stdio.eprintln("blender-blood reel: usage: blender-blood reel <in> <out.mp4> [--frames N] [--fps F] [--width W] [--height H] [--elevation DEG] [--mobile|--no-mobile]")
+        std.sys.Stdio.eprintln("blender-blood reel: usage: blender-blood reel <in> <out.mp4> [--frames N] [--fps F] [--width W] [--height H] [--elevation DEG] [--mobile|--fast-mobile|--no-mobile]")
         return 2i32
     }
 
@@ -858,7 +934,7 @@ pub fn run_reel(args: Vec<str>) -> i32
         return rc
     }
 
-    if run_mobile {
+    if should_run_mobile_post_encode(fast_mobile, run_mobile, w, h, fps) {
         if blender_blood.sys_native.discover_binary("mobile-video", []) is .Some(mv_bin) {
             let mrc = blender_blood.sys_native.run_program(mv_bin, [out_path.clone()])
             if mrc != 0i32 {
