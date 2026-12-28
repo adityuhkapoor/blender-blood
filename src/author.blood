@@ -47,6 +47,31 @@ pub struct PoseDelta {
     pub scale: blender_blood.math3d.Vec3,
 }
 
+@derive(Copy)
+pub struct AnimVec3Key {
+    pub frame: f64,
+    pub value: blender_blood.math3d.Vec3,
+}
+
+@derive(Copy)
+pub struct AnimQuatKey {
+    pub frame: f64,
+    pub value: blender_blood.math3d.Quat,
+}
+
+pub struct AnimChannel {
+    pub bone: str,
+    pub pos_keys: Vec<AnimVec3Key>,
+    pub rot_keys: Vec<AnimQuatKey>,
+    pub scale_keys: Vec<AnimVec3Key>,
+}
+
+pub struct AuthorAnimation {
+    pub name: str,
+    pub fps: f64,
+    pub channels: Vec<AnimChannel>,
+}
+
 pub struct AuthorObject {
     pub name: str,
     pub parent_name: str,
@@ -70,6 +95,7 @@ pub struct AuthorScene {
     pub bones: Vec<AuthorBone>,
     pub objects: Vec<AuthorObject>,
     pub poses: Vec<PoseDelta>,
+    pub animations: Vec<AuthorAnimation>,
 }
 
 pub struct BuildSummary {
@@ -80,6 +106,7 @@ pub struct BuildSummary {
     pub packed_textures: u64,
     pub packed_texture_bytes: u64,
     pub bones: u64,
+    pub animations: u64,
     pub pose_evaluated: bool,
     pub format: str,
     pub output: str,
@@ -980,6 +1007,18 @@ pub fn apply_corner_normals(
     face_smooth: Vec<bool>,
     opts: CornerNormalOptions,
 ) {
+    let empty_j = Vec.new<[u16; 4]>()
+    let empty_w = Vec.new<[f64; 4]>()
+    apply_corner_normals_with_skin(mut m, face_smooth, opts, mut empty_j, mut empty_w)
+}
+
+pub fn apply_corner_normals_with_skin(
+    mut m: blender_blood.mesh.Mesh,
+    face_smooth: Vec<bool>,
+    opts: CornerNormalOptions,
+    mut joints: Vec<[u16; 4]>,
+    mut weights: Vec<[f64; 4]>,
+) {
     let crease_deg = opts.crease_deg
     let weighted = opts.weighted
     let weight_strength = opts.weight_strength
@@ -1018,9 +1057,12 @@ pub fn apply_corner_normals(
     }
 
     let has_uv = m.uvs.len() == vcount
+    let has_skin_remap = joints.len() == vcount && weights.len() == vcount
     let out_pos = Vec.with_capacity<blender_blood.math3d.Vec3>(vcount)
     let out_nrm = Vec.with_capacity<blender_blood.math3d.Vec3>(vcount)
     let out_uv = Vec.with_capacity<blender_blood.math3d.Vec2>(vcount)
+    let out_joints = Vec.with_capacity<[u16; 4]>(if has_skin_remap { vcount } else { 0u64 })
+    let out_weights = Vec.with_capacity<[f64; 4]>(if has_skin_remap { vcount } else { 0u64 })
     let out_idx = Vec.with_capacity<u32>(m.indices.len())
     let weld_map = Map.new<str, u32>()
 
@@ -1062,6 +1104,10 @@ pub fn apply_corner_normals(
                 out_pos.push(p)
                 out_nrm.push(cn)
                 if has_uv { out_uv.push(uv) }
+                if has_skin_remap {
+                    out_joints.push(joints[ov])
+                    out_weights.push(weights[ov])
+                }
                 out_idx.push(id)
             }
             k = k + 1u64
@@ -1071,6 +1117,10 @@ pub fn apply_corner_normals(
 
     m.positions = move out_pos
     m.normals = move out_nrm
+    if has_skin_remap {
+        joints = move out_joints
+        weights = move out_weights
+    }
     m.uvs = if has_uv { move out_uv } else { Vec.new<blender_blood.math3d.Vec2>() }
     m.indices = move out_idx
 }
@@ -1261,6 +1311,245 @@ pub fn apply_lbs_skinning(
         }
         i = i + 1u64
     }
+}
+
+// ============================================================================
+// Declarative Keyframe Animation Interpolation & glTF Export Builders
+// ============================================================================
+
+priv fn sort_vec3_keys(mut keys: Vec<AnimVec3Key>) {
+    let i: u64 = 1u64
+    while i < keys.len() {
+        let cur = keys[i]
+        let j = i
+        while j > 0u64 && keys[j - 1u64].frame > cur.frame {
+            keys[j] = keys[j - 1u64]
+            j = j - 1u64
+        }
+        keys[j] = cur
+        i = i + 1u64
+    }
+}
+
+priv fn sort_quat_keys(mut keys: Vec<AnimQuatKey>) {
+    let i: u64 = 1u64
+    while i < keys.len() {
+        let cur = keys[i]
+        let j = i
+        while j > 0u64 && keys[j - 1u64].frame > cur.frame {
+            keys[j] = keys[j - 1u64]
+            j = j - 1u64
+        }
+        keys[j] = cur
+        i = i + 1u64
+    }
+}
+
+pub fn sample_vec3_keys(keys: Vec<AnimVec3Key>, frame: f64) -> Option<blender_blood.math3d.Vec3> {
+    let n = keys.len()
+    if n == 0u64 { return .None }
+    if n == 1u64 || frame <= keys[0u64].frame { return .Some(keys[0u64].value) }
+    if frame >= keys[n - 1u64].frame { return .Some(keys[n - 1u64].value) }
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        let k0 = keys[i]
+        let k1 = keys[i + 1u64]
+        if frame <= k1.frame {
+            let span = k1.frame - k0.frame
+            let t = if span > 1.0e-9 { blender_blood.math3d.clamp_f64((frame - k0.frame) / span, 0.0, 1.0) } else { 0.0 }
+            return .Some(blender_blood.math3d.Vec3.lerp(k0.value, k1.value, t))
+        }
+        i = i + 1u64
+    }
+    .Some(keys[n - 1u64].value)
+}
+
+pub fn sample_quat_keys(keys: Vec<AnimQuatKey>, frame: f64) -> Option<blender_blood.math3d.Quat> {
+    let n = keys.len()
+    if n == 0u64 { return .None }
+    if n == 1u64 || frame <= keys[0u64].frame { return .Some(keys[0u64].value.normalize()) }
+    if frame >= keys[n - 1u64].frame { return .Some(keys[n - 1u64].value.normalize()) }
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        let k0 = keys[i]
+        let k1 = keys[i + 1u64]
+        if frame <= k1.frame {
+            let span = k1.frame - k0.frame
+            let t = if span > 1.0e-9 { blender_blood.math3d.clamp_f64((frame - k0.frame) / span, 0.0, 1.0) } else { 0.0 }
+            return .Some(blender_blood.math3d.Quat.slerp(k0.value, k1.value, t))
+        }
+        i = i + 1u64
+    }
+    .Some(keys[n - 1u64].value.normalize())
+}
+
+pub fn evaluate_animation_poses(
+    scene: AuthorScene,
+    anim_name: str,
+    frame: f64,
+) -> Vec<PoseDelta> fails { std.Malformed } {
+    if scene.animations.is_empty() {
+        if !anim_name.is_empty() {
+            fail std.Malformed { at: 0u64 }
+        }
+        return Vec.new<PoseDelta>()
+    }
+    let sel_idx: i64 = -1i64
+    if anim_name.is_empty() {
+        sel_idx = 0i64
+    } else {
+        let ai: u64 = 0u64
+        while ai < scene.animations.len() {
+            if scene.animations[ai].name == anim_name {
+                sel_idx = ai.to_i64()
+                break
+            }
+            ai = ai + 1u64
+        }
+        if sel_idx < 0i64 {
+            fail std.Malformed { at: 0u64 }
+        }
+    }
+    let anim = scene.animations[sel_idx.to_u64()]
+    let out = Vec.with_capacity<PoseDelta>(anim.channels.len())
+    for ch in anim.channels {
+        let pos_opt = sample_vec3_keys(ch.pos_keys, frame)
+        let rot_opt = sample_quat_keys(ch.rot_keys, frame)
+        let scl_opt = sample_vec3_keys(ch.scale_keys, frame)
+        if pos_opt.is_none() && rot_opt.is_none() && scl_opt.is_none() {
+            continue
+        }
+        out.push(PoseDelta {
+            target: ch.bone.clone(),
+            has_translation: pos_opt.is_some(),
+            translation: pos_opt ?? blender_blood.math3d.VEC3_ZERO,
+            has_rotation: rot_opt.is_some(),
+            rotation: rot_opt ?? blender_blood.math3d.QUAT_IDENTITY,
+            has_scale: scl_opt.is_some(),
+            scale: scl_opt ?? blender_blood.math3d.VEC3_ONE,
+        })
+    }
+    out
+}
+
+pub fn build_glb_animations(
+    scene: AuthorScene,
+    anim_filter: str,
+) -> Vec<blender_blood.fmt_gltf.GlbAnimClip> fails { std.Malformed } {
+    let out = Vec.new<blender_blood.fmt_gltf.GlbAnimClip>()
+    if scene.animations.is_empty() || scene.bones.is_empty() {
+        if !anim_filter.is_empty() && scene.animations.is_empty() {
+            fail std.Malformed { at: 0u64 }
+        }
+        return out
+    }
+    let bone_idx = Map.new<str, u64>()
+    let bi: u64 = 0u64
+    while bi < scene.bones.len() {
+        bone_idx.insert(scene.bones[bi].name.clone(), bi)
+        bi = bi + 1u64
+    }
+    let matched = false
+    for anim in scene.animations {
+        if !anim_filter.is_empty() && anim.name != anim_filter {
+            continue
+        }
+        matched = true
+        let fps = if anim.fps > 1.0e-6 { anim.fps } else { 30.0 }
+        let gchs = Vec.new<blender_blood.fmt_gltf.GlbAnimChannel>()
+        for ch in anim.channels {
+            let .Some(ji) = bone_idx.lookup(ch.bone) else { continue }
+            let rest_rot = scene.bones[ji].rotation
+
+            if !ch.pos_keys.is_empty() {
+                let times = Vec.new<f64>()
+                let values = Vec.new<f64>()
+                for k in ch.pos_keys {
+                    let t_sec = k.frame / fps
+                    if !times.is_empty() && std.f64.abs(t_sec - times[times.len() - 1u64]) <= 1.0e-7 {
+                        let base = (times.len() - 1u64) * 3u64
+                        values[base] = k.value.x
+                        values[base + 1u64] = k.value.y
+                        values[base + 2u64] = k.value.z
+                    } else {
+                        times.push(t_sec)
+                        values.push(k.value.x)
+                        values.push(k.value.y)
+                        values.push(k.value.z)
+                    }
+                }
+                gchs.push(blender_blood.fmt_gltf.GlbAnimChannel {
+                    joint_index: ji,
+                    path: "translation",
+                    times,
+                    values,
+                })
+            }
+
+            if !ch.rot_keys.is_empty() {
+                let times = Vec.new<f64>()
+                let values = Vec.new<f64>()
+                for k in ch.rot_keys {
+                    let t_sec = k.frame / fps
+                    let q = quat_mul(rest_rot, k.value).normalize()
+                    if !times.is_empty() && std.f64.abs(t_sec - times[times.len() - 1u64]) <= 1.0e-7 {
+                        let base = (times.len() - 1u64) * 4u64
+                        values[base] = q.x
+                        values[base + 1u64] = q.y
+                        values[base + 2u64] = q.z
+                        values[base + 3u64] = q.w
+                    } else {
+                        times.push(t_sec)
+                        values.push(q.x)
+                        values.push(q.y)
+                        values.push(q.z)
+                        values.push(q.w)
+                    }
+                }
+                gchs.push(blender_blood.fmt_gltf.GlbAnimChannel {
+                    joint_index: ji,
+                    path: "rotation",
+                    times,
+                    values,
+                })
+            }
+
+            if !ch.scale_keys.is_empty() {
+                let times = Vec.new<f64>()
+                let values = Vec.new<f64>()
+                for k in ch.scale_keys {
+                    let t_sec = k.frame / fps
+                    if !times.is_empty() && std.f64.abs(t_sec - times[times.len() - 1u64]) <= 1.0e-7 {
+                        let base = (times.len() - 1u64) * 3u64
+                        values[base] = k.value.x
+                        values[base + 1u64] = k.value.y
+                        values[base + 2u64] = k.value.z
+                    } else {
+                        times.push(t_sec)
+                        values.push(k.value.x)
+                        values.push(k.value.y)
+                        values.push(k.value.z)
+                    }
+                }
+                gchs.push(blender_blood.fmt_gltf.GlbAnimChannel {
+                    joint_index: ji,
+                    path: "scale",
+                    times,
+                    values,
+                })
+            }
+        }
+        if !gchs.is_empty() {
+            out.push(blender_blood.fmt_gltf.GlbAnimClip {
+                name: anim.name.clone(),
+                channels: gchs,
+            })
+        }
+    }
+    if !anim_filter.is_empty() && !matched {
+        fail std.Malformed { at: 0u64 }
+    }
+    out
 }
 
 // ============================================================================
@@ -1876,30 +2165,7 @@ pub fn parse_scene_json(data: [u8], base_dir: str) -> AuthorScene needs { std.sy
                 project_uv_cylindrical(mut mesh, sc)
             }
 
-            // Optional corner-normal / weighted-normal pass (skip if explicit normals were authored and no override set)
-            let nrm_field_opt: Option<std.json.Cursor> = try { oo.opt_field("normals")? } catch { std.json.Bad { .. } => Option.None }
-            let has_explicit_nrm = nrm_field_opt.is_some()
-            let weighted = try { oo.bool_or("weighted_normals", false)? } catch { std.json.Bad { .. } => false }
-            let weight_str = try { oo.f64_or("weight_strength", 1.5)? } catch { std.json.Bad { .. } => 1.5 }
-            let crease_opt: Option<f64> = try { oo.opt_f64("crease_deg")? } catch { std.json.Bad { .. } => Option.None }
-            let keep_sharp = try { oo.bool_or("keep_sharp", true)? } catch { std.json.Bad { .. } => true }
-            let mat_sharp = try { oo.bool_or("mat_boundary_sharp", true)? } catch { std.json.Bad { .. } => true }
-            if weighted || crease_opt.is_some() || (!has_explicit_nrm && !face_smooth.is_empty()) {
-                let cd = crease_opt ?? 45.0
-                apply_corner_normals(
-                    mut mesh,
-                    face_smooth,
-                    CornerNormalOptions {
-                        crease_deg: cd,
-                        weighted,
-                        weight_strength: weight_str,
-                        keep_sharp,
-                        mat_boundary_sharp: mat_sharp,
-                    },
-                )
-            }
-
-            // Optional vertex skinning weights
+            // Optional vertex skinning weights (parsed before corner-normal split so split corners inherit weights)
             let has_skin = false
             let joints = Vec.new<[u16; 4]>()
             let weights = Vec.new<[f64; 4]>()
@@ -1930,9 +2196,35 @@ pub fn parse_scene_json(data: [u8], base_dir: str) -> AuthorScene needs { std.sy
                     let w3 = if wv.len() > 3u64 { wv[3u64] } else { 0.0 }
                     weights.push([w0, w1, w2, w3])
                 }
-                if joints.len() == mesh.vertex_count() && weights.len() == mesh.vertex_count() {
-                    has_skin = true
-                }
+            }
+
+            // Optional corner-normal / weighted-normal pass (skip if explicit normals were authored and no override set)
+            let nrm_field_opt: Option<std.json.Cursor> = try { oo.opt_field("normals")? } catch { std.json.Bad { .. } => Option.None }
+            let has_explicit_nrm = nrm_field_opt.is_some()
+            let weighted = try { oo.bool_or("weighted_normals", false)? } catch { std.json.Bad { .. } => false }
+            let weight_str = try { oo.f64_or("weight_strength", 1.5)? } catch { std.json.Bad { .. } => 1.5 }
+            let crease_opt: Option<f64> = try { oo.opt_f64("crease_deg")? } catch { std.json.Bad { .. } => Option.None }
+            let keep_sharp = try { oo.bool_or("keep_sharp", true)? } catch { std.json.Bad { .. } => true }
+            let mat_sharp = try { oo.bool_or("mat_boundary_sharp", true)? } catch { std.json.Bad { .. } => true }
+            if weighted || crease_opt.is_some() || (!has_explicit_nrm && !face_smooth.is_empty()) {
+                let cd = crease_opt ?? 45.0
+                apply_corner_normals_with_skin(
+                    mut mesh,
+                    face_smooth,
+                    CornerNormalOptions {
+                        crease_deg: cd,
+                        weighted,
+                        weight_strength: weight_str,
+                        keep_sharp,
+                        mat_boundary_sharp: mat_sharp,
+                    },
+                    mut joints,
+                    mut weights,
+                )
+            }
+
+            if joints.len() == mesh.vertex_count() && weights.len() == mesh.vertex_count() {
+                has_skin = true
             }
 
             objects.push(AuthorObject {
@@ -1960,6 +2252,103 @@ pub fn parse_scene_json(data: [u8], base_dir: str) -> AuthorScene needs { std.sy
         poses = parse_poses_cursor(mut pc)
     }
 
+    let animations = Vec.new<AuthorAnimation>()
+    let an_opt: Option<std.json.Cursor> = try { root.opt_field("animations")? } catch { std.json.Bad { .. } => Option.None }
+    if an_opt is .Some(ac_in) {
+        let ac = ac_in
+        let ai: u64 = 0u64
+        while true {
+            let ae = try { ac.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(ao) = ae else { break }
+            let aname = try { ao.str_or("name", "Anim_$ai")? } catch { std.json.Bad { .. } => "Anim_$ai" }
+            let afps = try { ao.f64_or("fps", 30.0)? } catch { std.json.Bad { .. } => 30.0 }
+            let channels = Vec.new<AnimChannel>()
+            let ch_opt: Option<std.json.Cursor> = try { ao.opt_field("channels")? } catch { std.json.Bad { .. } => Option.None }
+            if ch_opt is .Some(cc_in) {
+                let cc = cc_in
+                while true {
+                    let ce = try { cc.next_elem()? } catch { std.json.Bad { .. } => break }
+                    let .Some(co) = ce else { break }
+                    let bone = str_field_or(co, "bone", "")
+                    if bone.is_empty() {
+                        bone = str_field_or(co, "target", "")
+                    }
+                    if bone.is_empty() { continue }
+
+                    let pos_keys = Vec.new<AnimVec3Key>()
+                    let pk_opt: Option<std.json.Cursor> = try { co.opt_field("pos_keys")? } catch { std.json.Bad { .. } => Option.None }
+                    if pk_opt is .Some(pkc_in) {
+                        let pkc = pkc_in
+                        while true {
+                            let ke = try { pkc.next_elem()? } catch { std.json.Bad { .. } => break }
+                            let .Some(ko_in) = ke else { break }
+                            let ko = ko_in
+                            let vals = try { read_f64_arr(mut ko)? } catch { std.json.Bad { .. } => Vec.new<f64>() }
+                            if vals.len() >= 4u64 {
+                                pos_keys.push(AnimVec3Key {
+                                    frame: vals[0u64],
+                                    value: blender_blood.math3d.Vec3.new(vals[1u64], vals[2u64], vals[3u64]),
+                                })
+                            }
+                        }
+                    }
+                    sort_vec3_keys(mut pos_keys)
+
+                    let rot_keys = Vec.new<AnimQuatKey>()
+                    let rk_opt: Option<std.json.Cursor> = try { co.opt_field("rot_keys")? } catch { std.json.Bad { .. } => Option.None }
+                    if rk_opt is .Some(rkc_in) {
+                        let rkc = rkc_in
+                        while true {
+                            let ke = try { rkc.next_elem()? } catch { std.json.Bad { .. } => break }
+                            let .Some(ko_in) = ke else { break }
+                            let ko = ko_in
+                            let vals = try { read_f64_arr(mut ko)? } catch { std.json.Bad { .. } => Vec.new<f64>() }
+                            if vals.len() >= 4u64 {
+                                rot_keys.push(AnimQuatKey {
+                                    frame: vals[0u64],
+                                    value: quat_from_euler_deg(vals[1u64], vals[2u64], vals[3u64]),
+                                })
+                            }
+                        }
+                    }
+                    sort_quat_keys(mut rot_keys)
+
+                    let scale_keys = Vec.new<AnimVec3Key>()
+                    let sk_opt: Option<std.json.Cursor> = try { co.opt_field("scale_keys")? } catch { std.json.Bad { .. } => Option.None }
+                    if sk_opt is .Some(skc_in) {
+                        let skc = skc_in
+                        while true {
+                            let ke = try { skc.next_elem()? } catch { std.json.Bad { .. } => break }
+                            let .Some(ko_in) = ke else { break }
+                            let ko = ko_in
+                            let vals = try { read_f64_arr(mut ko)? } catch { std.json.Bad { .. } => Vec.new<f64>() }
+                            if vals.len() >= 4u64 {
+                                scale_keys.push(AnimVec3Key {
+                                    frame: vals[0u64],
+                                    value: blender_blood.math3d.Vec3.new(vals[1u64], vals[2u64], vals[3u64]),
+                                })
+                            }
+                        }
+                    }
+                    sort_vec3_keys(mut scale_keys)
+
+                    channels.push(AnimChannel {
+                        bone,
+                        pos_keys,
+                        rot_keys,
+                        scale_keys,
+                    })
+                }
+            }
+            animations.push(AuthorAnimation {
+                name: aname,
+                fps: if afps > 1.0e-6 { afps } else { 30.0 },
+                channels,
+            })
+            ai = ai + 1u64
+        }
+    }
+
     AuthorScene {
         name: scene_name,
         frame_start: fstart,
@@ -1968,6 +2357,7 @@ pub fn parse_scene_json(data: [u8], base_dir: str) -> AuthorScene needs { std.sy
         bones,
         objects,
         poses,
+        animations,
     }
 }
 
@@ -2008,7 +2398,7 @@ priv fn clone_pose_delta(p: PoseDelta) -> PoseDelta {
     }
 }
 
-priv fn assemble_world_mesh(
+pub fn assemble_world_mesh(
     scene: AuthorScene,
     extra_poses: Vec<PoseDelta>,
     bake_skin_pose: bool,
@@ -2026,6 +2416,7 @@ priv fn assemble_world_mesh(
     let pose_eval = !all_poses.is_empty()
 
     let (bone_world, bone_skin) = evaluate_bone_matrices(scene.bones, all_poses)
+    let (bind_bone_world, _) = evaluate_bone_matrices(scene.bones, Vec.new<PoseDelta>())
 
     let bone_idx_by_name = Map.new<str, u64>()
     let bi: u64 = 0u64
@@ -2174,8 +2565,15 @@ priv fn assemble_world_mesh(
 
     let skin_out: Option<blender_blood.fmt_gltf.GlbSkinData> = if any_skin && !bake_skin_pose {
         let ibms = Vec.with_capacity<blender_blood.math3d.Mat4>(scene.bones.len())
-        for b in scene.bones {
-            ibms.push(if b.has_inverse_bind { blender_blood.math3d.Mat4 { m: b.inverse_bind.m } } else { blender_blood.math3d.Mat4.identity() })
+        let bi_ibm: u64 = 0u64
+        while bi_ibm < scene.bones.len() {
+            let b = scene.bones[bi_ibm]
+            if b.has_inverse_bind {
+                ibms.push(blender_blood.math3d.Mat4 { m: b.inverse_bind.m })
+            } else {
+                ibms.push(mat4_inverse_affine(bind_bone_world[bi_ibm]))
+            }
+            bi_ibm = bi_ibm + 1u64
         }
         .Some(blender_blood.fmt_gltf.GlbSkinData {
             joint_indices: move comb_joints,
@@ -2198,6 +2596,7 @@ pub fn format_summary_json(s: BuildSummary) -> str {
     out.push_str(", \"packed_textures\": "); out.push_u64(s.packed_textures)
     out.push_str(", \"packed_texture_bytes\": "); out.push_u64(s.packed_texture_bytes)
     out.push_str(", \"bones\": "); out.push_u64(s.bones)
+    out.push_str(", \"animations\": "); out.push_u64(s.animations)
     out.push_str(", \"pose_evaluated\": "); out.push_str(if s.pose_evaluated { "true" } else { "false" })
     out.push_str(", \"format\": \""); out.push_str(s.format)
     out.push_str("\", \"output\": \""); out.push_str(s.output)
@@ -2209,6 +2608,9 @@ pub fn run_build(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys
     let scene_path = ""
     let out_path = ""
     let pose_path = ""
+    let anim_name = ""
+    let has_frame = false
+    let frame_val = 0.0
     let mtl_path = ""
     let tex_dir = ""
     let fmt_override = ""
@@ -2221,6 +2623,18 @@ pub fn run_build(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys
         if a == "--summary" { summary = true; i = i + 1u64; continue }
         if a == "--bake-pose" { bake_pose = true; i = i + 1u64; continue }
         if a == "--pose" && i + 1u64 < args.len() { pose_path = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--anim" && i + 1u64 < args.len() { anim_name = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--frame" && i + 1u64 < args.len() {
+            let fv_opt: Option<f64> = try { Option.Some(std.num.parse_f64(args[i + 1u64])?) } catch { std.Malformed { .. } => Option.None }
+            let .Some(fv) = fv_opt else {
+                std.sys.Stdio.eprintln("blender-blood build: invalid --frame value")
+                return 2i32
+            }
+            has_frame = true
+            frame_val = fv
+            i = i + 2u64
+            continue
+        }
         if a == "--mtl" && i + 1u64 < args.len() { mtl_path = args[i + 1u64].clone(); i = i + 2u64; continue }
         if a == "--write-textures" && i + 1u64 < args.len() { tex_dir = args[i + 1u64].clone(); i = i + 2u64; continue }
         if a == "--format" && i + 1u64 < args.len() { fmt_override = blender_blood.cli.to_ascii_lower(args[i + 1u64]); i = i + 2u64; continue }
@@ -2231,7 +2645,7 @@ pub fn run_build(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys
     }
 
     if scene_path.is_empty() || out_path.is_empty() {
-        std.sys.Stdio.eprintln("blender-blood build: usage: blender-blood build <scene.json> <out.glb|obj|stl|ply|blend> [--pose pose.json] [--bake-pose] [--format FMT] [--mtl out.mtl] [--write-textures dir] [--summary]")
+        std.sys.Stdio.eprintln("blender-blood build: usage: blender-blood build <scene.json> <out.glb|obj|stl|ply|blend> [--pose pose.json] [--anim NAME] [--frame F] [--bake-pose] [--format FMT] [--mtl out.mtl] [--write-textures dir] [--summary]")
         return 2i32
     }
 
@@ -2252,6 +2666,19 @@ pub fn run_build(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys
     }
 
     let extra_poses = Vec.new<PoseDelta>()
+    if has_frame {
+        let ap_opt: Option<Vec<PoseDelta>> = try {
+            Option.Some(evaluate_animation_poses(scene, anim_name, frame_val)?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        let .Some(ap) = ap_opt else {
+            std.sys.Stdio.eprintln("blender-blood build: animation not found: $anim_name")
+            return 1i32
+        }
+        for p in ap { extra_poses.push(clone_pose_delta(p)) }
+        bake_pose = true
+    }
     if !pose_path.is_empty() {
         let pr_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(pose_path)?) } catch { std.sys.IoError { .. } => Option.None }
         let .Some(pr) = pr_opt else {
@@ -2263,7 +2690,7 @@ pub fn run_build(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys
             std.sys.Stdio.eprintln("blender-blood build: invalid pose JSON: $pose_path")
             return 1i32
         }
-        extra_poses = move ps
+        for p in ps { extra_poses.push(clone_pose_delta(p)) }
         bake_pose = true
     }
 
@@ -2298,6 +2725,21 @@ pub fn run_build(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys
     let mat_cnt = scene.materials.len()
 
     let should_bake = bake_pose || fmt_str == "obj" || fmt_str == "stl" || fmt_str == "ply"
+    let glb_anims = Vec.new<blender_blood.fmt_gltf.GlbAnimClip>()
+    if fmt_str == "glb" && !should_bake && (!scene.animations.is_empty() || !anim_name.is_empty()) {
+        let ga_opt: Option<Vec<blender_blood.fmt_gltf.GlbAnimClip>> = try {
+            Option.Some(build_glb_animations(scene, anim_name)?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        let .Some(ga) = ga_opt else {
+            std.sys.Stdio.eprintln("blender-blood build: animation not found: $anim_name")
+            return 1i32
+        }
+        glb_anims = move ga
+    }
+    let exported_anim_cnt = glb_anims.len()
+
     let (combined, mat_exts, skin_opt, blend_objs, blend_meshes, pose_eval) = assemble_world_mesh(scene, extra_poses, should_bake)
 
     let out_verts = combined.vertex_count()
@@ -2317,7 +2759,7 @@ pub fn run_build(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys
 
     let write_ok = true
     if fmt_str == "glb" {
-        let bytes = blender_blood.fmt_gltf.encode_glb_with_ext(combined, mat_exts, skin_opt)
+        let bytes = blender_blood.fmt_gltf.encode_glb_with_ext_and_anims(combined, mat_exts, skin_opt, glb_anims)
         write_ok = try { std.sys.Fs.write(out_path, bytes)?; true } catch { std.sys.IoError { .. } => false }
     } else if fmt_str == "obj" {
         let target_mtl = if !mtl_path.is_empty() { mtl_path.clone() } else { "${out_path}.mtl" }
@@ -2404,6 +2846,7 @@ pub fn run_build(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys
             packed_textures: packed_cnt,
             packed_texture_bytes: packed_bytes,
             bones: bone_cnt,
+            animations: exported_anim_cnt,
             pose_evaluated: pose_eval,
             format: fmt_str,
             output: out_path,

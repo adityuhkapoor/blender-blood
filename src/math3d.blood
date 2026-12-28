@@ -186,6 +186,44 @@ pub fn Quat.normalize(q: Quat) -> Quat {
     }
 }
 
+pub fn Quat.dot(a: Quat, b: Quat) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+}
+
+pub fn Quat.slerp(a: Quat, b: Quat, t: f64) -> Quat {
+    let qa = a.normalize()
+    let qb = b.normalize()
+    let d = Quat.dot(qa, qb)
+    if d < 0.0 {
+        qb = Quat { x: -qb.x, y: -qb.y, z: -qb.z, w: -qb.w }
+        d = -d
+    }
+    let tt = clamp_f64(t, 0.0, 1.0)
+    if d > 0.9995 {
+        return Quat {
+            x: lerp_f64(qa.x, qb.x, tt),
+            y: lerp_f64(qa.y, qb.y, tt),
+            z: lerp_f64(qa.z, qb.z, tt),
+            w: lerp_f64(qa.w, qb.w, tt),
+        }.normalize()
+    }
+    let theta_0 = std.f64.acos(clamp_f64(d, -1.0, 1.0))
+    let theta = theta_0 * tt
+    let sin_theta = std.f64.sin(theta)
+    let sin_theta_0 = std.f64.sin(theta_0)
+    if std.f64.abs(sin_theta_0) < 1.0e-12 {
+        return qa
+    }
+    let s0 = std.f64.cos(theta) - d * sin_theta / sin_theta_0
+    let s1 = sin_theta / sin_theta_0
+    Quat {
+        x: s0 * qa.x + s1 * qb.x,
+        y: s0 * qa.y + s1 * qb.y,
+        z: s0 * qa.z + s1 * qb.z,
+        w: s0 * qa.w + s1 * qb.w,
+    }.normalize()
+}
+
 // Column-major 4x4 matrix (OpenGL / glTF convention: m[col * 4 + row]).
 @derive(Show)
 pub struct Mat4 {

@@ -181,14 +181,67 @@ pub fn blend_scene_to_render_scene(
     rs
 }
 
-// Unified scene loader: handles .blend natively (with textures, corner normals, world transforms)
-// as well as GLB/glTF/OBJ/STL/PLY/FBX meshes.
-pub fn load_render_scene(
+// Unified scene loader: handles .blend natively (with textures, corner normals, world transforms),
+// author scene .json (with procedural geometry, packed textures, keyframe animation & LBS skinning),
+// as well as GLB/glTF (including posed animation evaluation) and OBJ/STL/PLY/FBX meshes.
+pub fn load_render_scene_posed(
     path: str,
     prop_filter: str,
     include_prefix: str,
     exclude_csv: str,
+    anim_name: str,
+    has_frame: bool,
+    frame: f64,
 ) -> Option<blender_blood.render.RenderScene> needs { std.sys.Fs, std.sys.Stdio } {
+    let low_path = blender_blood.cli.to_ascii_lower(path)
+    let eval_anim = has_frame || !anim_name.is_empty()
+    let eval_frame = if has_frame { frame } else { 0.0 }
+
+    if low_path.ends_with(".json") {
+        let raw_opt: Option<Vec<u8>> = try {
+            Option.Some(std.sys.Fs.read(path)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let .Some(raw) = raw_opt else { return .None }
+        let base_dir = try { std.path.parent(path)? } catch { std.NotFound => "." }
+        let scene_opt: Option<blender_blood.author.AuthorScene> = try {
+            Option.Some(blender_blood.author.parse_scene_json(raw.view_of(), base_dir)?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        let .Some(ascene) = scene_opt else { return .None }
+        let extra_poses = Vec.new<blender_blood.author.PoseDelta>()
+        if eval_anim && (!ascene.animations.is_empty() || !anim_name.is_empty()) {
+            let ap_opt: Option<Vec<blender_blood.author.PoseDelta>> = try {
+                Option.Some(blender_blood.author.evaluate_animation_poses(ascene, anim_name, eval_frame)?)
+            } catch {
+                std.Malformed { .. } => Option.None
+            }
+            let .Some(ap) = ap_opt else { return .None }
+            extra_poses = move ap
+        }
+        let (mesh, mat_exts, _, _, _, _) = blender_blood.author.assemble_world_mesh(ascene, extra_poses, true)
+        let sc = blender_blood.render.RenderScene.from_mesh(mesh)
+        let mi: u64 = 0u64
+        while mi < mat_exts.len() && mi < sc.materials.len() {
+            if !mat_exts[mi].png_bytes.is_empty() {
+                let dec_opt: Option<blender_blood.png_decode.RgbaImage> = try {
+                    Option.Some(blender_blood.png_decode.decode_image(mat_exts[mi].png_bytes.view_of())?)
+                } catch {
+                    std.Malformed { .. } => Option.None
+                }
+                if dec_opt is .Some(rgba) {
+                    sc.materials[mi].tex_idx = sc.textures.len().to_i64()
+                    sc.textures.push(rgba)
+                    sc.flip_v = false
+                }
+            }
+            mi = mi + 1u64
+        }
+        return .Some(move sc)
+    }
+
     let ext = blender_blood.cli.detect_format_by_path(path)
     if ext == blender_blood.cli.AssetFormat.Blend {
         let raw_opt: Option<Vec<u8>> = try {
@@ -205,10 +258,31 @@ pub fn load_render_scene(
         let .Some(bs) = bs_opt else { return .None }
         return .Some(blend_scene_to_render_scene(bs, prop_filter, include_prefix, exclude_csv))
     }
-    let mesh_opt: Option<blender_blood.mesh.Mesh> = try {
-        Option.Some(blender_blood.cli.load_mesh_file(path)?)
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+
+    let mesh_opt: Option<blender_blood.mesh.Mesh> = if eval_anim && ext == blender_blood.cli.AssetFormat.Glb {
+        let raw_opt: Option<Vec<u8>> = try {
+            Option.Some(std.sys.Fs.read(path)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let .Some(raw) = raw_opt else { return .None }
+        try {
+            Option.Some(blender_blood.fmt_gltf.parse_glb_bytes_posed(raw.view_of(), anim_name, eval_frame, 30.0)?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+    } else if eval_anim && ext == blender_blood.cli.AssetFormat.Gltf {
+        try {
+            Option.Some(blender_blood.fmt_gltf.load_gltf_file_posed(path, anim_name, eval_frame, 30.0)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+        }
+    } else {
+        try {
+            Option.Some(blender_blood.cli.load_mesh_file(path)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+        }
     }
     let .Some(mesh) = mesh_opt else { return .None }
     let sc = blender_blood.render.RenderScene.from_mesh(mesh)
@@ -273,6 +347,15 @@ pub fn load_render_scene(
         }
     }
     .Some(move sc)
+}
+
+pub fn load_render_scene(
+    path: str,
+    prop_filter: str,
+    include_prefix: str,
+    exclude_csv: str,
+) -> Option<blender_blood.render.RenderScene> needs { std.sys.Fs, std.sys.Stdio } {
+    load_render_scene_posed(path, prop_filter, include_prefix, exclude_csv, "", false, 0.0)
 }
 
 pub struct ShotSpec {
@@ -686,7 +769,7 @@ pub fn run_sheet(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys
     0i32
 }
 
-// CLI: blender-blood shots <in> <out_dir> [--preset six|full|closeups] [--width W] [--height H] [--sheet OUT.png] [--prop-filter P] [--include PREFIX] [--exclude A,B] [--no-shadows] [--no-ssao] [--bg RRGGBB]
+// CLI: blender-blood shots <in> <out_dir> [--preset six|full|closeups] [--width W] [--height H] [--sheet OUT.png] [--anim NAME] [--frame F] [--prop-filter P] [--include PREFIX] [--exclude A,B] [--no-shadows] [--no-ssao] [--bg RRGGBB]
 pub fn run_shots(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let in_path = ""
     let out_dir = ""
@@ -694,6 +777,9 @@ pub fn run_shots(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys
     let prop_filter = ""
     let include_prefix = ""
     let exclude_csv = ""
+    let anim_name = ""
+    let has_frame = false
+    let frame_val = 0.0
     let preset = "full"
     let width: u32 = 512u32
     let height: u32 = 512u32
@@ -708,6 +794,18 @@ pub fn run_shots(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys
         if a == "--prop-filter" && i + 1u64 < args.len() { prop_filter = args[i + 1u64].clone(); i = i + 2u64; continue }
         if a == "--include" && i + 1u64 < args.len() { include_prefix = args[i + 1u64].clone(); i = i + 2u64; continue }
         if a == "--exclude" && i + 1u64 < args.len() { exclude_csv = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--anim" && i + 1u64 < args.len() { anim_name = args[i + 1u64].clone(); i = i + 2u64; continue }
+        if a == "--frame" && i + 1u64 < args.len() {
+            let fv_opt: Option<f64> = try { Option.Some(std.num.parse_f64(args[i + 1u64])?) } catch { std.Malformed { .. } => Option.None }
+            let .Some(fv) = fv_opt else {
+                std.sys.Stdio.eprintln("blender-blood shots: invalid --frame value")
+                return 2i32
+            }
+            has_frame = true
+            frame_val = fv
+            i = i + 2u64
+            continue
+        }
         if (a == "--width" || a == "-w") && i + 1u64 < args.len() {
             if parse_u64_opt(args[i + 1u64]) is .Some(v) { width = v.to_u32() }
             i = i + 2u64; continue
@@ -726,11 +824,11 @@ pub fn run_shots(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys
         i = i + 1u64
     }
     if in_path.is_empty() || out_dir.is_empty() {
-        std.sys.Stdio.eprintln("blender-blood shots: usage: blender-blood shots <in> <out_dir> [--preset six|full|closeups] [--width W] [--height H] [--sheet OUT.png] [--prop-filter P]")
+        std.sys.Stdio.eprintln("blender-blood shots: usage: blender-blood shots <in> <out_dir> [--preset six|full|closeups] [--width W] [--height H] [--sheet OUT.png] [--anim NAME] [--frame F] [--prop-filter P]")
         return 2i32
     }
 
-    let .Some(scene) = load_render_scene(in_path, prop_filter, include_prefix, exclude_csv) else {
+    let .Some(scene) = load_render_scene_posed(in_path, prop_filter, include_prefix, exclude_csv, anim_name, has_frame, frame_val) else {
         std.sys.Stdio.eprintln("blender-blood shots: failed to load input: $in_path")
         return 1i32
     }

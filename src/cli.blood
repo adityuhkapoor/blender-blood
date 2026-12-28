@@ -378,13 +378,13 @@ pub fn help_text() -> str {
     s.push("  blender-blood lod       <in> <out_prefix> --lods 0.5,0.25,0.1 [--format glb|obj|stl|ply]\n")
     s.push("                                                                Batch multi-LOD QEM generation\n")
     s.push("  blender-blood render    <in> <out.png> [options]              Headless PBR + shadow + SSAO/rim-light PNG render\n")
-    s.push("                          [--width W] [--height H] [--angle DEG] [--elevation DEG] [--bg RRGGBB] [--no-shadows] [--no-ssao]\n")
+    s.push("                          [--width W] [--height H] [--angle DEG] [--elevation DEG] [--bg RRGGBB] [--anim NAME] [--frame F] [--no-shadows] [--no-ssao]\n")
     s.push("  blender-blood turntable <in> <out.png> [options]              Multi-angle turnaround contact-sheet PNG\n")
-    s.push("                          [--width W] [--height H] [--views N] [--angles 0,90,180,35] [--elevation DEG] [--bg RRGGBB]\n")
+    s.push("                          [--width W] [--height H] [--views N] [--angles 0,90,180,35] [--elevation DEG] [--bg RRGGBB] [--anim NAME] [--frame F]\n")
     s.push("  blender-blood build     <scene.json> <out> [options]          Author scene natively (GLB/OBJ+MTL/STL/PLY/.blend)\n")
-    s.push("                          [--pose pose.json] [--bake-pose] [--format FMT] [--mtl out.mtl] [--write-textures dir] [--summary]\n")
+    s.push("                          [--pose pose.json] [--anim NAME] [--frame F] [--bake-pose] [--format FMT] [--mtl out.mtl] [--write-textures dir] [--summary]\n")
     s.push("  blender-blood shots     <in> <out_dir> [options]              6-face + 3/4 + close-up PNG suite (+ optional --sheet)\n")
-    s.push("                          [--preset six|full|closeups] [--width W] [--height H] [--sheet OUT.png] [--no-shadows] [--no-ssao]\n")
+    s.push("                          [--preset six|full|closeups] [--width W] [--height H] [--sheet OUT.png] [--anim NAME] [--frame F] [--no-shadows] [--no-ssao]\n")
     s.push("  blender-blood compare   <before.png> <after.png> <out.png>    Side-by-side comparison sheet PNG\n")
     s.push("                          [--title T] [--left L] [--right R] [--width W] [--height H] [--gap G]\n")
     s.push("  blender-blood sheet     <out.png> <img1.png> ... [options]    Contact-sheet grid PNG [--cols N] [--width W] [--height H] [--labels A,B,...]\n")
@@ -944,6 +944,9 @@ pub fn run_render_or_turntable(args: Vec<str>, is_turntable: bool) -> i32 needs 
     let opts = blender_blood.render.RenderOptions.default()
     let angles_str = ""
     let views: u64 = 4u64
+    let anim_name = ""
+    let has_frame = false
+    let frame_val = 0.0
 
     let i: u64 = 1u64
     while i < args.len() {
@@ -988,6 +991,21 @@ pub fn run_render_or_turntable(args: Vec<str>, is_turntable: bool) -> i32 needs 
             i = i + 2u64
             continue
         }
+        if a == "--anim" && i + 1u64 < args.len() {
+            anim_name = args[i + 1u64].clone()
+            i = i + 2u64
+            continue
+        }
+        if a == "--frame" && i + 1u64 < args.len() {
+            let .Some(fv) = parse_f64_arg(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("blender-blood render: invalid --frame value")
+                return 2i32
+            }
+            has_frame = true
+            frame_val = fv
+            i = i + 2u64
+            continue
+        }
         if a == "--no-shadows" { opts.enable_shadows = false; i = i + 1u64; continue }
         if a == "--no-ssao" { opts.enable_ssao = false; i = i + 1u64; continue }
         if a == "--no-ground" { opts.enable_ground = false; i = i + 1u64; continue }
@@ -998,11 +1016,11 @@ pub fn run_render_or_turntable(args: Vec<str>, is_turntable: bool) -> i32 needs 
     }
 
     if in_path.is_empty() || out_path.is_empty() {
-        std.sys.Stdio.eprintln("blender-blood: usage: blender-blood render|turntable <in> <out.png> [--width W] [--height H] [--angle DEG] [--elevation DEG] [--bg RRGGBB]")
+        std.sys.Stdio.eprintln("blender-blood: usage: blender-blood render|turntable <in> <out.png> [--width W] [--height H] [--angle DEG] [--elevation DEG] [--bg RRGGBB] [--anim NAME] [--frame F]")
         return 2i32
     }
 
-    let .Some(scene) = blender_blood.shoot.load_render_scene(in_path, "", "", "") else {
+    let .Some(scene) = blender_blood.shoot.load_render_scene_posed(in_path, "", "", "", anim_name, has_frame, frame_val) else {
         std.sys.Stdio.eprintln("blender-blood render: failed to load input: $in_path")
         return 1i32
     }

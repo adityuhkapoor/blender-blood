@@ -11,12 +11,12 @@ Clean-room, hyper-optimized 3D asset pipeline and headless Blender CLI accelerat
   - **Binary FBX (`.fbx`):** Kaydara FBX binary 7.x parser (32-bit & 64-bit offsets, raw and zlib-compressed typed arrays, Geometry vertices/polygonVertexIndex fan triangulation/normals/UVs, `LimbNode` skeleton hierarchy & `Connections`, plus minimal FBX 7.4 export).
   - **Blender `.blend` Binary & SDNA Inspector (`.blend`):** native `BLENDER` magic parser supporting uncompressed, gzip, and Zstandard (including seekable multi-frame) `.blend` files across classic 12-byte (32/64-bit, LE/BE) and Blender 5.0+ 17-byte `LargeBHead8` headers. Parses `DNA1` SDNA structs/fields dynamically to report scenes, objects, meshes (vertex & face counts), armatures, materials, images, cameras, lights, actions, and render frame ranges in milliseconds without launching Blender.
 - **Fast Geometry & Asset Processing Engine:**
-  - `inspect` / `audit`: JSON report of vertex/triangle counts, bounding box/extents, surface area, signed volume, UV coverage & OOB checks, degenerate triangles, boundary & non-manifold edges, watertightness, bone hierarchy depth, material/texture slots, and CI triangle-budget gating (`--max-tris N` exits `1` on violation).
+  - `inspect` / `audit`: JSON report of vertex/triangle counts, bounding box/extents, surface area, signed volume, UV coverage & OOB checks, degenerate triangles, boundary & non-manifold edges, watertightness, bone hierarchy depth, animation clip counts & names (`animation_names`), material/texture slots, and CI triangle-budget gating (`--max-tris N` exits `1` on violation).
   - `convert`: instant cross-format conversion across GLB, standalone base64 `.gltf`, OBJ, STL, PLY, FBX (input), and `.blend` (input with packed PNG textures + output SDNA container), with `--scale`, `--translate X,Y,Z`, `--rotate X,Y,Z`, `--axis zup-to-yup|yup-to-zup`, `--center`, `--ground`, `--recompute-normals`, `--flip-winding`, and `--triangulate`.
   - `merge`: combine multiple 3D assets (including `.blend`) into a single GLB/glTF/OBJ/STL/PLY/`.blend`, remapping materials and submesh ranges.
   - `fallback-stats` / `gaps`: inspect or clear the sanitized JSONL ledger of unsupported features, blocked `bpy` scripts, and explicit upstream bypasses (`--json`, `--clear`).
   - `decimate` / `lod`: Garland-Heckbert **Quadric Error Metric (QEM)** edge-collapse mesh decimator with boundary preservation, normal-flip rejection, UV interpolation, `--ratio` / `--target-tris`, and multi-LOD batch generation (`--lods 0.5,0.25,0.1`).
-  - `render` / `turntable`: pure-Blood headless **PBR (GGX) + 3×3 PCF shadow map + ground contact shadow + 8-tap SSAO + Fresnel rim-light + ACES tonemapping** software rasterizer producing RFC 2083 PNGs or multi-angle turnaround contact sheets in tens of milliseconds.
+  - `render` / `turntable` / `shots`: pure-Blood headless **PBR (GGX) + 3×3 PCF shadow map + ground contact shadow + 8-tap SSAO + Fresnel rim-light + ACES tonemapping** software rasterizer producing RFC 2083 PNGs or multi-angle contact sheets in tens of milliseconds, with optional `--anim <name> --frame <f>` posed animation evaluation on `.glb`/`.gltf` and author scene `.json`.
 - **Safe Blender CLI Drop-In Compatibility:**
   - Supports `--version`, `--help`, and `-b <scene.blend>` instant SDNA inspection.
   - Transparently performs side-effect-safe pre-run `execv` fallback to upstream Blender (`BLENDER_BLOOD_REAL_BIN` or standard install paths) whenever `-P`/`--python`/`--python-expr`/`-f`/`-a` or unsupported upstream flags are passed. Never re-runs after side effects.
@@ -25,13 +25,14 @@ Clean-room, hyper-optimized 3D asset pipeline and headless Blender CLI accelerat
 
 ```bash
 blender-blood build scene.json out.glb --summary
+blender-blood build scene.json out.glb --anim Wave --frame 15 --summary
 blender-blood build scene.json out.obj --pose pose.json --write-textures textures/ --summary
 blender-blood build scene.json out.blend --summary
 ```
 
 - Builds procedural and raw scenes natively in Blood from declarative JSON without launching Blender: primitives (`box`, `sphere`, `torus`, `cylinder`, `plane`), raw n-gon meshes, concave-capable ear-clipped **extruded 2D profiles** with multi-segment rounded/chamfered bevels and dedicated bevel material slots, **multi-ring lofted shells**, and seated **relief shells**.
 - Supports **UV projection** (`box` 3×2 atlas with padding, `planar`, `cylindrical`), **authored corner normals** with sharp crease-angle splitting and area-weighted (`weighted_normals`) plane weighting, **Principled BSDF materials** (`base_color`, `metallic`, `roughness`, `coat_weight`, `coat_roughness`, `emissive`, `emissive_strength`, `alpha_mode`, `double_sided`), and **packed PNG textures** from disk paths, base64 strings, or built-in procedural generators (`checker`, `grid`, `solid`).
-- Evaluates **rigid parent chains, bone attachment, and Linear Blend Skinning (LBS)** from inline `poses` or `--pose pose.json`. Exports `.glb` (embedded PNGs, `KHR_materials_clearcoat`, `emissiveFactor`, `JOINTS_0`/`WEIGHTS_0`/`skins`, authored corner normals), `.obj` + companion `.mtl`, `.stl`, `.ply`, and compact 64-bit LE `.blend` SDNA containers with packed PNG blocks (inspectable directly by `blender-blood inspect`).
+- Evaluates **rigid parent chains, bone attachment, keyframe animations (`animations[]`), and Linear Blend Skinning (LBS)** from inline `poses`, `--pose pose.json`, or `--anim <name> --frame <f>` (linear interpolation for position/scale, shortest-arc slerp for quaternion rotations). Exports `.glb` (embedded PNGs, `KHR_materials_clearcoat`, `emissiveFactor`, `JOINTS_0`/`WEIGHTS_0`/`skins`, computed `inverseBindMatrices`, glTF 2.0 `animations[]` when exporting unbaked `.glb`, authored corner normals), `.obj` + companion `.mtl`, `.stl`, `.ply`, and compact 64-bit LE `.blend` SDNA containers with packed PNG blocks (inspectable directly by `blender-blood inspect`).
 
 ## Weighted reduction and pose checks
 
