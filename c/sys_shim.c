@@ -13,6 +13,7 @@
 #include <windows.h>
 #else
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -141,5 +142,158 @@ int32_t bb_is_executable_file(const uint8_t *path_ptr, size_t path_len) {
     int ok = (stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0) ? 1 : 0;
     free(path);
     return ok;
+#endif
+}
+
+int32_t bb_spawn_wait(
+    const uint8_t *prog_ptr, size_t prog_len,
+    const uint8_t *argv_ptr, size_t argv_len,
+    uint64_t argc
+) {
+    char *prog = (char *)malloc(prog_len + 1);
+    if (!prog) return 127;
+    if (prog_len > 0) memcpy(prog, prog_ptr, prog_len);
+    prog[prog_len] = '\0';
+
+    char *copy = NULL;
+    char **argv = bb_unpack_argv(argv_ptr, argv_len, argc, &copy);
+    if (!argv) {
+        free(prog);
+        return 127;
+    }
+
+#if defined(_WIN32)
+    intptr_t rc = _spawnvp(_P_WAIT, prog, (const char *const *)argv);
+    free(argv);
+    free(copy);
+    free(prog);
+    return rc < 0 ? 127 : (int32_t)rc;
+#else
+    pid_t pid = fork();
+    if (pid < 0) {
+        free(argv);
+        free(copy);
+        free(prog);
+        return 127;
+    }
+    if (pid == 0) {
+        execvp(prog, argv);
+        _exit(127);
+    }
+    free(argv);
+    free(copy);
+    free(prog);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return 1;
+    }
+    if (WIFEXITED(status)) return (int32_t)WEXITSTATUS(status);
+    return 128;
+#endif
+}
+
+typedef struct {
+    int fd;
+    pid_t pid;
+} bb_pipe_proc;
+
+uint64_t bb_pipe_open(
+    const uint8_t *prog_ptr, size_t prog_len,
+    const uint8_t *argv_ptr, size_t argv_len,
+    uint64_t argc
+) {
+#if defined(_WIN32)
+    (void)prog_ptr; (void)prog_len; (void)argv_ptr; (void)argv_len; (void)argc;
+    return 0;
+#else
+    char *prog = (char *)malloc(prog_len + 1);
+    if (!prog) return 0;
+    if (prog_len > 0) memcpy(prog, prog_ptr, prog_len);
+    prog[prog_len] = '\0';
+
+    char *copy = NULL;
+    char **argv = bb_unpack_argv(argv_ptr, argv_len, argc, &copy);
+    if (!argv) {
+        free(prog);
+        return 0;
+    }
+
+    int fds[2];
+    if (pipe(fds) != 0) {
+        free(argv);
+        free(copy);
+        free(prog);
+        return 0;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        free(argv);
+        free(copy);
+        free(prog);
+        return 0;
+    }
+    if (pid == 0) {
+        close(fds[1]);
+        if (dup2(fds[0], STDIN_FILENO) < 0) _exit(127);
+        close(fds[0]);
+        execvp(prog, argv);
+        _exit(127);
+    }
+    close(fds[0]);
+    free(argv);
+    free(copy);
+    free(prog);
+
+    bb_pipe_proc *p = (bb_pipe_proc *)malloc(sizeof(bb_pipe_proc));
+    if (!p) {
+        close(fds[1]);
+        waitpid(pid, NULL, 0);
+        return 0;
+    }
+    p->fd = fds[1];
+    p->pid = pid;
+    return (uint64_t)(uintptr_t)p;
+#endif
+}
+
+int32_t bb_pipe_write(uint64_t handle, const uint8_t *data, size_t len) {
+#if defined(_WIN32)
+    (void)handle; (void)data; (void)len;
+    return -1;
+#else
+    if (handle == 0) return -1;
+    bb_pipe_proc *p = (bb_pipe_proc *)(uintptr_t)handle;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(p->fd, data + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    return 0;
+#endif
+}
+
+int32_t bb_pipe_close(uint64_t handle) {
+#if defined(_WIN32)
+    (void)handle;
+    return -1;
+#else
+    if (handle == 0) return -1;
+    bb_pipe_proc *p = (bb_pipe_proc *)(uintptr_t)handle;
+    int fd = p->fd;
+    pid_t pid = p->pid;
+    free(p);
+    close(fd);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return 1;
+    }
+    if (WIFEXITED(status)) return (int32_t)WEXITSTATUS(status);
+    return 128;
 #endif
 }

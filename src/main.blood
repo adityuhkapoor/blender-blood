@@ -86,6 +86,14 @@ priv fn dispatch(mut args: Vec<str>) -> i32
                 blender_blood.cli.run_render_or_turntable(args, true)
             } else if cmd == "build" {
                 blender_blood.author.run_build(args)
+            } else if cmd == "shots" {
+                blender_blood.shoot.run_shots(args)
+            } else if cmd == "compare" {
+                blender_blood.shoot.run_compare(args)
+            } else if cmd == "sheet" {
+                blender_blood.shoot.run_sheet(args)
+            } else if cmd == "reel" {
+                blender_blood.shoot.run_reel(args)
             } else if cmd == "demo" {
                 blender_blood.cli.run_demo(args)
             } else {

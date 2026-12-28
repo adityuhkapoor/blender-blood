@@ -93,6 +93,10 @@ pub fn is_native_subcmd(arg: str) -> bool {
         || arg == "render"
         || arg == "turntable"
         || arg == "build"
+        || arg == "shots"
+        || arg == "compare"
+        || arg == "sheet"
+        || arg == "reel"
         || arg == "info"
         || arg == "demo"
 }
@@ -243,6 +247,13 @@ pub fn help_text() -> str {
     s.push("                          [--width W] [--height H] [--views N] [--angles 0,90,180,35] [--elevation DEG] [--bg RRGGBB]\n")
     s.push("  blender-blood build     <scene.json> <out> [options]          Author scene natively (GLB/OBJ+MTL/STL/PLY/.blend)\n")
     s.push("                          [--pose pose.json] [--bake-pose] [--format FMT] [--mtl out.mtl] [--write-textures dir] [--summary]\n")
+    s.push("  blender-blood shots     <in> <out_dir> [options]              6-face + 3/4 + close-up PNG suite (+ optional --sheet)\n")
+    s.push("                          [--preset six|full|closeups] [--width W] [--height H] [--sheet OUT.png] [--no-shadows] [--no-ssao]\n")
+    s.push("  blender-blood compare   <before.png> <after.png> <out.png>    Side-by-side comparison sheet PNG\n")
+    s.push("                          [--title T] [--left L] [--right R] [--width W] [--height H] [--gap G]\n")
+    s.push("  blender-blood sheet     <out.png> <img1.png> ... [options]    Contact-sheet grid PNG [--cols N] [--width W] [--height H] [--labels A,B,...]\n")
+    s.push("  blender-blood reel      <in> <out.mp4> [options]              Orbit turnaround video via ffmpeg (+ optional mobile-video)\n")
+    s.push("                          [--frames N] [--fps F] [--width W] [--height H] [--elevation DEG] [--mobile|--no-mobile]\n")
     s.push("  blender-blood demo      <out.glb|obj> [--shape sphere|torus|box] [--rings N] [--sectors N]\n")
     s.push("                                                                Generate a clean procedural 3D test mesh\n")
     s.push("  blender-blood info                                            Print build, CPU, and upstream Blender info\n\n")

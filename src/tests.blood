@@ -925,3 +925,66 @@ test "blend scene zup conversion and blend_audit catches bad normals winding and
     assert rep.total_blank_faces == 1u64
     assert rep.objects[0u64].blank_faces[0u64] == "+Z"
 }
+
+test "png_decode round-trips encoded RGBA8 framebuffer" {
+    let fb = blender_blood.render.Framebuffer.new(12u32, 8u32)
+    fb.clear_gradient([20u8, 40u8, 80u8], [200u8, 120u8, 60u8])
+    fb.fill_rect(2u32, 2u32, 4u32, 3u32, 255u8, 0u8, 128u8)
+    let png = blender_blood.render.encode_png(fb)
+    let dec = blender_blood.png_decode.decode_png(png.view_of())?
+    assert dec.width == 12u32 && dec.height == 8u32
+    let p = (3u64 * 12u64 + 4u64) * 4u64
+    assert dec.pixels[p] == 255u8 && dec.pixels[p + 1u64] == 0u8 && dec.pixels[p + 2u64] == 128u8 && dec.pixels[p + 3u64] == 255u8
+}
+
+test "render_scene supports textured UV quads and ortho projection" {
+    let sc = blender_blood.render.RenderScene.new()
+    sc.positions = [
+        blender_blood.math3d.Vec3.new(-1.0, -1.0, 0.0),
+        blender_blood.math3d.Vec3.new(1.0, -1.0, 0.0),
+        blender_blood.math3d.Vec3.new(1.0, 1.0, 0.0),
+        blender_blood.math3d.Vec3.new(-1.0, 1.0, 0.0),
+    ]
+    sc.indices = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    sc.corner_uvs = [
+        blender_blood.math3d.Vec2.new(0.0, 0.0),
+        blender_blood.math3d.Vec2.new(1.0, 0.0),
+        blender_blood.math3d.Vec2.new(1.0, 1.0),
+        blender_blood.math3d.Vec2.new(0.0, 0.0),
+        blender_blood.math3d.Vec2.new(1.0, 1.0),
+        blender_blood.math3d.Vec2.new(0.0, 1.0),
+    ]
+    sc.corner_normals = Vec.filled<blender_blood.math3d.Vec3>(6u64, blender_blood.math3d.Vec3.new(0.0, 0.0, 1.0))
+    sc.tri_materials = [0i32, 0i32]
+    sc.textures.push(blender_blood.png_decode.RgbaImage.solid(4u32, 4u32, 240u8, 40u8, 40u8, 255u8))
+    let mat = blender_blood.render.RenderMaterial.default_named("RedTex")
+    mat.base_color = [1.0, 1.0, 1.0, 1.0]
+    mat.roughness = 0.6
+    mat.tex_idx = 0i64
+    sc.materials.push(move mat)
+    let cam = blender_blood.render.CameraSpec.ortho_from_dir(
+        blender_blood.math3d.VEC3_ZERO,
+        blender_blood.math3d.Vec3.new(0.0, 0.0, 1.0),
+        blender_blood.math3d.VEC3_Y,
+        4.0,
+        2.5,
+    )
+    let fb = blender_blood.render.render_scene(sc, cam, 32u32, 32u32)
+    let center = (16u64 * 32u64 + 16u64) * 4u64
+    assert fb.pixels[center] > fb.pixels[center + 1u64]
+    assert fb.pixels[center] > fb.pixels[center + 2u64]
+}
+
+test "compare_pair and compose_grid produce expected sheet dimensions" {
+    let a = blender_blood.render.Framebuffer.new(40u32, 50u32)
+    a.clear_gradient([20u8, 30u8, 40u8], [20u8, 30u8, 40u8])
+    let b = blender_blood.render.Framebuffer.new(40u32, 50u32)
+    b.clear_gradient([80u8, 90u8, 100u8], [80u8, 90u8, 100u8])
+    let pair = blender_blood.shoot.compare_pair(a, b, "PAIR", "BEFORE", "AFTER", 40u32, 50u32, 6u32, 36u32)
+    assert pair.width == 86u32 && pair.height == 86u32
+    let tiles = Vec.new<blender_blood.render.Framebuffer>()
+    tiles.push(a)
+    tiles.push(b)
+    let grid = blender_blood.shoot.compose_grid(tiles, ["L", "R"], 2u32, 40u32, 50u32, 4u32, 30u32, "GRID")
+    assert grid.width == 92u32 && grid.height == 112u32
+}
