@@ -855,4 +855,15 @@ grep -q '"skipped_frames":3' "$TMP/slice2.json" || fail "film slice2 skipped_fra
 "$BIN" inspect "$TMP/fast_still.png" | grep -q '"format": "png"' || fail "fast-png still invalid"
 pass "film --start-frame, --end-frame, --resume (skipped_frames + 0-byte rerender), and --fast-png"
 
+# 22. Subcommand --help / -h returns 0 and does NOT record unknown-flag in fallback ledger
+HELP_LEDGER="$TMP/help_fallbacks.jsonl"
+rm -f "$HELP_LEDGER"
+for sub in render build pathtrace inspect audit film shots; do
+    BLENDER_BLOOD_FALLBACK_LOG="$HELP_LEDGER" "$BIN" "$sub" --help > "$TMP/help_$sub.txt" || fail "$sub --help exited non-zero"
+    grep -q "USAGE:" "$TMP/help_$sub.txt" || fail "$sub --help missing USAGE"
+done
+BLENDER_BLOOD_FALLBACK_LOG="$HELP_LEDGER" "$BIN" render -h > "$TMP/help_short.txt" || fail "render -h exited non-zero"
+[ ! -s "$HELP_LEDGER" ] || fail "subcommand --help polluted fallback ledger: $(cat "$HELP_LEDGER")"
+pass "subcommand --help/-h exits 0 without polluting fallback ledger"
+
 echo "==> ALL $PASS CLI E2E TESTS PASSED!"
