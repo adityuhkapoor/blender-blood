@@ -1,6 +1,6 @@
 # blender-blood
 
-Clean-room, hyper-optimized 3D asset pipeline and headless Blender CLI accelerator written in **Blood v0.0.24** — compiling to a single ~1.0 MB native binary with zero Python and zero heavy C++ runtime dependencies.
+Clean-room, hyper-optimized 3D asset pipeline, Metal/CPU path tracer, cinematic film engine, and headless Blender CLI accelerator written in **Blood v0.0.24** — compiling to a single ~2.5 MB native binary with zero Python and zero heavy C++ runtime dependencies.
 
 ## Features
 
@@ -19,7 +19,7 @@ Clean-room, hyper-optimized 3D asset pipeline and headless Blender CLI accelerat
   - `render` / `turntable` / `shots` / `card`: pure-Blood headless **PBR (GGX + clearcoat) + 3×3/5×5 PCF shadow map + ground contact shadow + 8-tap SSAO + dual Fresnel rim-lights + Radiance `.hdr`/procedural studio IBL (SH9 diffuse + rough specular) + ACES tonemapping** software rasterizer producing RFC 2083 PNGs, atmospheric studio hero/shop cards, transparent RGBA cutouts, multi-size batch exports, or multi-angle contact sheets in tens of milliseconds, with optional `--anim <name> --frame <f>` posed animation evaluation on `.glb`/`.gltf` and author scene `.json`.
 - **Safe Blender CLI Drop-In Compatibility:**
   - Supports `--version`, `--help`, and `-b <scene.blend>` instant SDNA inspection.
-  - Transparently performs side-effect-safe pre-run `execv` fallback to upstream Blender (`BLENDER_BLOOD_REAL_BIN` or standard install paths) whenever `-P`/`--python`/`--python-expr`/`-f`/`-a` or unsupported upstream flags are passed. Never re-runs after side effects.
+  - Automatic silent fallback to upstream Blender is **disabled** by default: unrequested `-P`/`--python`/`--python-expr`/`-f`/`-a` or unsupported upstream flags fail loudly (exit `1`), log to the fallback ledger, and direct callers to native subcommands. Opt-in pre-run `execv` handoff requires `--allow-upstream` or `BLOOD_ALLOW_UPSTREAM=1` plus a nonblank `BLOOD_FALLBACK_REASON` (never re-runs after side effects).
 
 ## Native scene authoring (`build`)
 

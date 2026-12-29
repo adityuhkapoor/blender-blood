@@ -176,7 +176,7 @@ pub fn plan_dispatch(args: Vec<str>, passthrough_env: bool) -> DispatchMode {
 }
 
 pub fn unsupported_hint() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("[blender-blood] unsupported feature/flag — autonomous PR welcome: check 'gh pr list -R adityuhkapoor/blender-blood' first, fix via branch+PR, pass tests, and atomic-install.")
+    std.sys.Stdio.eprintln("[blender-blood] unsupported feature/flag — autonomous PR welcome: check 'gh pr list -R adityuhkapoor/blender-blood' first, fix via branch+PR, pass tests, self-merge, and atomic-install.")
 }
 
 pub fn unknown_flag(flag: str) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {

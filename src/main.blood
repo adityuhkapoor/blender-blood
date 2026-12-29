@@ -46,6 +46,17 @@ priv fn elapsed_us_since(start_ns: u64) -> u64 needs { std.sys.Clock } {
     if end_ns >= start_ns { (end_ns - start_ns) / 1000u64 } else { 0u64 }
 }
 
+priv fn has_help_flag(args: [str]) -> bool {
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" { return false }
+        if a == "-h" || a == "--help" { return true }
+        i = i + 1u64
+    }
+    false
+}
+
 priv fn dispatch(mut args: Vec<str>) -> i32
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, blender_blood.sys_native.NativeSys, blender_blood.render_backend.NativeBackend }
 {
@@ -69,6 +80,9 @@ priv fn dispatch(mut args: Vec<str>) -> i32
             write_out_quiet(blender_blood.cli.help_text())
         }
         blender_blood.cli.DispatchMode.NativeInfo => {
+            if has_help_flag(args) {
+                return write_out_quiet(blender_blood.cli.help_text())
+            }
             if args.len() > 1u64 {
                 return blender_blood.cli.unknown_flag(args[1u64])
             }
@@ -78,6 +92,9 @@ priv fn dispatch(mut args: Vec<str>) -> i32
             blender_blood.cli.run_inspect_or_audit(["inspect", blend_path])
         }
         blender_blood.cli.DispatchMode.NativeSubcmd => {
+            if has_help_flag(args) {
+                return write_out_quiet(blender_blood.cli.help_text())
+            }
             let cmd = args[0u64]
             if cmd == "inspect" || cmd == "audit" {
                 blender_blood.cli.run_inspect_or_audit(args)
