@@ -1,0 +1,977 @@
+namespace blender_blood.fmt_insomniac_anim
+
+// Clean-room pure-math Insomniac `.animclip` / SRT2 / `0xE08AA35F` MotionData decoder.
+// Zero Python, zero bpy, zero Unicorn emulation.
+//
+// Verified against Marvel's Spider-Man Remastered v4.0630.0.0:
+//   - Section 0xE08AA35F (AnimClipMotionData, header 0x7C bytes):
+//       +0x00 u8  kind          (0 = packed 16B stride with exponent scale table,
+//                                1 = uncompressed 24B stride with f32x3 translation)
+//       +0x01 u8  flags
+//       +0x02 u16 count         sample count
+//       +0x04 f32x4 rot0        initial rotation quaternion (x, y, z, w)
+//       +0x24 f32x3 trans0      initial translation
+//       +0x3C u32 sample_offset relative to 0x7C (data starts at r + 0x7C + sample_offset)
+//       +0x4C f32x3 bounds_min
+//       +0x64 f32x3 bounds_max
+//   - Smallest-three quaternion (64-bit):
+//       bits 60..61 = dropped largest component index (0=x, 1=y, 2=z, 3=w)
+//       bits  0..19, 20..39, 40..59 = signed 20-bit / 524287.0 / sqrt(2)
+//   - Native exponent scale table (RVA 0x60423D0 in Spider-Man.exe v4.0630.0.0):
+//       table[k] = 2^(-k) for k in 0..16 (exact IEEE-754 float bits (127 - k) << 23).
+//   - Section 0x9DF23F77 (AnimClip header, 96 or 208 bytes):
+//       +0x00 u32 name_off (relative to string area start)
+//       +0x08 u32 flags
+//       +0x0C f32 fps
+//       +0x10 f32 duration
+//       +0x20 u16 joint_count
+//       +0x22 u16 sample_count
+//       +0x28 u32 stride
+//   - SRT2 / `*_body_corrected.luau` / `srt2_retail_*_corrected.json` parity & exporters.
+
+pub const INV_SQRT2: f64 = 0.70710678118654752440
+pub const SQRT2: f64 = 1.41421356237309504880
+pub const S20_SCALE: f64 = 524287.0
+
+// Verified exact 17-entry exponent table from Spider-Man.exe (2^(-k) for k = 0..16).
+pub fn motion_exponent_scale(idx: u8) -> f64 {
+    let k = idx.to_u32()
+    if k <= 16u32 {
+        let bits = (127u32 - k) << 23u32
+        return std.f32.from_bits(bits).to_f64()
+    }
+    0.0
+}
+
+priv fn decode_s20(raw: u64) -> f64 {
+    let x = (raw & 0xFFFFFu64).to_i64()
+    let sx = if (x >> 19i64) != 0i64 { x - 1048576i64 } else { x }
+    sx.to_f64() / S20_SCALE / SQRT2
+}
+
+// Decode Insomniac smallest-three 64-bit quaternion into normalized Quat (x, y, z, w).
+pub fn decode_smallest_three_quat(u: u64) -> blender_blood.math3d.Quat {
+    let idx = (u >> 60u64) & 3u64
+    let f0 = decode_s20(u)
+    let f1 = decode_s20(u >> 20u64)
+    let f2 = decode_s20(u >> 40u64)
+    let fs: [f64; 3] = [f0, f1, f2]
+    let sum_sq = f0 * f0 + f1 * f1 + f2 * f2
+    let rem = 1.0 - sum_sq
+    let w_largest = if rem > 0.0 { std.f64.sqrt(rem) } else { 0.0 }
+
+    let q: [f64; 4] = [0.0; 4]
+    let k: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if i == idx {
+            q[i] = w_largest
+        } else {
+            q[i] = fs[k]
+            k = k + 1u64
+        }
+        i = i + 1u64
+    }
+    blender_blood.math3d.Quat { x: q[0u64], y: q[1u64], z: q[2u64], w: q[3u64] }.normalize()
+}
+
+// Encode normalized Quat (x, y, z, w) into Insomniac smallest-three 64-bit word.
+pub fn encode_smallest_three_quat(q_in: blender_blood.math3d.Quat) -> u64 {
+    let q = q_in.normalize()
+    let c: [f64; 4] = [q.x, q.y, q.z, q.w]
+    let idx: u64 = 0u64
+    let best = std.f64.abs(c[0u64])
+    let i: u64 = 1u64
+    while i < 4u64 {
+        let av = std.f64.abs(c[i])
+        if av > best {
+            best = av
+            idx = i
+        }
+        i = i + 1u64
+    }
+    let sign = if c[idx] < 0.0 { -1.0 } else { 1.0 }
+    let u: u64 = idx << 60u64
+    let k: u64 = 0u64
+    let j: u64 = 0u64
+    while j < 4u64 {
+        if j != idx {
+            let scaled = c[j] * sign * SQRT2 * S20_SCALE
+            let rounded: i64 = if scaled >= 0.0 {
+                std.f64.floor(scaled + 0.5).to_i64()
+            } else {
+                std.f64.ceil(scaled - 0.5).to_i64()
+            }
+            let clamped: i64 = if rounded > 524287i64 {
+                524287i64
+            } else if rounded < -524288i64 {
+                -524288i64
+            } else {
+                rounded
+            }
+            let bits = clamped.to_u64() & 0xFFFFFu64
+            u = u | (bits << (20u64 * k))
+            k = k + 1u64
+        }
+        j = j + 1u64
+    }
+    u
+}
+
+pub fn quat_mul(a: blender_blood.math3d.Quat, b: blender_blood.math3d.Quat) -> blender_blood.math3d.Quat {
+    blender_blood.math3d.Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+pub fn quat_rotate_vec3(q: blender_blood.math3d.Quat, v: blender_blood.math3d.Vec3) -> blender_blood.math3d.Vec3 {
+    let qv = blender_blood.math3d.Vec3.new(q.x, q.y, q.z)
+    let t = qv.cross(v).scale(2.0)
+    v.add(t.scale(q.w)).add(qv.cross(t))
+}
+
+// Convert unit quaternion (x, y, z, w) to 3x3 row-major rotation matrix.
+pub fn quat_to_mat3_row_major(q_in: blender_blood.math3d.Quat) -> [f64; 9] {
+    let q = q_in.normalize()
+    let xx = q.x * q.x
+    let yy = q.y * q.y
+    let zz = q.z * q.z
+    let xy = q.x * q.y
+    let xz = q.x * q.z
+    let yz = q.y * q.z
+    let wx = q.w * q.x
+    let wy = q.w * q.y
+    let wz = q.w * q.z
+    [
+        1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz),       2.0 * (xz + wy),
+        2.0 * (xy + wz),       1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx),
+        2.0 * (xz - wy),       2.0 * (yz + wx),       1.0 - 2.0 * (xx + yy),
+    ]
+}
+
+// Convert 3x3 row-major rotation matrix to unit quaternion (Shepperd's method).
+pub fn mat3_row_major_to_quat(m: [f64; 9]) -> blender_blood.math3d.Quat {
+    let m00 = m[0u64]; let m01 = m[1u64]; let m02 = m[2u64]
+    let m10 = m[3u64]; let m11 = m[4u64]; let m12 = m[5u64]
+    let m20 = m[6u64]; let m21 = m[7u64]; let m22 = m[8u64]
+    let tr = m00 + m11 + m22
+    if tr > 0.0 {
+        let s = std.f64.sqrt(tr + 1.0) * 2.0
+        return blender_blood.math3d.Quat {
+            w: 0.25 * s,
+            x: (m21 - m12) / s,
+            y: (m02 - m20) / s,
+            z: (m10 - m01) / s,
+        }.normalize()
+    } else if m00 > m11 && m00 > m22 {
+        let s = std.f64.sqrt(1.0 + m00 - m11 - m22) * 2.0
+        return blender_blood.math3d.Quat {
+            w: (m21 - m12) / s,
+            x: 0.25 * s,
+            y: (m01 + m10) / s,
+            z: (m02 + m20) / s,
+        }.normalize()
+    } else if m11 > m22 {
+        let s = std.f64.sqrt(1.0 + m11 - m00 - m22) * 2.0
+        return blender_blood.math3d.Quat {
+            w: (m02 - m20) / s,
+            x: (m01 + m10) / s,
+            y: 0.25 * s,
+            z: (m12 + m21) / s,
+        }.normalize()
+    } else {
+        let s = std.f64.sqrt(1.0 + m22 - m00 - m11) * 2.0
+        return blender_blood.math3d.Quat {
+            w: (m10 - m01) / s,
+            x: (m02 + m20) / s,
+            y: (m12 + m21) / s,
+            z: 0.25 * s,
+        }.normalize()
+    }
+}
+
+@derive(Copy, Show)
+pub struct MotionSample {
+    pub rot: blender_blood.math3d.Quat,
+    pub trans: blender_blood.math3d.Vec3,
+}
+
+@derive(Show)
+pub struct MotionData {
+    pub kind: u8,
+    pub flags: u8,
+    pub sample_count: u16,
+    pub rot0: blender_blood.math3d.Quat,
+    pub trans0: blender_blood.math3d.Vec3,
+    pub bounds_min: blender_blood.math3d.Vec3,
+    pub bounds_max: blender_blood.math3d.Vec3,
+    pub xfov: f64,
+    pub has_xfov: bool,
+    pub samples: Vec<MotionSample>,
+}
+
+// Decode 0xE08AA35F AnimClipMotionData (both kind 0 stride 16 and kind 1 stride 24).
+pub fn decode_motion_data(
+    data: [u8],
+    c: blender_blood.insomniac_container.Dat1Container,
+) -> MotionData fails { std.Malformed } {
+    let range_opt = blender_blood.insomniac_container.section_range(data, c, blender_blood.insomniac_container.TAG_ANIM_MOTION)
+    if range_opt is .Some((r, sz)) {
+        if sz < 0x40u64 {
+            fail std.Malformed { at: r }
+        }
+        let kind = data[r]
+        let flags = data[r + 1u64]
+        let count = blender_blood.math3d.read_u16_le(data, r + 2u64)
+        if kind > 1u8 {
+            fail std.Malformed { at: r }
+        }
+
+        let rot0 = if sz >= 0x14u64 {
+            blender_blood.math3d.Quat {
+                x: blender_blood.math3d.read_f32_le(data, r + 4u64),
+                y: blender_blood.math3d.read_f32_le(data, r + 8u64),
+                z: blender_blood.math3d.read_f32_le(data, r + 12u64),
+                w: blender_blood.math3d.read_f32_le(data, r + 16u64),
+            }
+        } else {
+            blender_blood.math3d.QUAT_IDENTITY
+        }
+        let trans0 = if sz >= 0x30u64 {
+            blender_blood.math3d.Vec3.new(blender_blood.math3d.read_f32_le(data, r + 0x24u64), blender_blood.math3d.read_f32_le(data, r + 0x28u64), blender_blood.math3d.read_f32_le(data, r + 0x2Cu64))
+        } else {
+            blender_blood.math3d.VEC3_ZERO
+        }
+        let bmin = if sz >= 0x58u64 {
+            blender_blood.math3d.Vec3.new(blender_blood.math3d.read_f32_le(data, r + 0x4Cu64), blender_blood.math3d.read_f32_le(data, r + 0x50u64), blender_blood.math3d.read_f32_le(data, r + 0x54u64))
+        } else {
+            blender_blood.math3d.VEC3_ZERO
+        }
+        let bmax = if sz >= 0x70u64 {
+            blender_blood.math3d.Vec3.new(blender_blood.math3d.read_f32_le(data, r + 0x64u64), blender_blood.math3d.read_f32_le(data, r + 0x68u64), blender_blood.math3d.read_f32_le(data, r + 0x6Cu64))
+        } else {
+            blender_blood.math3d.VEC3_ZERO
+        }
+
+        let sample_off = blender_blood.math3d.read_u32_le(data, r + 0x3Cu64).to_u64() + 0x7Cu64
+        let stride: u64 = if kind == 0u8 { 16u64 } else { 24u64 }
+        let n = count.to_u64()
+        let samples = Vec.with_capacity<MotionSample>(n)
+        if n > 0u64 {
+            if sample_off + stride * n > sz {
+                fail std.Malformed { at: r + sample_off }
+            }
+            let i: u64 = 0u64
+            while i < n {
+                let s = r + sample_off + stride * i
+                let rq = decode_smallest_three_quat(blender_blood.math3d.read_u64_le(data, s))
+                let tp = if kind == 0u8 {
+                    let sc = motion_exponent_scale(data[s + 14u64])
+                    let tx = blender_blood.math3d.read_i16_le(data, s + 8u64).to_f64() * sc
+                    let ty = blender_blood.math3d.read_i16_le(data, s + 10u64).to_f64() * sc
+                    let tz = blender_blood.math3d.read_i16_le(data, s + 12u64).to_f64() * sc
+                    blender_blood.math3d.Vec3.new(tx, ty, tz)
+                } else {
+                    blender_blood.math3d.Vec3.new(
+                        blender_blood.math3d.read_f32_le(data, s + 8u64),
+                        blender_blood.math3d.read_f32_le(data, s + 12u64),
+                        blender_blood.math3d.read_f32_le(data, s + 16u64),
+                    )
+                }
+                samples.push(MotionSample { rot: rq, trans: tp })
+                i = i + 1u64
+            }
+        }
+
+        let xfov = 0.0
+        let has_xfov = false
+        if blender_blood.insomniac_container.section_range(data, c, blender_blood.insomniac_container.TAG_ANIM_XFOV) is .Some((xo, xs)) {
+            if xs >= 4u64 {
+                xfov = blender_blood.math3d.read_f32_le(data, xo)
+                has_xfov = true
+            }
+        }
+
+        return MotionData {
+            kind,
+            flags,
+            sample_count: count,
+            rot0,
+            trans0,
+            bounds_min: bmin,
+            bounds_max: bmax,
+            xfov,
+            has_xfov,
+            samples,
+        }
+    }
+    fail std.Malformed { at: c.base }
+}
+
+// World-space root transform (rot0 * q_f, trans0 + rot0.rotate(t_f)), native Y-up.
+pub fn evaluate_motion_root(md: MotionData, frame: u64) -> (blender_blood.math3d.Quat, blender_blood.math3d.Vec3) {
+    if md.samples.is_empty() {
+        return (md.rot0, md.trans0)
+    }
+    let idx = if frame < md.samples.len() { frame } else { md.samples.len() - 1u64 }
+    let smp = md.samples[idx]
+    (quat_mul(md.rot0, smp.rot), md.trans0.add(quat_rotate_vec3(md.rot0, smp.trans)))
+}
+
+@derive(Show)
+pub struct AnimClipHeader {
+    pub name: str,
+    pub flags: u32,
+    pub fps: f64,
+    pub duration: f64,
+    pub joint_count: u16,
+    pub sample_count: u16,
+    pub stride: u32,
+}
+
+pub fn parse_anim_clip_header(
+    data: [u8],
+    c: blender_blood.insomniac_container.Dat1Container,
+) -> AnimClipHeader fails { std.Malformed } {
+    if blender_blood.insomniac_container.section_range(data, c, blender_blood.insomniac_container.TAG_ANIM_HEADER) is .Some((off, sz)) {
+        if sz != 96u64 && sz != 208u64 {
+            fail std.Malformed { at: off }
+        }
+        let name_off = blender_blood.math3d.read_u32_le(data, off)
+        let name = blender_blood.insomniac_container.read_cstr_in_string_area(data, c, name_off)
+        return AnimClipHeader {
+            name,
+            flags: blender_blood.math3d.read_u32_le(data, off + 8u64),
+            fps: blender_blood.math3d.read_f32_le(data, off + 12u64),
+            duration: blender_blood.math3d.read_f32_le(data, off + 16u64),
+            joint_count: blender_blood.math3d.read_u16_le(data, off + 32u64),
+            sample_count: blender_blood.math3d.read_u16_le(data, off + 34u64),
+            stride: blender_blood.math3d.read_u32_le(data, off + 40u64),
+        }
+    }
+    fail std.Malformed { at: c.base }
+}
+
+// Parse joint hashes from "Anim Clip Joint Hashes" section.
+pub fn parse_anim_joint_hashes(data: [u8], c: blender_blood.insomniac_container.Dat1Container) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let tag = blender_blood.insomniac_container.insomniac_tag("Anim Clip Joint Hashes")
+    if blender_blood.insomniac_container.section_range(data, c, tag) is .Some((off, sz)) {
+        let n = sz / 4u64
+        let i: u64 = 0u64
+        while i < n {
+            out.push(blender_blood.math3d.read_u32_le(data, off + i * 4u64))
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+// =============================================================================
+// SRT2 / Corrected Iron Spider Export Structures & Parsers
+// =============================================================================
+
+@derive(Show)
+pub struct Srt2Frame {
+    pub rots: Vec<blender_blood.math3d.Quat>,
+    pub root_trans: blender_blood.math3d.Vec3,
+}
+
+@derive(Show)
+pub struct Srt2Clip {
+    pub fps: f64,
+    pub joints: Vec<str>,
+    pub frames: Vec<Srt2Frame>,
+}
+
+@derive(Show)
+pub struct Srt2DirectPose {
+    pub trans: blender_blood.math3d.Vec3,
+    pub mat3: [f64; 9],
+}
+
+@derive(Show)
+pub struct Srt2DirectFrame {
+    pub poses: Vec<Srt2DirectPose>,
+}
+
+@derive(Show)
+pub struct Srt2DirectClip {
+    pub fps: f64,
+    pub joint_order: Vec<str>,
+    pub frames: Vec<Srt2DirectFrame>,
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_num_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 43u8 || b == 46u8 || b == 101u8 || b == 69u8
+}
+
+priv fn parse_num_at(bytes: [u8], pos: u64) -> Option<(f64, u64)> {
+    let i = pos
+    while i < bytes.len() && is_ws(bytes[i]) {
+        i = i + 1u64
+    }
+    let start = i
+    while i < bytes.len() && is_num_char(bytes[i]) {
+        i = i + 1u64
+    }
+    if i == start {
+        return Option.None
+    }
+    let s = blender_blood.insomniac_container.slice_to_str(bytes, start, i)
+    let v = try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => return Option.None
+    }
+    Option.Some((v, i))
+}
+
+priv fn find_subseq(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.is_empty() || from + needle.len() > hay.len() {
+        return Option.None
+    }
+    let limit = hay.len() - needle.len()
+    let i = from
+    while i <= limit {
+        let ok = true
+        let j: u64 = 0u64
+        while j < needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok {
+            return Option.Some(i)
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+priv fn parse_quoted_list(bytes: [u8], start: u64, end_char: u8) -> (Vec<str>, u64) {
+    let out = Vec.new<str>()
+    let i = start
+    while i < bytes.len() && bytes[i] != end_char {
+        if bytes[i] == 34u8 {
+            let s0 = i + 1u64
+            let j = s0
+            while j < bytes.len() && bytes[j] != 34u8 {
+                j = j + 1u64
+            }
+            let name = blender_blood.insomniac_container.slice_to_str(bytes, s0, j)
+            out.push(name)
+            i = j + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    (out, i)
+}
+
+// Parse verified Iron Spider `*_body_corrected.luau` format:
+//   fps=30.0, n=81,
+//   joints={"Root","Waist",...},
+//   poses={ { qx,qy,qz,qw, ..., tx,ty,tz }, ... }
+pub fn parse_body_corrected_luau(data: [u8]) -> Srt2Clip fails { std.Malformed } {
+    let fps = 30.0
+    if find_subseq(data, std.bytes.of_str("fps=").view_of(), 0u64) is .Some(p) {
+        if parse_num_at(data, p + 4u64) is .Some((v, _)) {
+            fps = v
+        }
+    }
+    let joints = Vec.new<str>()
+    if find_subseq(data, std.bytes.of_str("joints={").view_of(), 0u64) is .Some(jp) {
+        let (jl, _) = parse_quoted_list(data, jp + 8u64, 125u8)
+        joints = jl
+    }
+    let jcount = joints.len()
+    if jcount == 0u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let poses_pos = match find_subseq(data, std.bytes.of_str("poses={").view_of(), 0u64) {
+        Option.Some(pp) => pp + 7u64,
+        Option.None => fail std.Malformed { at: 0u64 },
+    }
+    let frames = Vec.new<Srt2Frame>()
+    let expected_nums = jcount * 4u64 + 3u64
+    let i = poses_pos
+    while i < data.len() {
+        let b = data[i]
+        if b == 125u8 {
+            break
+        }
+        if b == 123u8 {
+            let nums = Vec.with_capacity<f64>(expected_nums)
+            let p = i + 1u64
+            while p < data.len() && data[p] != 125u8 {
+                if parse_num_at(data, p) is .Some((v, next_p)) {
+                    nums.push(v)
+                    p = next_p
+                } else {
+                    p = p + 1u64
+                }
+            }
+            if nums.len() >= expected_nums {
+                let rots = Vec.with_capacity<blender_blood.math3d.Quat>(jcount)
+                let j: u64 = 0u64
+                while j < jcount {
+                    let o = j * 4u64
+                    rots.push(blender_blood.math3d.Quat {
+                        x: nums[o],
+                        y: nums[o + 1u64],
+                        z: nums[o + 2u64],
+                        w: nums[o + 3u64],
+                    })
+                    j = j + 1u64
+                }
+                let to = jcount * 4u64
+                let rtrans = blender_blood.math3d.Vec3.new(nums[to], nums[to + 1u64], nums[to + 2u64])
+                frames.push(Srt2Frame { rots, root_trans: rtrans })
+            }
+            i = p + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    Srt2Clip { fps, joints, frames }
+}
+
+// Parse verified Iron Spider `srt2_retail_*_corrected.json` `modes.direct` array.
+pub fn parse_srt2_corrected_json(data: [u8]) -> Srt2DirectClip fails { std.Malformed } {
+    let fps = 30.0
+    if find_subseq(data, std.bytes.of_str("\"fps\":").view_of(), 0u64) is .Some(p) {
+        if parse_num_at(data, p + 6u64) is .Some((v, _)) {
+            fps = v
+        }
+    }
+    let joint_order = Vec.new<str>()
+    if find_subseq(data, std.bytes.of_str("\"joint_order\":[").view_of(), 0u64) is .Some(jp) {
+        let (jl, _) = parse_quoted_list(data, jp + 15u64, 93u8)
+        joint_order = jl
+    }
+    if joint_order.is_empty() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let dpos = match find_subseq(data, std.bytes.of_str("\"direct\":[").view_of(), 0u64) {
+        Option.Some(dp) => dp + 10u64,
+        Option.None => fail std.Malformed { at: 0u64 },
+    }
+    let frames = Vec.new<Srt2DirectFrame>()
+    let p = dpos
+    while p < data.len() {
+        while p < data.len() && is_ws(data[p]) {
+            p = p + 1u64
+        }
+        if p >= data.len() || data[p] == 93u8 {
+            break
+        }
+        if data[p] == 123u8 {
+            let poses = Vec.with_capacity<Srt2DirectPose>(joint_order.len())
+            let ji: u64 = 0u64
+            let fstart = p + 1u64
+            let fend = fstart
+            while fend < data.len() && data[fend] != 125u8 {
+                fend = fend + 1u64
+            }
+            let frame_slice = data[fstart..fend]
+            while ji < joint_order.len() {
+                let key = "\"${joint_order[ji]}\":["
+                let key_b = std.bytes.of_str(key)
+                if find_subseq(frame_slice, key_b.view_of(), 0u64) is .Some(kp) {
+                    let qp = kp + key.len()
+                    let vals: [f64; 12] = [0.0; 12]
+                    let k: u64 = 0u64
+                    while k < 12u64 {
+                        if parse_num_at(frame_slice, qp) is .Some((v, np)) {
+                            vals[k] = v
+                            qp = np
+                            while qp < frame_slice.len() && (is_ws(frame_slice[qp]) || frame_slice[qp] == 44u8) {
+                                qp = qp + 1u64
+                            }
+                        } else {
+                            break
+                        }
+                        k = k + 1u64
+                    }
+                    poses.push(Srt2DirectPose {
+                        trans: blender_blood.math3d.Vec3.new(vals[0u64], vals[1u64], vals[2u64]),
+                        mat3: [
+                            vals[3u64], vals[4u64], vals[5u64],
+                            vals[6u64], vals[7u64], vals[8u64],
+                            vals[9u64], vals[10u64], vals[11u64],
+                        ],
+                    })
+                }
+                ji = ji + 1u64
+            }
+            frames.push(Srt2DirectFrame { poses })
+            p = fend + 1u64
+        } else {
+            p = p + 1u64
+        }
+    }
+    Srt2DirectClip { fps, joint_order, frames }
+}
+
+// Compute exact max element-wise parity error comparing `*_body_corrected.luau`
+// quaternions + root translation against `srt2_retail_*_corrected.json` `modes.direct`.
+pub fn compare_luau_to_srt2_direct(luau: Srt2Clip, direct: Srt2DirectClip) -> f64 {
+    let max_err = 0.0
+    let nf = if luau.frames.len() < direct.frames.len() { luau.frames.len() } else { direct.frames.len() }
+    let fi: u64 = 0u64
+    while fi < nf {
+        let lf = luau.frames[fi]
+        let df = direct.frames[fi]
+        let nj = if lf.rots.len() < df.poses.len() { lf.rots.len() } else { df.poses.len() }
+        if nj > 0u64 {
+            let rt = df.poses[0u64].trans
+            let ex = std.f64.abs(lf.root_trans.x - rt.x)
+            let ey = std.f64.abs(lf.root_trans.y - rt.y)
+            let ez = std.f64.abs(lf.root_trans.z - rt.z)
+            if ex > max_err { max_err = ex }
+            if ey > max_err { max_err = ey }
+            if ez > max_err { max_err = ez }
+        }
+        let ji: u64 = 0u64
+        while ji < nj {
+            let mat = quat_to_mat3_row_major(lf.rots[ji])
+            let dm = df.poses[ji].mat3
+            let k: u64 = 0u64
+            while k < 9u64 {
+                let err = std.f64.abs(mat[k] - dm[k])
+                if err > max_err {
+                    max_err = err
+                }
+                k = k + 1u64
+            }
+            ji = ji + 1u64
+        }
+        fi = fi + 1u64
+    }
+    max_err
+}
+
+// Convert Srt2Clip directly into blender-blood's GlbAnimClip for glTF 2.0 / GLB export.
+pub fn srt2_to_glb_anim_clip(name: str, clip: Srt2Clip) -> blender_blood.fmt_gltf.GlbAnimClip {
+    let nf = clip.frames.len()
+    let dt = if clip.fps > 0.0 { 1.0 / clip.fps } else { 1.0 / 30.0 }
+    let times = Vec.with_capacity<f64>(nf)
+    let fi: u64 = 0u64
+    while fi < nf {
+        times.push(fi.to_f64() * dt)
+        fi = fi + 1u64
+    }
+
+    let channels = Vec.new<blender_blood.fmt_gltf.GlbAnimChannel>()
+    if nf > 0u64 {
+        // Root translation channel (joint 0)
+        let tvals = Vec.with_capacity<f64>(nf * 3u64)
+        let fti: u64 = 0u64
+        while fti < nf {
+            let p = clip.frames[fti].root_trans
+            tvals.push(p.x)
+            tvals.push(p.y)
+            tvals.push(p.z)
+            fti = fti + 1u64
+        }
+        let times_t = Vec.with_capacity<f64>(nf)
+        let ti: u64 = 0u64
+        while ti < nf { times_t.push(times[ti]); ti = ti + 1u64 }
+        channels.push(blender_blood.fmt_gltf.GlbAnimChannel {
+            joint_index: 0u64,
+            path: "translation",
+            times: times_t,
+            values: tvals,
+        })
+
+        // Per-joint rotation channels (xyzw)
+        let nj = clip.joints.len()
+        let ji: u64 = 0u64
+        while ji < nj {
+            let rvals = Vec.with_capacity<f64>(nf * 4u64)
+            let fri: u64 = 0u64
+            while fri < nf {
+                let q = clip.frames[fri].rots[ji].normalize()
+                rvals.push(q.x)
+                rvals.push(q.y)
+                rvals.push(q.z)
+                rvals.push(q.w)
+                fri = fri + 1u64
+            }
+            let times_r = Vec.with_capacity<f64>(nf)
+            let tri: u64 = 0u64
+            while tri < nf { times_r.push(times[tri]); tri = tri + 1u64 }
+            channels.push(blender_blood.fmt_gltf.GlbAnimChannel {
+                joint_index: ji,
+                path: "rotation",
+                times: times_r,
+                values: rvals,
+            })
+            ji = ji + 1u64
+        }
+    }
+
+    blender_blood.fmt_gltf.GlbAnimClip { name: name.clone(), channels }
+}
+
+// Convert MotionData (0xE08AA35F root track) directly into GlbAnimClip.
+pub fn motion_to_glb_anim_clip(
+    name: str,
+    md: MotionData,
+    fps: f64,
+    joint_index: u64,
+) -> blender_blood.fmt_gltf.GlbAnimClip {
+    let nf = if md.samples.is_empty() { 1u64 } else { md.samples.len() }
+    let dt = if fps > 0.0 { 1.0 / fps } else { 1.0 / 30.0 }
+    let times_t = Vec.with_capacity<f64>(nf)
+    let times_r = Vec.with_capacity<f64>(nf)
+    let tvals = Vec.with_capacity<f64>(nf * 3u64)
+    let rvals = Vec.with_capacity<f64>(nf * 4u64)
+    let fi: u64 = 0u64
+    while fi < nf {
+        let t = fi.to_f64() * dt
+        let (q, p) = evaluate_motion_root(md, fi)
+        let qn = q.normalize()
+        times_t.push(t)
+        times_r.push(t)
+        tvals.push(p.x); tvals.push(p.y); tvals.push(p.z)
+        rvals.push(qn.x); rvals.push(qn.y); rvals.push(qn.z); rvals.push(qn.w)
+        fi = fi + 1u64
+    }
+    blender_blood.fmt_gltf.GlbAnimClip {
+        name: name.clone(),
+        channels: [
+            blender_blood.fmt_gltf.GlbAnimChannel { joint_index, path: "translation", times: times_t, values: tvals },
+            blender_blood.fmt_gltf.GlbAnimChannel { joint_index, path: "rotation", times: times_r, values: rvals },
+        ],
+    }
+}
+
+priv fn push_f64_precise(mut out: std.bytes.Bytes, v: f64) {
+    blender_blood.math3d.push_f64_fixed(mut out, v, 9u64)
+}
+
+// Emit `native_<id>.json` format (bones, fps, frames, motion track).
+pub fn encode_native_json(
+    clip_id: str,
+    srt_opt: Option<Srt2Clip>,
+    motion_opt: Option<MotionData>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\"id\":\""); out.push_str(clip_id); out.push_str("\"")
+
+    let fps = 30.0
+    if srt_opt is .Some(srt) {
+        fps = srt.fps
+        out.push_str(",\"fps\":"); push_f64_precise(mut out, fps)
+        out.push_str(",\"frameCount\":"); out.push_u64(srt.frames.len())
+        out.push_str(",\"joints\":[")
+        let ji: u64 = 0u64
+        while ji < srt.joints.len() {
+            if ji > 0u64 { out.push_byte(44u8) }
+            out.push_byte(34u8); out.push_str(srt.joints[ji]); out.push_byte(34u8)
+            ji = ji + 1u64
+        }
+        out.push_str("],\"frames\":[")
+        let fi: u64 = 0u64
+        while fi < srt.frames.len() {
+            if fi > 0u64 { out.push_byte(44u8) }
+            let fr = srt.frames[fi]
+            out.push_str("{\"root\":[")
+            push_f64_precise(mut out, fr.root_trans.x); out.push_byte(44u8)
+            push_f64_precise(mut out, fr.root_trans.y); out.push_byte(44u8)
+            push_f64_precise(mut out, fr.root_trans.z)
+            out.push_str("],\"rotations\":[")
+            let ri: u64 = 0u64
+            while ri < fr.rots.len() {
+                if ri > 0u64 { out.push_byte(44u8) }
+                let q = fr.rots[ri]
+                out.push_byte(91u8)
+                push_f64_precise(mut out, q.x); out.push_byte(44u8)
+                push_f64_precise(mut out, q.y); out.push_byte(44u8)
+                push_f64_precise(mut out, q.z); out.push_byte(44u8)
+                push_f64_precise(mut out, q.w)
+                out.push_byte(93u8)
+                ri = ri + 1u64
+            }
+            out.push_str("]}")
+            fi = fi + 1u64
+        }
+        out.push_byte(93u8)
+    } else {
+        out.push_str(",\"fps\":"); push_f64_precise(mut out, fps)
+    }
+
+    if motion_opt is .Some(md) {
+        out.push_str(",\"motion\":{\"kind\":"); out.push_u64(md.kind.to_u64())
+        out.push_str(",\"flags\":"); out.push_u64(md.flags.to_u64())
+        out.push_str(",\"sampleCount\":"); out.push_u64(md.samples.len())
+        out.push_str(",\"samples\":[")
+        let mi: u64 = 0u64
+        while mi < md.samples.len() {
+            if mi > 0u64 { out.push_byte(44u8) }
+            let smp = md.samples[mi]
+            out.push_str("{\"rotation\":[")
+            push_f64_precise(mut out, smp.rot.x); out.push_byte(44u8)
+            push_f64_precise(mut out, smp.rot.y); out.push_byte(44u8)
+            push_f64_precise(mut out, smp.rot.z); out.push_byte(44u8)
+            push_f64_precise(mut out, smp.rot.w)
+            out.push_str("],\"translation\":[")
+            push_f64_precise(mut out, smp.trans.x); out.push_byte(44u8)
+            push_f64_precise(mut out, smp.trans.y); out.push_byte(44u8)
+            push_f64_precise(mut out, smp.trans.z)
+            out.push_str("]}")
+            mi = mi + 1u64
+        }
+        out.push_str("]}")
+    }
+
+    out.push_byte(125u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+// Parse an `.animclip` DAT1 file (header + optional 0xE08AA35F motion track) into MotionData.
+pub fn parse_animclip_motion_bytes(data: [u8]) -> MotionData fails { std.Malformed } {
+    let c = blender_blood.insomniac_container.parse_dat1_wrapped(data)?
+    decode_motion_data(data, c)?
+}
+
+// CLI subcommand: blender-blood insomniac-inspect <model|animclip|toc>
+pub fn run_insomniac_inspect(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: blender-blood insomniac-inspect <file.model|file.animclip|toc>")
+        return 2i32
+    }
+    let path = args[1u64]
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("insomniac-inspect: failed to read $path")
+            return 1i32
+        }
+    }
+    let data = raw.view_of()
+    let low = blender_blood.cli.to_ascii_lower(path)
+    if low.ends_with(".model") {
+        let info_opt: Option<blender_blood.fmt_insomniac_model.InsomniacModelInfo> = try {
+            Option.Some(blender_blood.fmt_insomniac_model.parse_model_info(data)?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        if info_opt is .Some(info) {
+            let js = blender_blood.fmt_insomniac_model.model_info_to_json(info)
+            let ok = try { std.sys.Stdio.write_out("$js\n")?; true } catch { _ => false }
+            return if ok { 0i32 } else { 1i32 }
+        }
+        std.sys.Stdio.eprintln("insomniac-inspect: malformed Insomniac .model")
+        return 1i32
+    }
+    if low.ends_with(".animclip") {
+        let md_opt: Option<MotionData> = try {
+            Option.Some(parse_animclip_motion_bytes(data)?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        if md_opt is .Some(md) {
+            let js = encode_native_json(path, Option.None, Option.Some(md))
+            let ok = try { std.sys.Stdio.write_out("$js\n")?; true } catch { _ => false }
+            return if ok { 0i32 } else { 1i32 }
+        }
+        std.sys.Stdio.eprintln("insomniac-inspect: malformed .animclip / missing 0xE08AA35F")
+        return 1i32
+    }
+    // Try TOC first, then generic DAT1 container section dump
+    let toc_err_at: u64 = 0u64
+    let toc_failed = false
+    let toc_opt: Option<blender_blood.insomniac_container.TocIndex> = try {
+        Option.Some(blender_blood.insomniac_container.parse_toc_bytes(data)?)
+    } catch {
+        std.Malformed { at } => { toc_err_at = at; toc_failed = true; Option.None }
+    }
+    if toc_opt is .Some(toc) {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"format\":\"insomniac-toc\",\"remastered\":")
+        out.push_str(if toc.is_remastered { "true" } else { "false" })
+        out.push_str(",\"assets\":"); out.push_u64(toc.asset_ids.len())
+        out.push_str(",\"spans\":"); out.push_u64(toc.spans.len())
+        out.push_str(",\"archives\":"); out.push_u64(toc.archives.len())
+        out.push_str("}\n")
+        let s = try { out.to_str()? } catch { _ => "{}\n" }
+        let ok = try { std.sys.Stdio.write_out(s)?; true } catch { _ => false }
+        return if ok { 0i32 } else { 1i32 }
+    }
+    let c_opt: Option<blender_blood.insomniac_container.Dat1Container> = try {
+        Option.Some(blender_blood.insomniac_container.parse_dat1_wrapped(data)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    if c_opt is .Some(c) {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"format\":\"insomniac-dat1\",\"sections\":")
+        out.push_u64(c.sections.len())
+        out.push_str(",\"asset_type\":"); out.push_u64(c.asset_type.to_u64())
+        out.push_str("}\n")
+        let s = try { out.to_str()? } catch { _ => "{}\n" }
+        let ok = try { std.sys.Stdio.write_out(s)?; true } catch { _ => false }
+        return if ok { 0i32 } else { 1i32 }
+    }
+    if toc_failed {
+        std.sys.Stdio.eprintln("insomniac-inspect: TOC parse failed at offset $toc_err_at")
+    }
+    std.sys.Stdio.eprintln("insomniac-inspect: unrecognized Insomniac container")
+    1i32
+}
+
+// CLI subcommand: blender-blood insomniac-verify <body_corrected.luau> <srt2_corrected.json> [--out native.json]
+pub fn run_insomniac_verify(args: Vec<str>) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3u64 {
+        std.sys.Stdio.eprintln("usage: blender-blood insomniac-verify <body_corrected.luau> <srt2_corrected.json> [--out native.json]")
+        return 2i32
+    }
+    let luau_path = args[1u64]
+    let json_path = args[2u64]
+    let out_path = ""
+    let i: u64 = 3u64
+    while i < args.len() {
+        if args[i] == "--out" && i + 1u64 < args.len() {
+            out_path = args[i + 1u64].clone()
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    let lraw = try { std.sys.Fs.read(luau_path)? } catch { _ => { std.sys.Stdio.eprintln("failed to read $luau_path"); return 1i32 } }
+    let jraw = try { std.sys.Fs.read(json_path)? } catch { _ => { std.sys.Stdio.eprintln("failed to read $json_path"); return 1i32 } }
+    let lclip = try { parse_body_corrected_luau(lraw.view_of())? } catch { _ => { std.sys.Stdio.eprintln("failed to parse $luau_path"); return 1i32 } }
+    let dclip = try { parse_srt2_corrected_json(jraw.view_of())? } catch { _ => { std.sys.Stdio.eprintln("failed to parse $json_path"); return 1i32 } }
+    let frame_cnt = lclip.frames.len()
+    let joint_cnt = lclip.joints.len()
+    let max_err = compare_luau_to_srt2_direct(lclip, dclip)
+
+    if !out_path.is_empty() {
+        let nj = encode_native_json(luau_path, Option.Some(lclip), Option.None)
+        let nj_b = std.bytes.of_str(nj)
+        let _ = try { std.sys.Fs.write(out_path, nj_b)?; true } catch { _ => false }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"frames\":"); out.push_u64(frame_cnt)
+    out.push_str(",\"joints\":"); out.push_u64(joint_cnt)
+    out.push_str(",\"max_err\":"); blender_blood.math3d.push_f64_fixed(mut out, max_err, 12u64)
+    out.push_str(",\"pass\":"); out.push_str(if max_err < 5.0e-8 { "true" } else { "false" })
+    out.push_str("}\n")
+    let s = try { out.to_str()? } catch { _ => "{}\n" }
+    let _ = try { std.sys.Stdio.write_out(s)?; true } catch { _ => false }
+    if max_err < 5.0e-8 { 0i32 } else { 1i32 }
+}

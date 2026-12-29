@@ -12,6 +12,7 @@ pub enum AssetFormat {
     Ply,
     Fbx,
     Blend,
+    InsomniacModel,
     Unknown,
 }
 
@@ -50,6 +51,7 @@ pub fn detect_format_by_path(path: str) -> AssetFormat {
     if low.ends_with(".ply") { return AssetFormat.Ply }
     if low.ends_with(".fbx") { return AssetFormat.Fbx }
     if low.ends_with(".blend") || low.ends_with(".blend1") { return AssetFormat.Blend }
+    if low.ends_with(".model") { return AssetFormat.InsomniacModel }
     AssetFormat.Unknown
 }
 
@@ -77,6 +79,10 @@ pub fn detect_format_by_magic(data: [u8]) -> AssetFormat {
         // FBX "Kayd"
         if b0 == 75u8 && b1 == 97u8 && b2 == 121u8 && b3 == 100u8 {
             return AssetFormat.Fbx
+        }
+        // Insomniac DAT1 "1TAD" (bare or 36-byte wrapped)
+        if blender_blood.insomniac_container.is_insomniac_container(data) {
+            return AssetFormat.InsomniacModel
         }
     }
     AssetFormat.Unknown
@@ -109,6 +115,8 @@ pub fn is_native_subcmd(arg: str) -> bool {
         || arg == "demo"
         || arg == "fallback-stats"
         || arg == "gaps"
+        || arg == "insomniac-inspect"
+        || arg == "insomniac-verify"
 }
 
 // Pure, side-effect-free pre-run dispatch planner.
@@ -218,6 +226,7 @@ pub fn load_mesh_and_exts(
             }
             (bm, exts)
         },
+        AssetFormat.InsomniacModel => (blender_blood.fmt_insomniac_model.parse_model_bytes(raw.view_of())?, Vec.new<blender_blood.fmt_gltf.GlbMaterialExt>()),
         _ => {
             unsupported_hint()
             fail std.Malformed { at: 0u64 }
@@ -413,6 +422,9 @@ pub fn help_text() -> str {
     s.push("  blender-blood demo      <out.glb|obj> [--shape sphere|torus|box] [--rings N] [--sectors N]\n")
     s.push("                                                                Generate a clean procedural 3D test mesh\n")
     s.push("  blender-blood fallback-stats [--json] [--clear]               Summarize recorded unsupported flags/gaps/bypasses (alias: gaps)\n")
+    s.push("  blender-blood insomniac-inspect <file.model|.animclip|toc>    Inspect Insomniac DAT1 container/model/animclip/TOC (JSON)\n")
+    s.push("  blender-blood insomniac-verify <body.luau> <srt2.json> [--out native.json]\n")
+    s.push("                                                                Verify SRT2 parity (< 5e-8 max error) and emit native JSON\n")
     s.push("  blender-blood info                                            Print build, CPU, and upstream Blender info\n\n")
     s.push("BLENDER CLI COMPATIBILITY:\n")
     s.push("  blender-blood -b <scene.blend>                                Instant sub-10ms .blend SDNA inspection\n")

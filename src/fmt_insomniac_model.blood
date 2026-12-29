@@ -1,0 +1,607 @@
+namespace blender_blood.fmt_insomniac_model
+
+// Clean-room Insomniac Games / Luna Engine `.model` binary decoder.
+//
+// Verified section layouts (MSM1 Remastered A3B37BB30E0AB835 & B0B55668D15D5BE4):
+//   0x283D0383  Model Built (120 B):
+//     +0x00 f32x3 center, +0x0C f32 radius, +0x10 f32x3 extent,
+//     +0x1C f32x3 offset, +0x28 u32 flags, +0x2C f32 vertex_scale (1/4096)
+//   0x06EB7EFC  Model Look (32 B / look):
+//     6 LODs * (u16 subset_start, u16 subset_count) + 8 B pad
+//   0x78D9CBDE  Model Subset (64 B / subset):
+//     +0x14 u32 vert_offset, +0x18 u32 idx_offset, +0x1C u32 idx_count,
+//     +0x20 u32 vert_count, +0x24 u16 flags, +0x26 u16 material_idx,
+//     +0x28 u16 skin_batch_start, +0x2A u16 skin_batch_count,
+//     +0x30 f32 uv_scale_u, +0x34 f32 uv_scale_v
+//   0x15DF9D3B  Model Joint (16 B / joint):
+//     +0x00 i16 parent, +0x02 i16 index, +0x04 u32 flags,
+//     +0x08 u32 name_hash, +0x0C u32 name_str_off (DAT1-relative)
+//   0xDCC88A19  Model Joint Transform (112 B / joint):
+//     First joint_count * 48 B: bind pose { f32x3 scale, pad, f32x4 rot_xyzw, f32x3 pos, pad }
+//     Next  joint_count * 64 B: 4x4 f32 inverse bind matrices
+//   0x3250BB80  Model Material (16 B / material):
+//     +0x00 u32 path_str_off, +0x08 u32 name_str_off
+//   0x0859863D  Model Index (2 B / index):
+//     Rolling u16 accumulator with signed i16 deltas modulo 65536
+//   0xC61B1FF5  Model Skin Batch (16 B / batch):
+//     +0x00 u32 data_offset, +0x0C u16 vert_count, +0x0E u16 vert_start
+//   0xA98BE69B  Model Std Vert (16 B / vertex):
+//     Uncompressed layout supported directly when positions fit Model Built bounds;
+//     retail MSM1 I20 bit-packed vertex records are reported honestly with a warning
+//     until the exact per-subset bit-stream codec is verified.
+
+@derive(Copy, Show)
+pub struct ModelBuilt {
+    pub center: blender_blood.math3d.Vec3,
+    pub radius: f64,
+    pub extent: blender_blood.math3d.Vec3,
+    pub offset: blender_blood.math3d.Vec3,
+    pub flags: u32,
+    pub scale: f64,
+}
+
+@derive(Copy, Show)
+pub struct LookLodRange {
+    pub subset_start: u16,
+    pub subset_count: u16,
+}
+
+@derive(Show)
+pub struct ModelLook {
+    pub lods: Vec<LookLodRange>,
+}
+
+@derive(Copy, Show)
+pub struct ModelSubset {
+    pub vert_offset: u32,
+    pub idx_offset: u32,
+    pub idx_count: u32,
+    pub vert_count: u32,
+    pub flags: u16,
+    pub material_idx: u16,
+    pub skin_batch_start: u16,
+    pub skin_batch_count: u16,
+    pub uv_scale_u: f64,
+    pub uv_scale_v: f64,
+}
+
+@derive(Show)
+pub struct ModelJoint {
+    pub index: i64,
+    pub parent: i64,
+    pub name_hash: u32,
+    pub name: str,
+    pub bind_scale: blender_blood.math3d.Vec3,
+    pub bind_rot: blender_blood.math3d.Quat,
+    pub bind_pos: blender_blood.math3d.Vec3,
+    pub inv_bind: blender_blood.math3d.Mat4,
+    pub has_inv_bind: bool,
+}
+
+@derive(Show)
+pub struct ModelMaterialSlot {
+    pub path: str,
+    pub name: str,
+}
+
+@derive(Copy, Show)
+pub struct ModelSkinBatch {
+    pub data_offset: u32,
+    pub vert_count: u16,
+    pub vert_start: u16,
+}
+
+@derive(Show)
+pub struct InsomniacModelInfo {
+    pub built: ModelBuilt,
+    pub has_built: bool,
+    pub looks: Vec<ModelLook>,
+    pub subsets: Vec<ModelSubset>,
+    pub joints: Vec<ModelJoint>,
+    pub materials: Vec<ModelMaterialSlot>,
+    pub skin_batches: Vec<ModelSkinBatch>,
+    pub has_std_verts: bool,
+    pub has_indices: bool,
+    pub has_skin_data: bool,
+    pub std_vert_bytes: u64,
+    pub index_bytes: u64,
+    pub skin_data_bytes: u64,
+}
+
+pub fn parse_model_built(data: [u8], c: blender_blood.insomniac_container.Dat1Container) -> ModelBuilt fails { std.Malformed } {
+    if blender_blood.insomniac_container.section_range(data, c, blender_blood.insomniac_container.TAG_MODEL_BUILT) is .Some((off, sz)) {
+        if sz < 0x30u64 {
+            fail std.Malformed { at: off }
+        }
+        return ModelBuilt {
+            center: blender_blood.math3d.Vec3.new(blender_blood.math3d.read_f32_le(data, off), blender_blood.math3d.read_f32_le(data, off + 4u64), blender_blood.math3d.read_f32_le(data, off + 8u64)),
+            radius: blender_blood.math3d.read_f32_le(data, off + 0x0Cu64),
+            extent: blender_blood.math3d.Vec3.new(blender_blood.math3d.read_f32_le(data, off + 0x10u64), blender_blood.math3d.read_f32_le(data, off + 0x14u64), blender_blood.math3d.read_f32_le(data, off + 0x18u64)),
+            offset: blender_blood.math3d.Vec3.new(blender_blood.math3d.read_f32_le(data, off + 0x1Cu64), blender_blood.math3d.read_f32_le(data, off + 0x20u64), blender_blood.math3d.read_f32_le(data, off + 0x24u64)),
+            flags: blender_blood.math3d.read_u32_le(data, off + 0x28u64),
+            scale: blender_blood.math3d.read_f32_le(data, off + 0x2Cu64),
+        }
+    }
+    fail std.Malformed { at: c.base }
+}
+
+pub fn parse_look_subsets(data: [u8], c: blender_blood.insomniac_container.Dat1Container) -> Vec<ModelLook> {
+    let out = Vec.new<ModelLook>()
+    if blender_blood.insomniac_container.section_range(data, c, blender_blood.insomniac_container.TAG_MODEL_LOOK) is .Some((off, sz)) {
+        let look_count = sz / 32u64
+        let li: u64 = 0u64
+        while li < look_count {
+            let base = off + li * 32u64
+            let lods = Vec.with_capacity<LookLodRange>(6u64)
+            let lod: u64 = 0u64
+            while lod < 6u64 {
+                let at = base + lod * 4u64
+                lods.push(LookLodRange {
+                    subset_start: blender_blood.math3d.read_u16_le(data, at),
+                    subset_count: blender_blood.math3d.read_u16_le(data, at + 2u64),
+                })
+                lod = lod + 1u64
+            }
+            out.push(ModelLook { lods })
+            li = li + 1u64
+        }
+    }
+    out
+}
+
+pub fn select_look_lod_subsets(looks: Vec<ModelLook>, look_idx: u64, lod_idx: u64) -> Option<LookLodRange> {
+    if look_idx >= looks.len() {
+        return Option.None
+    }
+    let look = looks[look_idx]
+    if lod_idx >= look.lods.len() {
+        return Option.None
+    }
+    Option.Some(look.lods[lod_idx])
+}
+
+pub fn parse_model_subsets(data: [u8], c: blender_blood.insomniac_container.Dat1Container) -> Vec<ModelSubset> {
+    let out = Vec.new<ModelSubset>()
+    if blender_blood.insomniac_container.section_range(data, c, blender_blood.insomniac_container.TAG_MODEL_SUBSET) is .Some((off, sz)) {
+        let n = sz / 64u64
+        let i: u64 = 0u64
+        while i < n {
+            let at = off + i * 64u64
+            out.push(ModelSubset {
+                vert_offset: blender_blood.math3d.read_u32_le(data, at + 0x14u64),
+                idx_offset: blender_blood.math3d.read_u32_le(data, at + 0x18u64),
+                idx_count: blender_blood.math3d.read_u32_le(data, at + 0x1Cu64),
+                vert_count: blender_blood.math3d.read_u32_le(data, at + 0x20u64),
+                flags: blender_blood.math3d.read_u16_le(data, at + 0x24u64),
+                material_idx: blender_blood.math3d.read_u16_le(data, at + 0x26u64),
+                skin_batch_start: blender_blood.math3d.read_u16_le(data, at + 0x28u64),
+                skin_batch_count: blender_blood.math3d.read_u16_le(data, at + 0x2Au64),
+                uv_scale_u: blender_blood.math3d.read_f32_le(data, at + 0x30u64),
+                uv_scale_v: blender_blood.math3d.read_f32_le(data, at + 0x34u64),
+            })
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn parse_model_joints(data: [u8], c: blender_blood.insomniac_container.Dat1Container) -> Vec<ModelJoint> {
+    let out = Vec.new<ModelJoint>()
+    if blender_blood.insomniac_container.section_range(data, c, blender_blood.insomniac_container.TAG_MODEL_JOINT) is .Some((off, sz)) {
+        let jcnt = sz / 16u64
+        let tx_opt = blender_blood.insomniac_container.section_range(data, c, blender_blood.insomniac_container.TAG_MODEL_JOINT_TRANSFORM)
+        let i: u64 = 0u64
+        while i < jcnt {
+            let at = off + i * 16u64
+            let parent = blender_blood.math3d.read_i16_le(data, at).to_i64()
+            let index = blender_blood.math3d.read_i16_le(data, at + 2u64).to_i64()
+            let name_hash = blender_blood.math3d.read_u32_le(data, at + 8u64)
+            let name_off = blender_blood.math3d.read_u32_le(data, at + 12u64)
+            let name = blender_blood.insomniac_container.read_cstr_at(data, c, name_off)
+
+            let bscale = blender_blood.math3d.VEC3_ONE
+            let brot = blender_blood.math3d.QUAT_IDENTITY
+            let bpos = blender_blood.math3d.VEC3_ZERO
+            let ibm = blender_blood.math3d.Mat4.identity()
+            let has_ibm = false
+
+            if tx_opt is .Some((tx_off, tx_sz)) {
+                let pose_at = tx_off + i * 48u64
+                if pose_at + 48u64 <= tx_off + tx_sz {
+                    bscale = blender_blood.math3d.Vec3.new(
+                        blender_blood.math3d.read_f32_le(data, pose_at),
+                        blender_blood.math3d.read_f32_le(data, pose_at + 4u64),
+                        blender_blood.math3d.read_f32_le(data, pose_at + 8u64),
+                    )
+                    brot = blender_blood.math3d.Quat {
+                        x: blender_blood.math3d.read_f32_le(data, pose_at + 16u64),
+                        y: blender_blood.math3d.read_f32_le(data, pose_at + 20u64),
+                        z: blender_blood.math3d.read_f32_le(data, pose_at + 24u64),
+                        w: blender_blood.math3d.read_f32_le(data, pose_at + 28u64),
+                    }
+                    bpos = blender_blood.math3d.Vec3.new(
+                        blender_blood.math3d.read_f32_le(data, pose_at + 32u64),
+                        blender_blood.math3d.read_f32_le(data, pose_at + 36u64),
+                        blender_blood.math3d.read_f32_le(data, pose_at + 40u64),
+                    )
+                }
+                let ibm_at = tx_off + jcnt * 48u64 + i * 64u64
+                if ibm_at + 64u64 <= tx_off + tx_sz {
+                    let mat: [f64; 16] = [0.0; 16]
+                    let k: u64 = 0u64
+                    while k < 16u64 {
+                        mat[k] = blender_blood.math3d.read_f32_le(data, ibm_at + k * 4u64)
+                        k = k + 1u64
+                    }
+                    ibm = blender_blood.math3d.Mat4 { m: mat }
+                    has_ibm = true
+                }
+            }
+
+            out.push(ModelJoint {
+                index,
+                parent,
+                name_hash,
+                name,
+                bind_scale: bscale,
+                bind_rot: brot,
+                bind_pos: bpos,
+                inv_bind: ibm,
+                has_inv_bind: has_ibm,
+            })
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn parse_model_materials(data: [u8], c: blender_blood.insomniac_container.Dat1Container) -> Vec<ModelMaterialSlot> {
+    let out = Vec.new<ModelMaterialSlot>()
+    if blender_blood.insomniac_container.section_range(data, c, blender_blood.insomniac_container.TAG_MODEL_MATERIAL) is .Some((off, sz)) {
+        let n = sz / 16u64
+        let i: u64 = 0u64
+        while i < n {
+            let at = off + i * 16u64
+            let path_off = blender_blood.math3d.read_u32_le(data, at)
+            let name_off = blender_blood.math3d.read_u32_le(data, at + 8u64)
+            let mpath = blender_blood.insomniac_container.read_cstr_at(data, c, path_off)
+            let mname = blender_blood.insomniac_container.read_cstr_at(data, c, name_off)
+            if !mpath.is_empty() || !mname.is_empty() {
+                out.push(ModelMaterialSlot { path: mpath, name: mname })
+            }
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn parse_skin_batches(data: [u8], c: blender_blood.insomniac_container.Dat1Container) -> Vec<ModelSkinBatch> {
+    let out = Vec.new<ModelSkinBatch>()
+    if blender_blood.insomniac_container.section_range(data, c, blender_blood.insomniac_container.TAG_MODEL_SKIN_BATCH) is .Some((off, sz)) {
+        let n = sz / 16u64
+        let i: u64 = 0u64
+        while i < n {
+            let at = off + i * 16u64
+            out.push(ModelSkinBatch {
+                data_offset: blender_blood.math3d.read_u32_le(data, at),
+                vert_count: blender_blood.math3d.read_u16_le(data, at + 0x0Cu64),
+                vert_start: blender_blood.math3d.read_u16_le(data, at + 0x0Eu64),
+            })
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+// Decode delta-encoded 16-bit index buffer (0x0859863D).
+// Accumulator rolls continuously across unique sequential chunks modulo 65536.
+pub fn decode_delta_indices_u16(
+    data: [u8],
+    idx_off: u64,
+    idx_sz: u64,
+    subsets: Vec<ModelSubset>,
+) -> Vec<Vec<u32>> {
+    let result = Vec.with_capacity<Vec<u32>>(subsets.len())
+    let total_elems = idx_sz / 2u64
+    let decoded = Vec.filled<u32>(total_elems, 0u32)
+    let acc: i64 = 0i64
+    let i: u64 = 0u64
+    while i < total_elems {
+        let delta = blender_blood.math3d.read_i16_le(data, idx_off + i * 2u64).to_i64()
+        acc = (acc + delta) & 0xFFFFi64
+        decoded[i] = acc.to_u32()
+        i = i + 1u64
+    }
+
+    let si: u64 = 0u64
+    while si < subsets.len() {
+        let sm = subsets[si]
+        let start = sm.idx_offset.to_u64()
+        let count = sm.idx_count.to_u64()
+        let sub_idx = Vec.with_capacity<u32>(count)
+        let k: u64 = 0u64
+        while k < count && start + k < total_elems {
+            sub_idx.push(decoded[start + k])
+            k = k + 1u64
+        }
+        result.push(sub_idx)
+        si = si + 1u64
+    }
+    result
+}
+
+// Decode Insomniac `.model` structural metadata (bounds, scale, looks, subsets, joints, materials, skin batches).
+pub fn parse_model_info(data: [u8]) -> InsomniacModelInfo fails { std.Malformed } {
+    let c = blender_blood.insomniac_container.parse_dat1_wrapped(data)?
+    let built = ModelBuilt {
+        center: blender_blood.math3d.VEC3_ZERO,
+        radius: 0.0,
+        extent: blender_blood.math3d.VEC3_ZERO,
+        offset: blender_blood.math3d.VEC3_ZERO,
+        flags: 0u32,
+        scale: 1.0 / 4096.0,
+    }
+    let has_built = false
+    if blender_blood.insomniac_container.section_range(data, c, blender_blood.insomniac_container.TAG_MODEL_BUILT) is .Some(_) {
+        built = parse_model_built(data, c)?
+        has_built = true
+    }
+    let looks = parse_look_subsets(data, c)
+    let subsets = parse_model_subsets(data, c)
+    let joints = parse_model_joints(data, c)
+    let materials = parse_model_materials(data, c)
+    let skin_batches = parse_skin_batches(data, c)
+
+    let has_vb = false
+    let vb_sz: u64 = 0u64
+    if blender_blood.insomniac_container.section_range(data, c, blender_blood.insomniac_container.TAG_MODEL_STD_VERT) is .Some((_, s)) {
+        has_vb = true
+        vb_sz = s
+    }
+    let has_ib = false
+    let ib_sz: u64 = 0u64
+    if blender_blood.insomniac_container.section_range(data, c, blender_blood.insomniac_container.TAG_MODEL_INDEX) is .Some((_, s)) {
+        has_ib = true
+        ib_sz = s
+    }
+    let has_sk = false
+    let sk_sz: u64 = 0u64
+    if blender_blood.insomniac_container.section_range(data, c, blender_blood.insomniac_container.TAG_MODEL_SKIN_DATA) is .Some((_, s)) {
+        has_sk = true
+        sk_sz = s
+    }
+
+    InsomniacModelInfo {
+        built,
+        has_built,
+        looks,
+        subsets,
+        joints,
+        materials,
+        skin_batches,
+        has_std_verts: has_vb,
+        has_indices: has_ib,
+        has_skin_data: has_sk,
+        std_vert_bytes: vb_sz,
+        index_bytes: ib_sz,
+        skin_data_bytes: sk_sz,
+    }
+}
+
+priv fn in_bounds(p: blender_blood.math3d.Vec3, b: ModelBuilt, tol: f64) -> bool {
+    let dx = std.f64.abs(p.x - b.center.x)
+    let dy = std.f64.abs(p.y - b.center.y)
+    let dz = std.f64.abs(p.z - b.center.z)
+    dx <= b.extent.x + tol && dy <= b.extent.y + tol && dz <= b.extent.z + tol
+}
+
+// Decode a `.model` into blender-blood's canonical Mesh + optional GlbSkinData.
+// Selects `look_idx` / `lod_idx` via 0x06EB7EFC (defaults to look 0, LOD 0).
+pub fn parse_model_to_mesh_and_skin(
+    data: [u8],
+    look_idx: u64,
+    lod_idx: u64,
+) -> (blender_blood.mesh.Mesh, Option<blender_blood.fmt_gltf.GlbSkinData>) fails { std.Malformed } {
+    let c = blender_blood.insomniac_container.parse_dat1_wrapped(data)?
+    let info = parse_model_info(data)?
+
+    let mesh = blender_blood.mesh.Mesh.new("insomniac-model")
+
+    // Populate materials
+    let mi: u64 = 0u64
+    while mi < info.materials.len() {
+        let mslot = info.materials[mi]
+        let mname = if !mslot.name.is_empty() { mslot.name.clone() } else { "material_$mi" }
+        mesh.materials.push(blender_blood.mesh.Material.default_named(mname))
+        mi = mi + 1u64
+    }
+
+    // Populate bone hierarchy + inverse bind matrices
+    let ibms = Vec.with_capacity<blender_blood.math3d.Mat4>(info.joints.len())
+    let ji: u64 = 0u64
+    while ji < info.joints.len() {
+        let j = info.joints[ji]
+        let jname = if !j.name.is_empty() { j.name.clone() } else { "joint_$ji" }
+        mesh.bones.push(blender_blood.mesh.Bone {
+            name: jname,
+            parent: j.parent,
+            translation: j.bind_pos,
+            has_inverse_bind: j.has_inv_bind,
+        })
+        ibms.push(j.inv_bind)
+        ji = ji + 1u64
+    }
+
+    // Determine subset range for requested look / LOD
+    let sub_start: u64 = 0u64
+    let sub_end: u64 = info.subsets.len()
+    if select_look_lod_subsets(info.looks, look_idx, lod_idx) is .Some(rng) {
+        let s0 = rng.subset_start.to_u64()
+        let cnt = rng.subset_count.to_u64()
+        if s0 < info.subsets.len() {
+            sub_start = s0
+            sub_end = s0 + cnt
+            if sub_end > info.subsets.len() {
+                sub_end = info.subsets.len()
+            }
+        }
+    }
+
+    let vb_opt = blender_blood.insomniac_container.section_range(data, c, blender_blood.insomniac_container.TAG_MODEL_STD_VERT)
+    let ib_opt = blender_blood.insomniac_container.section_range(data, c, blender_blood.insomniac_container.TAG_MODEL_INDEX)
+    let sk_opt = blender_blood.insomniac_container.section_range(data, c, blender_blood.insomniac_container.TAG_MODEL_SKIN_DATA)
+
+    let joint_indices = Vec.new<[u16; 4]>()
+    let joint_weights = Vec.new<[f64; 4]>()
+
+    if vb_opt is .Some((vb_off, vb_sz)) {
+        if ib_opt is .Some((ib_off, ib_sz)) {
+            let sub_indices = decode_delta_indices_u16(data, ib_off, ib_sz, info.subsets)
+            let scale = if info.has_built && info.built.scale > 0.0 { info.built.scale } else { 1.0 / 4096.0 }
+            let offset = if info.has_built { info.built.offset } else { blender_blood.math3d.VEC3_ZERO }
+            let sk_off_val: u64 = 0u64
+            let sk_sz_val: u64 = 0u64
+            if sk_opt is .Some((so, ss)) {
+                sk_off_val = so
+                sk_sz_val = ss
+            }
+
+            let packed_warned = false
+            let si = sub_start
+            while si < sub_end {
+                let sm = info.subsets[si]
+                let voff = sm.vert_offset.to_u64()
+                let vcnt = sm.vert_count.to_u64()
+                let base_v = mesh.positions.len().to_u32()
+                let tri_start = mesh.indices.len() / 3u64
+
+                // Probe whether 16-byte vertex records are uncompressed i16x3 positions within bounds.
+                let use_plain_i16 = true
+                if info.has_built && vcnt > 0u64 && (voff + vcnt) * 16u64 <= vb_sz {
+                    let probe_n = if vcnt < 8u64 { vcnt } else { 8u64 }
+                    let pi: u64 = 0u64
+                    while pi < probe_n {
+                        let vo = vb_off + (voff + pi) * 16u64
+                        let p = blender_blood.math3d.Vec3.new(
+                            blender_blood.math3d.read_i16_le(data, vo).to_f64() * scale + offset.x,
+                            blender_blood.math3d.read_i16_le(data, vo + 2u64).to_f64() * scale + offset.y,
+                            blender_blood.math3d.read_i16_le(data, vo + 4u64).to_f64() * scale + offset.z,
+                        )
+                        if !in_bounds(p, info.built, 0.25) {
+                            use_plain_i16 = false
+                            break
+                        }
+                        pi = pi + 1u64
+                    }
+                }
+
+                if use_plain_i16 && (voff + vcnt) * 16u64 <= vb_sz {
+                    let vi: u64 = 0u64
+                    while vi < vcnt {
+                        let vo = vb_off + (voff + vi) * 16u64
+                        let px = blender_blood.math3d.read_i16_le(data, vo).to_f64() * scale + offset.x
+                        let py = blender_blood.math3d.read_i16_le(data, vo + 2u64).to_f64() * scale + offset.y
+                        let pz = blender_blood.math3d.read_i16_le(data, vo + 4u64).to_f64() * scale + offset.z
+                        mesh.positions.push(blender_blood.math3d.Vec3.new(px, py, pz))
+
+                        // Signed 8-bit normal components at +0x08..+0x0A
+                        let nx = data[vo + 8u64].to_i8().to_f64() / 127.0
+                        let ny = data[vo + 9u64].to_i8().to_f64() / 127.0
+                        let nz = data[vo + 10u64].to_i8().to_f64() / 127.0
+                        let nrm = blender_blood.math3d.Vec3.new(nx, ny, nz).normalize()
+                        mesh.normals.push(if nrm.length_sq() > 1.0e-12 { nrm } else { blender_blood.math3d.VEC3_Y })
+
+                        // Signed 16-bit UV at +0x0C..+0x0F (scaled by 1/4096)
+                        let uu = blender_blood.math3d.read_i16_le(data, vo + 12u64).to_f64() / 4096.0
+                        let vv = blender_blood.math3d.read_i16_le(data, vo + 14u64).to_f64() / 4096.0
+                        mesh.uvs.push(blender_blood.math3d.Vec2.new(uu, vv))
+
+                        // Optional simple 1-bone skin data (single joint index per vertex)
+                        if sk_sz_val >= voff + vi + 1u64 {
+                            let jid = data[sk_off_val + voff + vi].to_u16()
+                            joint_indices.push([jid, 0u16, 0u16, 0u16])
+                            joint_weights.push([1.0, 0.0, 0.0, 0.0])
+                        }
+                        vi = vi + 1u64
+                    }
+
+                    let idxs = sub_indices[si]
+                    let k: u64 = 0u64
+                    while k + 2u64 < idxs.len() {
+                        let i0 = idxs[k]
+                        let i1 = idxs[k + 1u64]
+                        let i2 = idxs[k + 2u64]
+                        if i0.to_u64() < vcnt && i1.to_u64() < vcnt && i2.to_u64() < vcnt {
+                            mesh.indices.push(base_v + i0)
+                            mesh.indices.push(base_v + i1)
+                            mesh.indices.push(base_v + i2)
+                            mesh.tri_materials.push(sm.material_idx.to_i32())
+                        }
+                        k = k + 3u64
+                    }
+
+                    let tri_count = (mesh.indices.len() / 3u64) - tri_start
+                    mesh.submeshes.push(blender_blood.mesh.SubMesh {
+                        name: "sm$si",
+                        material_idx: sm.material_idx.to_i64(),
+                        tri_start,
+                        tri_count,
+                    })
+                } else if !packed_warned {
+                    mesh.warnings.push("retail I20 packed vertex stream in 0xA98BE69B detected; bones, bounds, materials, looks, and delta indices decoded, vertex positions skipped pending bit-stream codec")
+                    packed_warned = true
+                }
+
+                si = si + 1u64
+            }
+        }
+    }
+
+    let skin_out: Option<blender_blood.fmt_gltf.GlbSkinData> =
+        if !mesh.bones.is_empty() && joint_indices.len() == mesh.positions.len() && !mesh.positions.is_empty() {
+            Option.Some(blender_blood.fmt_gltf.GlbSkinData {
+                joint_indices,
+                joint_weights,
+                inverse_bind_mats: ibms,
+            })
+        } else {
+            Option.None
+        }
+
+    (mesh, skin_out)
+}
+
+pub fn parse_model_bytes(data: [u8]) -> blender_blood.mesh.Mesh fails { std.Malformed } {
+    let (m, _) = parse_model_to_mesh_and_skin(data, 0u64, 0u64)?
+    m
+}
+
+pub fn model_info_to_json(info: InsomniacModelInfo) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"format\":\"insomniac-model\",\"has_built\":")
+    out.push_str(if info.has_built { "true" } else { "false" })
+    out.push_str(",\"scale\":")
+    blender_blood.math3d.push_f64_fixed(mut out, info.built.scale, 10u64)
+    out.push_str(",\"center\":[")
+    blender_blood.math3d.push_f64_fixed(mut out, info.built.center.x, 6u64); out.push_byte(44u8)
+    blender_blood.math3d.push_f64_fixed(mut out, info.built.center.y, 6u64); out.push_byte(44u8)
+    blender_blood.math3d.push_f64_fixed(mut out, info.built.center.z, 6u64)
+    out.push_str("],\"extent\":[")
+    blender_blood.math3d.push_f64_fixed(mut out, info.built.extent.x, 6u64); out.push_byte(44u8)
+    blender_blood.math3d.push_f64_fixed(mut out, info.built.extent.y, 6u64); out.push_byte(44u8)
+    blender_blood.math3d.push_f64_fixed(mut out, info.built.extent.z, 6u64)
+    out.push_str("],\"offset\":[")
+    blender_blood.math3d.push_f64_fixed(mut out, info.built.offset.x, 6u64); out.push_byte(44u8)
+    blender_blood.math3d.push_f64_fixed(mut out, info.built.offset.y, 6u64); out.push_byte(44u8)
+    blender_blood.math3d.push_f64_fixed(mut out, info.built.offset.z, 6u64)
+    out.push_str("],\"looks\":"); out.push_u64(info.looks.len())
+    out.push_str(",\"subsets\":"); out.push_u64(info.subsets.len())
+    out.push_str(",\"joints\":"); out.push_u64(info.joints.len())
+    out.push_str(",\"materials\":"); out.push_u64(info.materials.len())
+    out.push_str(",\"skin_batches\":"); out.push_u64(info.skin_batches.len())
+    out.push_str(",\"std_vert_bytes\":"); out.push_u64(info.std_vert_bytes)
+    out.push_str(",\"index_bytes\":"); out.push_u64(info.index_bytes)
+    out.push_str(",\"skin_data_bytes\":"); out.push_u64(info.skin_data_bytes)
+    out.push_byte(125u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}

@@ -125,6 +125,10 @@ priv fn dispatch(mut args: Vec<str>) -> i32
                 blender_blood.cli.run_demo(args)
             } else if cmd == "fallback-stats" || cmd == "gaps" {
                 blender_blood.fallback_ledger.run_fallback_stats(args)
+            } else if cmd == "insomniac-inspect" {
+                blender_blood.fmt_insomniac_anim.run_insomniac_inspect(args)
+            } else if cmd == "insomniac-verify" {
+                blender_blood.fmt_insomniac_anim.run_insomniac_verify(args)
             } else {
                 write_out_quiet(blender_blood.cli.help_text())
             }

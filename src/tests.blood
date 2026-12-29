@@ -2531,3 +2531,218 @@ test "film post_fx bw_contrast flash vignette bloom" {
     let center_p = (8u64 * 16u64 + 8u64) * 4u64
     assert fb3.pixels[0u64] < fb3.pixels[center_p]
 }
+
+test "insomniac container hash section lookup and toc locator" {
+    assert blender_blood.insomniac_container.crc32(std.bytes.of_str("123456789").view_of()) == 0xCBF43926u32
+    assert blender_blood.insomniac_container.insomniac_tag("Model Built") == 0x283D0383u32
+    assert blender_blood.insomniac_container.insomniac_tag("Model Look") == 0x06EB7EFCu32
+    assert blender_blood.insomniac_container.insomniac_tag("Model Subset") == 0x78D9CBDEu32
+    assert blender_blood.insomniac_container.insomniac_tag("Model Joint") == 0x15DF9D3Bu32
+    assert blender_blood.insomniac_container.insomniac_tag("Model Material") == 0x3250BB80u32
+    assert blender_blood.insomniac_container.insomniac_tag("Model Index") == 0x0859863Du32
+    assert blender_blood.insomniac_container.insomniac_tag("Model Std Vert") == 0xA98BE69Bu32
+    assert blender_blood.insomniac_container.insomniac_tag("Model Skin Batch") == 0xC61B1FF5u32
+    assert blender_blood.insomniac_container.insomniac_tag("Model Skin Data") == 0xDCA379A2u32
+
+    let s1 = std.bytes.Bytes.new()
+    s1.push_u32_le(0x11223344u32)
+    let raw = blender_blood.insomniac_container.build_synthetic_dat1(0x98906B9Fu32, [(0x283D0383u32, s1.into_vec())], ["hello", "world"], true)
+    assert blender_blood.insomniac_container.is_insomniac_container(raw.view_of())
+    let c = try { blender_blood.insomniac_container.parse_dat1_wrapped(raw.view_of())? } catch { std.Malformed { .. } => { assert false; return } }
+    assert c.base == 36u64
+    assert c.asset_type == 0x98906B9Fu32
+    assert blender_blood.insomniac_container.read_cstr_in_string_area(raw.view_of(), c, 0u32) == "hello"
+    assert blender_blood.insomniac_container.read_cstr_in_string_area(raw.view_of(), c, 6u32) == "world"
+    assert blender_blood.insomniac_container.section_range(raw.view_of(), c, 0x283D0383u32).is_some()
+    assert blender_blood.insomniac_container.section_range(raw.view_of(), c, 0xDEADBEEFu32).is_none()
+
+    // Synthetic I29 TOC with 1 asset in span 0, archive 0
+    let aids = std.bytes.Bytes.new(); aids.push_u64_le(0xA3B37BB30E0AB835u64)
+    let spans = std.bytes.Bytes.new(); spans.push_u32_le(0u32); spans.push_u32_le(1u32)
+    let sizes = std.bytes.Bytes.new()
+    sizes.push_u32_le(2282916u32); sizes.push_u32_le(0u32); sizes.push_u32_le(4096u32); sizes.push_u32_le(0xFFFFFFFFu32)
+    let arch = std.bytes.Bytes.new(); arch.push_str("g00s000")
+    while arch.len() < 66u64 { arch.push_byte(0u8) }
+    let toc_dat1 = blender_blood.insomniac_container.build_synthetic_dat1(0u32, [
+        (blender_blood.insomniac_container.TAG_TOC_ASSET_IDS, aids.into_vec()),
+        (blender_blood.insomniac_container.TAG_TOC_SPANS, spans.into_vec()),
+        (blender_blood.insomniac_container.TAG_TOC_SIZES, sizes.into_vec()),
+        (blender_blood.insomniac_container.TAG_TOC_ARCHIVES, arch.into_vec()),
+    ], Vec.new<str>(), false)
+    let toc_buf = std.bytes.Bytes.new()
+    toc_buf.push_u32_le(blender_blood.insomniac_container.TOC_I29_MAGIC)
+    toc_buf.push_u32_le(toc_dat1.len().to_u32())
+    toc_buf.push_bytes(toc_dat1.view_of())
+    let toc = try { blender_blood.insomniac_container.parse_toc_bytes(toc_buf.view_of())? } catch { std.Malformed { .. } => { assert false; return } }
+    assert !toc.is_remastered
+    assert toc.archives.len() == 1u64 && toc.archives[0u64].name == "g00s000"
+    let locs = blender_blood.insomniac_container.lookup_toc_asset(toc, 0xA3B37BB30E0AB835u64)
+    assert locs.len() == 1u64 && locs[0u64].size == 2282916u32 && locs[0u64].offset == 4096u32
+}
+
+test "insomniac model synthetic decode and glb export" {
+    // Model Built (0x283D0383)
+    let mb = std.bytes.Bytes.new()
+    blender_blood.math3d.push_f32_le(mut mb, 0.0); blender_blood.math3d.push_f32_le(mut mb, 0.0); blender_blood.math3d.push_f32_le(mut mb, 0.0); blender_blood.math3d.push_f32_le(mut mb, 2.0)
+    blender_blood.math3d.push_f32_le(mut mb, 2.0); blender_blood.math3d.push_f32_le(mut mb, 2.0); blender_blood.math3d.push_f32_le(mut mb, 2.0); blender_blood.math3d.push_f32_le(mut mb, 0.0)
+    blender_blood.math3d.push_f32_le(mut mb, 0.0); blender_blood.math3d.push_f32_le(mut mb, 0.0); blender_blood.math3d.push_f32_le(mut mb, 0.0)
+    mb.push_u32_le(0u32)
+    blender_blood.math3d.push_f32_le(mut mb, 1.0 / 4096.0)
+    while mb.len() < 120u64 { mb.push_byte(0u8) }
+
+    // Look 0 -> subset 0 count 1
+    let look = std.bytes.Bytes.new()
+    look.push_u16_le(0u16); look.push_u16_le(1u16)
+    while look.len() < 32u64 { look.push_byte(0u8) }
+
+    // Subset 0 -> 3 verts, 3 indices
+    let sm = std.bytes.Bytes.new()
+    while sm.len() < 0x14u64 { sm.push_byte(0u8) }
+    sm.push_u32_le(0u32)
+    sm.push_u32_le(0u32)
+    sm.push_u32_le(3u32)
+    sm.push_u32_le(3u32)
+    sm.push_u16_le(0u16); sm.push_u16_le(0u16)
+    while sm.len() < 64u64 { sm.push_byte(0u8) }
+
+    // 1 joint "a_body" at string offset (header_len = 16 + 12*8 = 112)
+    let jnt = std.bytes.Bytes.new()
+    jnt.push_u16_le(0xFFFFu16); jnt.push_u16_le(0u16)
+    jnt.push_u32_le(0u32); jnt.push_u32_le(0x0B11BAB9u32); jnt.push_u32_le(112u32)
+
+    let tx = std.bytes.Bytes.new()
+    blender_blood.math3d.push_f32_le(mut tx, 1.0); blender_blood.math3d.push_f32_le(mut tx, 1.0); blender_blood.math3d.push_f32_le(mut tx, 1.0); blender_blood.math3d.push_f32_le(mut tx, 0.0)
+    blender_blood.math3d.push_f32_le(mut tx, 0.0); blender_blood.math3d.push_f32_le(mut tx, 0.0); blender_blood.math3d.push_f32_le(mut tx, 0.0); blender_blood.math3d.push_f32_le(mut tx, 1.0)
+    blender_blood.math3d.push_f32_le(mut tx, 0.0); blender_blood.math3d.push_f32_le(mut tx, 1.29); blender_blood.math3d.push_f32_le(mut tx, -0.06); blender_blood.math3d.push_f32_le(mut tx, 0.0)
+    let mk: u64 = 0u64
+    while mk < 16u64 {
+        blender_blood.math3d.push_f32_le(mut tx, if mk % 5u64 == 0u64 { 1.0 } else { 0.0 })
+        mk = mk + 1u64
+    }
+
+    // 3 uncompressed 16B vertices (i16x3 scaled by 1/4096)
+    let vb = std.bytes.Bytes.new()
+    let coords: [i16; 9] = [0i16, 0i16, 0i16, 4096i16, 0i16, 0i16, 0i16, 4096i16, 0i16]
+    let vi: u64 = 0u64
+    while vi < 3u64 {
+        vb.push_u16_le(coords[vi * 3u64].to_u16()); vb.push_u16_le(coords[vi * 3u64 + 1u64].to_u16()); vb.push_u16_le(coords[vi * 3u64 + 2u64].to_u16()); vb.push_u16_le(0u16)
+        vb.push_byte(0u8); vb.push_byte(0u8); vb.push_byte(127u8); vb.push_byte(0u8)
+        vb.push_u16_le(0u16); vb.push_u16_le(0u16)
+        vi = vi + 1u64
+    }
+
+    // Delta-encoded indices: 0, +1, +1 -> (0, 1, 2)
+    let ib = std.bytes.Bytes.new()
+    ib.push_u16_le(0u16); ib.push_u16_le(1u16); ib.push_u16_le(1u16)
+
+    // Skin data: all weighted to bone 0
+    let sk = std.bytes.Bytes.new(); sk.push_byte(0u8); sk.push_byte(0u8); sk.push_byte(0u8)
+
+    let model_bytes = blender_blood.insomniac_container.build_synthetic_dat1(0x98906B9Fu32, [
+        (blender_blood.insomniac_container.TAG_MODEL_BUILT, mb.into_vec()),
+        (blender_blood.insomniac_container.TAG_MODEL_LOOK, look.into_vec()),
+        (blender_blood.insomniac_container.TAG_MODEL_SUBSET, sm.into_vec()),
+        (blender_blood.insomniac_container.TAG_MODEL_JOINT, jnt.into_vec()),
+        (blender_blood.insomniac_container.TAG_MODEL_JOINT_TRANSFORM, tx.into_vec()),
+        (blender_blood.insomniac_container.TAG_MODEL_STD_VERT, vb.into_vec()),
+        (blender_blood.insomniac_container.TAG_MODEL_INDEX, ib.into_vec()),
+        (blender_blood.insomniac_container.TAG_MODEL_SKIN_DATA, sk.into_vec()),
+    ], ["a_body"], true)
+    let (mesh, skin_opt) = try {
+        blender_blood.fmt_insomniac_model.parse_model_to_mesh_and_skin(model_bytes.view_of(), 0u64, 0u64)?
+    } catch {
+        std.Malformed { .. } => { assert false; return }
+    }
+    assert mesh.positions.len() == 3u64
+    assert mesh.indices.len() == 3u64
+    assert mesh.bones.len() == 1u64
+    assert mesh.bones[0u64].name == "a_body"
+    assert std.f64.abs(mesh.positions[1u64].x - 1.0) < 1.0e-5
+    assert std.f64.abs(mesh.bones[0u64].translation.y - 1.29) < 1.0e-5
+    assert skin_opt.is_some()
+    let glb = blender_blood.fmt_gltf.encode_glb_with_ext(mesh, Vec.new<blender_blood.fmt_gltf.GlbMaterialExt>(), skin_opt)
+    assert glb.len() > 100u64
+}
+
+test "insomniac anim motiondata kind 0 and kind 1 plus smallest three" {
+    // Exponent table matches 2^(-k) for k=0..16
+    assert std.f64.abs(blender_blood.fmt_insomniac_anim.motion_exponent_scale(0u8) - 1.0) < 1.0e-12
+    assert std.f64.abs(blender_blood.fmt_insomniac_anim.motion_exponent_scale(12u8) - (1.0 / 4096.0)) < 1.0e-12
+    assert std.f64.abs(blender_blood.fmt_insomniac_anim.motion_exponent_scale(16u8) - (1.0 / 65536.0)) < 1.0e-12
+
+    // Smallest-three round-trip across all dominant axes
+    let qs = [
+        blender_blood.math3d.Quat { x: 0.1, y: -0.2, z: 0.3, w: 0.9 }.normalize(),
+        blender_blood.math3d.Quat { x: 0.9, y: 0.1, z: -0.3, w: 0.2 }.normalize(),
+        blender_blood.math3d.Quat { x: -0.2, y: 0.8, z: 0.1, w: -0.5 }.normalize(),
+        blender_blood.math3d.Quat { x: 0.0, y: 0.0, z: -1.0, w: 0.0 }.normalize(),
+    ]
+    let qi: u64 = 0u64
+    while qi < qs.len() {
+        let q = qs[qi]
+        let dec = blender_blood.fmt_insomniac_anim.decode_smallest_three_quat(blender_blood.fmt_insomniac_anim.encode_smallest_three_quat(q))
+        let dot = std.f64.abs(blender_blood.math3d.Quat.dot(q, dec))
+        assert dot > 0.999999
+        qi = qi + 1u64
+    }
+
+    // Kind 0 (stride 16) with exponent index 12 (1/4096)
+    let mk0 = std.bytes.Bytes.new()
+    mk0.push_byte(0u8); mk0.push_byte(2u8); mk0.push_u16_le(2u16)
+    blender_blood.math3d.push_f32_le(mut mk0, 0.0); blender_blood.math3d.push_f32_le(mut mk0, 0.0); blender_blood.math3d.push_f32_le(mut mk0, 0.0); blender_blood.math3d.push_f32_le(mut mk0, 1.0)
+    while mk0.len() < 0x3Cu64 { mk0.push_byte(0u8) }
+    mk0.push_u32_le(0u32)
+    while mk0.len() < 0x7Cu64 { mk0.push_byte(0u8) }
+    mk0.push_u64_le(blender_blood.fmt_insomniac_anim.encode_smallest_three_quat(blender_blood.math3d.QUAT_IDENTITY))
+    mk0.push_u16_le(24u16); mk0.push_u16_le(0u16); mk0.push_u16_le(20u16)
+    mk0.push_byte(12u8); mk0.push_byte(0u8)
+    mk0.push_u64_le(blender_blood.fmt_insomniac_anim.encode_smallest_three_quat(blender_blood.math3d.QUAT_IDENTITY))
+    mk0.push_u16_le(4096u16); mk0.push_u16_le((-2048i16).to_u16()); mk0.push_u16_le(0u16)
+    mk0.push_byte(12u8); mk0.push_byte(0u8)
+
+    let raw0 = blender_blood.insomniac_container.build_synthetic_dat1(0u32, [(blender_blood.insomniac_container.TAG_ANIM_MOTION, mk0.into_vec())], Vec.new<str>(), true)
+    let md0 = try { blender_blood.fmt_insomniac_anim.parse_animclip_motion_bytes(raw0.view_of())? } catch { std.Malformed { .. } => { assert false; return } }
+    assert md0.kind == 0u8 && md0.samples.len() == 2u64
+    assert std.f64.abs(md0.samples[0u64].trans.x - 0.005859375) < 1.0e-9
+    assert std.f64.abs(md0.samples[0u64].trans.z - 0.0048828125) < 1.0e-9
+    assert std.f64.abs(md0.samples[1u64].trans.x - 1.0) < 1.0e-9
+    assert std.f64.abs(md0.samples[1u64].trans.y + 0.5) < 1.0e-9
+
+    // Kind 1 (stride 24) with 90-deg Y rot0 and (1,0,0) -> (1, 2, 2)
+    let q0 = blender_blood.math3d.Quat { x: 0.0, y: blender_blood.fmt_insomniac_anim.INV_SQRT2, z: 0.0, w: blender_blood.fmt_insomniac_anim.INV_SQRT2 }
+    let mk1 = std.bytes.Bytes.new()
+    mk1.push_byte(1u8); mk1.push_byte(0u8); mk1.push_u16_le(1u16)
+    blender_blood.math3d.push_f32_le(mut mk1, q0.x); blender_blood.math3d.push_f32_le(mut mk1, q0.y); blender_blood.math3d.push_f32_le(mut mk1, q0.z); blender_blood.math3d.push_f32_le(mut mk1, q0.w)
+    while mk1.len() < 0x24u64 { mk1.push_byte(0u8) }
+    blender_blood.math3d.push_f32_le(mut mk1, 1.0); blender_blood.math3d.push_f32_le(mut mk1, 2.0); blender_blood.math3d.push_f32_le(mut mk1, 3.0)
+    while mk1.len() < 0x3Cu64 { mk1.push_byte(0u8) }
+    mk1.push_u32_le(0u32)
+    while mk1.len() < 0x7Cu64 { mk1.push_byte(0u8) }
+    mk1.push_u64_le(blender_blood.fmt_insomniac_anim.encode_smallest_three_quat(blender_blood.math3d.QUAT_IDENTITY))
+    blender_blood.math3d.push_f32_le(mut mk1, 1.0); blender_blood.math3d.push_f32_le(mut mk1, 0.0); blender_blood.math3d.push_f32_le(mut mk1, 0.0); mk1.push_u32_le(0u32)
+
+    let raw1 = blender_blood.insomniac_container.build_synthetic_dat1(0u32, [(blender_blood.insomniac_container.TAG_ANIM_MOTION, mk1.into_vec())], Vec.new<str>(), true)
+    let md1 = try { blender_blood.fmt_insomniac_anim.parse_animclip_motion_bytes(raw1.view_of())? } catch { std.Malformed { .. } => { assert false; return } }
+    let (_, wp) = blender_blood.fmt_insomniac_anim.evaluate_motion_root(md1, 0u64)
+    assert std.f64.abs(wp.x - 1.0) < 1.0e-5 && std.f64.abs(wp.y - 2.0) < 1.0e-5 && std.f64.abs(wp.z - 2.0) < 1.0e-5
+
+    let clip = blender_blood.fmt_insomniac_anim.motion_to_glb_anim_clip("RootTrack", md0, 30.0, 0u64)
+    assert clip.channels.len() == 2u64
+    let nj = blender_blood.fmt_insomniac_anim.encode_native_json("TEST_CLIP", Option.None, Option.Some(md0))
+    assert nj.contains("\"id\":\"TEST_CLIP\"") && nj.contains("\"sampleCount\":2")
+}
+
+test "insomniac anim srt2 mat3 quat parity and native json" {
+    let luau_txt = "return {\nfps=30.0, n=1,\njoints={\"Root\"},\nposes={\n{0,0,0,1,1.0,-2.0,3.0},\n},\n}\n"
+    let json_txt = "{\"fps\":30.0,\"joint_order\":[\"Root\"],\"modes\":{\"direct\":[{\"Root\":[1.0,-2.0,3.0,1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]}]}}"
+    let lb = std.bytes.of_str(luau_txt)
+    let jb = std.bytes.of_str(json_txt)
+    let lc = try { blender_blood.fmt_insomniac_anim.parse_body_corrected_luau(lb.view_of())? } catch { std.Malformed { .. } => { assert false; return } }
+    let dc = try { blender_blood.fmt_insomniac_anim.parse_srt2_corrected_json(jb.view_of())? } catch { std.Malformed { .. } => { assert false; return } }
+    let err = blender_blood.fmt_insomniac_anim.compare_luau_to_srt2_direct(lc, dc)
+    assert err < 1.0e-12
+    let glb_clip = blender_blood.fmt_insomniac_anim.srt2_to_glb_anim_clip("TestSRT2", lc)
+    assert glb_clip.channels.len() == 2u64
+    let nj = blender_blood.fmt_insomniac_anim.encode_native_json("SRT2_TEST", Option.Some(lc), Option.None)
+    assert nj.contains("\"frameCount\":1") && nj.contains("\"Root\"")
+}

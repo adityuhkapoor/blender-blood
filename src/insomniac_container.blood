@@ -1,0 +1,508 @@
+namespace blender_blood.insomniac_container
+
+// Clean-room Insomniac Games / Luna Engine DAT1 container, section-tag CRC32 hash,
+// and TOC / asset-locator parser (Marvel's Spider-Man Remastered & Spider-Man 2 PC).
+//
+// Binary layout of a DAT1 block (magic "1TAD" = 0x44415431 LE):
+//   0x00 u32 magic           0x44415431 ("1TAD")
+//   0x04 u32 asset_type      e.g. 0x98906B9F (.model), 0xF777E4A8 (.animset)
+//   0x08 u32 total_size      total DAT1 block length in bytes
+//   0x0C u16 section_count   number of 12-byte entries in section table
+//   0x0E u16 unknown_count   number of 8-byte entries following section table
+//   0x10 section_table       section_count * { u32 tag, u32 offset, u32 size }
+//   ...  unknown_entries     unknown_count * 8 bytes
+//   ...  string_area         NUL-terminated UTF-8 strings up to first section
+//   ...  sections            at DAT1-relative offsets
+//
+// Extracted retail `.asset` / `.model` / `.animclip` files prepend a 36-byte wrapper
+// before the DAT1 magic.
+
+pub const DAT1_MAGIC: u32 = 0x44415431u32
+pub const ASSET_WRAPPER_LEN: u64 = 36u64
+
+pub const TOC_I29_MAGIC: u32 = 0x34E89035u32
+pub const TOC_REMASTERED_MAGIC: u32 = 0x77AF12AFu32
+
+// Model DAT1 section tags (verified against MSM1 Remastered A3B37BB30E0AB835 & B0B55668D15D5BE4)
+pub const TAG_MODEL_BUILT: u32 = 0x283D0383u32
+pub const TAG_MODEL_LOOK: u32 = 0x06EB7EFCu32
+pub const TAG_MODEL_SUBSET: u32 = 0x78D9CBDEu32
+pub const TAG_MODEL_JOINT: u32 = 0x15DF9D3Bu32
+pub const TAG_MODEL_JOINT_TRANSFORM: u32 = 0xDCC88A19u32
+pub const TAG_MODEL_JOINT_LOOKUP: u32 = 0xEE31971Cu32
+pub const TAG_MODEL_JOINT_HIERARCHY: u32 = 0x90CDB60Cu32
+pub const TAG_MODEL_MATERIAL: u32 = 0x3250BB80u32
+pub const TAG_MODEL_INDEX: u32 = 0x0859863Du32
+pub const TAG_MODEL_STD_VERT: u32 = 0xA98BE69Bu32
+pub const TAG_MODEL_UV1: u32 = 0x5CBA9DE9u32
+pub const TAG_MODEL_SKIN_BATCH: u32 = 0xC61B1FF5u32
+pub const TAG_MODEL_SKIN_DATA: u32 = 0xDCA379A2u32
+pub const TAG_MODEL_LOOK_BUILT: u32 = 0x811902D7u32
+
+// Animation clip DAT1 section tags
+pub const TAG_ANIM_MOTION: u32 = 0xE08AA35Fu32
+pub const TAG_ANIM_HEADER: u32 = 0x9DF23F77u32
+pub const TAG_ANIM_XFOV: u32 = 0x116EB684u32
+pub const TAG_ANIM_PAGED_DATA: u32 = 0x3A7B4855u32
+pub const TAG_ANIM_SAMPLE_ELEM: u32 = 0xD070D358u32
+
+// Archive TOC DAT1 section tags (I20 Remastered & I29/I30 SM2)
+pub const TAG_TOC_ASSET_IDS: u32 = 0x506D7B8Au32
+pub const TAG_TOC_SPANS: u32 = 0xEDE8ADA9u32
+pub const TAG_TOC_SIZES: u32 = 0x65BCF461u32
+pub const TAG_TOC_OFFSETS_I20: u32 = 0xDCD720B5u32
+pub const TAG_TOC_ARCHIVES: u32 = 0x398ABFF0u32
+
+priv const CRC32_POLY: u32 = 0xEDB88320u32
+priv const INSOM_TAG_SEED: u32 = 0xEDB88320u32
+
+// Reflected CRC32 register update without pre/post inversion.
+pub fn crc_raw(data: [u8], init: u32) -> u32 {
+    let reg = init
+    let i: u64 = 0u64
+    let n = data.len()
+    while i < n {
+        reg = reg ^ data[i].to_u32()
+        let b: u32 = 0u32
+        while b < 8u32 {
+            if (reg & 1u32) != 0u32 {
+                reg = (reg >> 1u32) ^ CRC32_POLY
+            } else {
+                reg = reg >> 1u32
+            }
+            b = b + 1u32
+        }
+        i = i + 1u64
+    }
+    reg
+}
+
+// Standard IEEE 802.3 CRC32 (zlib / PNG).
+pub fn crc32(data: [u8]) -> u32 {
+    crc_raw(data, 0xFFFFFFFFu32) ^ 0xFFFFFFFFu32
+}
+
+// Insomniac DAT1 section tag / field hash: raw CRC register from !0x12477CDF, no final XOR.
+pub fn insomniac_tag(name: str) -> u32 {
+    let init = 0x12477CDFu32 ^ 0xFFFFFFFFu32
+    let nb = std.bytes.of_str(name)
+    crc_raw(nb.view_of(), init)
+}
+
+@derive(Copy, Show)
+pub struct SectionEntry {
+    pub tag: u32,
+    pub offset: u32,
+    pub size: u32,
+}
+
+@derive(Show)
+pub struct Dat1Container {
+    pub base: u64,
+    pub asset_type: u32,
+    pub total_size: u32,
+    pub section_count: u16,
+    pub unknown_count: u16,
+    pub header_len: u64,
+    pub sections: Vec<SectionEntry>,
+}
+
+pub fn is_dat1_magic(data: [u8], offset: u64) -> bool {
+    if offset + 4u64 > data.len() {
+        return false
+    }
+    blender_blood.math3d.read_u32_le(data, offset) == DAT1_MAGIC
+}
+
+pub fn is_insomniac_container(data: [u8]) -> bool {
+    is_dat1_magic(data, ASSET_WRAPPER_LEN) || is_dat1_magic(data, 0u64)
+}
+
+pub fn parse_dat1_at(data: [u8], offset: u64) -> Dat1Container fails { std.Malformed } {
+    if offset + 16u64 > data.len() {
+        fail std.Malformed { at: offset }
+    }
+    let magic = blender_blood.math3d.read_u32_le(data, offset)
+    if magic != DAT1_MAGIC {
+        fail std.Malformed { at: offset }
+    }
+    let asset_type = blender_blood.math3d.read_u32_le(data, offset + 4u64)
+    let total_size = blender_blood.math3d.read_u32_le(data, offset + 8u64)
+    let section_count = blender_blood.math3d.read_u16_le(data, offset + 12u64)
+    let unknown_count = blender_blood.math3d.read_u16_le(data, offset + 14u64)
+
+    let sc = section_count.to_u64()
+    let uc = unknown_count.to_u64()
+    let header_len = 16u64 + 12u64 * sc + 8u64 * uc
+    if offset + header_len > data.len() {
+        fail std.Malformed { at: offset + header_len }
+    }
+
+    let sections = Vec.with_capacity<SectionEntry>(sc)
+    let i: u64 = 0u64
+    while i < sc {
+        let at = offset + 16u64 + 12u64 * i
+        let tag = blender_blood.math3d.read_u32_le(data, at)
+        let off = blender_blood.math3d.read_u32_le(data, at + 4u64)
+        let sz = blender_blood.math3d.read_u32_le(data, at + 8u64)
+        sections.push(SectionEntry { tag, offset: off, size: sz })
+        i = i + 1u64
+    }
+
+    Dat1Container {
+        base: offset,
+        asset_type,
+        total_size,
+        section_count,
+        unknown_count,
+        header_len,
+        sections,
+    }
+}
+
+// Parse either a 36-byte-wrapped retail asset or a bare DAT1 block.
+pub fn parse_dat1_wrapped(data: [u8]) -> Dat1Container fails { std.Malformed } {
+    if is_dat1_magic(data, ASSET_WRAPPER_LEN) {
+        return parse_dat1_at(data, ASSET_WRAPPER_LEN)?
+    }
+    if is_dat1_magic(data, 0u64) {
+        return parse_dat1_at(data, 0u64)?
+    }
+    fail std.Malformed { at: 0u64 }
+}
+
+pub fn find_section(c: Dat1Container, tag: u32) -> Option<SectionEntry> {
+    let i: u64 = 0u64
+    let n = c.sections.len()
+    while i < n {
+        if c.sections[i].tag == tag {
+            return Option.Some(c.sections[i])
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+// Return (absolute_offset, size) for `tag`, bounds-checked against `data`.
+pub fn section_range(data: [u8], c: Dat1Container, tag: u32) -> Option<(u64, u64)> {
+    if find_section(c, tag) is .Some(sec) {
+        let abs_off = c.base + sec.offset.to_u64()
+        let sz = sec.size.to_u64()
+        if abs_off + sz <= data.len() {
+            return Option.Some((abs_off, sz))
+        }
+    }
+    Option.None
+}
+
+pub fn slice_to_str(data: [u8], start: u64, end: u64) -> str {
+    if start >= end || end > data.len() {
+        return ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(end - start)
+    buf.push_bytes(data[start..end])
+    try { buf.to_str()? } catch { _ => "" }
+}
+
+// Read NUL-terminated UTF-8 string given a DAT1-relative offset.
+pub fn read_cstr_at(data: [u8], c: Dat1Container, rel_off: u32) -> str {
+    let p = c.base + rel_off.to_u64()
+    if p >= data.len() {
+        return ""
+    }
+    let e = p
+    while e < data.len() && data[e] != 0u8 {
+        e = e + 1u64
+    }
+    slice_to_str(data, p, e)
+}
+
+// Read NUL-terminated UTF-8 string relative to the end of the DAT1 header (string area start).
+pub fn read_cstr_in_string_area(data: [u8], c: Dat1Container, rel_off: u32) -> str {
+    let p = c.base + c.header_len + rel_off.to_u64()
+    if p >= data.len() {
+        return ""
+    }
+    let e = p
+    while e < data.len() && data[e] != 0u8 {
+        e = e + 1u64
+    }
+    slice_to_str(data, p, e)
+}
+
+// TOC / locator structures
+@derive(Copy, Show)
+pub struct TocSpan {
+    pub first_asset: u32,
+    pub asset_count: u32,
+}
+
+@derive(Show)
+pub struct TocArchive {
+    pub name: str,
+}
+
+@derive(Copy, Show)
+pub struct TocLocator {
+    pub asset_id: u64,
+    pub span: u32,
+    pub archive_idx: u32,
+    pub offset: u32,
+    pub size: u32,
+    pub header_offset: i32,
+}
+
+@derive(Show)
+pub struct TocIndex {
+    pub is_remastered: bool,
+    pub asset_ids: Vec<u64>,
+    pub spans: Vec<TocSpan>,
+    pub sizes: Vec<TocLocator>,
+    pub archives: Vec<TocArchive>,
+}
+
+priv fn read_fixed_cstr(data: [u8], start: u64, max_len: u64) -> str {
+    let end = start + max_len
+    if end > data.len() {
+        return ""
+    }
+    let e = start
+    while e < end && data[e] != 0u8 {
+        e = e + 1u64
+    }
+    slice_to_str(data, start, e)
+}
+
+// Parse an Insomniac TOC container (plain I29/I30 magic 0x34E89035 or zlib Remastered magic 0x77AF12AF).
+pub fn parse_toc_bytes(data: [u8]) -> TocIndex fails { std.Malformed } {
+    if data.len() < 8u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let magic = blender_blood.math3d.read_u32_le(data, 0u64)
+    let is_rm = magic == TOC_REMASTERED_MAGIC
+    let body_bytes: Vec<u8> = if is_rm {
+        let declared_sz = blender_blood.math3d.read_u32_le(data, 4u64).to_u64()
+        let opts = std.compress.deflate.Options.default()
+        opts.max_out = if declared_sz > 0u64 { declared_sz + 1024u64 } else { 256u64 * 1024u64 * 1024u64 }
+        opts.max_blocks = 1000000u64
+        opts.size_hint = declared_sz
+        let z_ok: Option<Vec<u8>> = try {
+            Option.Some(std.compress.deflate.inflate_zlib(data[8u64..data.len()], opts)?)
+        } catch {
+            _ => Option.None
+        }
+        if z_ok is .Some(zb) {
+            zb
+        } else if data.len() > 10u64 && data[8u64] == 0x78u8 {
+            // Remastered TOC uses a sync-flushed deflate stream (00 00 FF FF) without BFINAL=1 or Adler-32.
+            let max_raw = if declared_sz > 0u64 { declared_sz + 1024u64 } else { 256u64 * 1024u64 * 1024u64 }
+            let padded = std.bytes.Bytes.with_capacity(data.len() - 10u64 + 5u64)
+            padded.push_bytes(data[10u64..data.len()])
+            padded.push_byte(0x01u8)
+            padded.push_byte(0x00u8)
+            padded.push_byte(0x00u8)
+            padded.push_byte(0xFFu8)
+            padded.push_byte(0xFFu8)
+            let p_vec = padded.into_vec()
+            try {
+                std.compress.deflate.inflate_raw(p_vec.view_of(), max_raw)?
+            } catch {
+                _ => fail std.Malformed { at: 10u64 }
+            }
+        } else {
+            fail std.Malformed { at: 8u64 }
+        }
+    } else if magic == TOC_I29_MAGIC {
+        let out = Vec.with_capacity<u8>(data.len() - 8u64)
+        let k: u64 = 8u64
+        while k < data.len() {
+            out.push(data[k])
+            k = k + 1u64
+        }
+        out
+    } else if is_dat1_magic(data, 0u64) {
+        let out = Vec.with_capacity<u8>(data.len())
+        let k: u64 = 0u64
+        while k < data.len() {
+            out.push(data[k])
+            k = k + 1u64
+        }
+        out
+    } else {
+        fail std.Malformed { at: 0u64 }
+    }
+
+    let body = body_bytes.view_of()
+    let c = parse_dat1_at(body, 0u64)?
+
+    let asset_ids = Vec.new<u64>()
+    if section_range(body, c, TAG_TOC_ASSET_IDS) is .Some((off, sz)) {
+        let n = sz / 8u64
+        let i: u64 = 0u64
+        while i < n {
+            asset_ids.push(blender_blood.math3d.read_u64_le(body, off + i * 8u64))
+            i = i + 1u64
+        }
+    }
+
+    let spans = Vec.new<TocSpan>()
+    if section_range(body, c, TAG_TOC_SPANS) is .Some((off, sz)) {
+        let n = sz / 8u64
+        let i: u64 = 0u64
+        while i < n {
+            let at = off + i * 8u64
+            spans.push(TocSpan {
+                first_asset: blender_blood.math3d.read_u32_le(body, at),
+                asset_count: blender_blood.math3d.read_u32_le(body, at + 4u64),
+            })
+            i = i + 1u64
+        }
+    }
+
+    let sizes = Vec.new<TocLocator>()
+    let off_i20_opt = section_range(body, c, TAG_TOC_OFFSETS_I20)
+    if section_range(body, c, TAG_TOC_SIZES) is .Some((off, sz)) {
+        let has_i20_offs = off_i20_opt.is_some()
+        let i20_off_base: u64 = 0u64
+        let i20_off_sz: u64 = 0u64
+        if off_i20_opt is .Some((oo, os)) {
+            i20_off_base = oo
+            i20_off_sz = os
+        }
+        let stride: u64 = if has_i20_offs { 12u64 } else { 16u64 }
+        let n = sz / stride
+        sizes.reserve(n)
+        let span_idx: u64 = 0u64
+        let i: u64 = 0u64
+        while i < n {
+            while span_idx + 1u64 < spans.len()
+                && i >= (spans[span_idx].first_asset.to_u64() + spans[span_idx].asset_count.to_u64())
+            {
+                span_idx = span_idx + 1u64
+            }
+            let aid = if i < asset_ids.len() { asset_ids[i] } else { 0u64 }
+            let at = off + i * stride
+            if has_i20_offs && i * 8u64 + 8u64 <= i20_off_sz {
+                let oa = i20_off_base + i * 8u64
+                sizes.push(TocLocator {
+                    asset_id: aid,
+                    span: span_idx.to_u32(),
+                    archive_idx: blender_blood.math3d.read_u32_le(body, oa),
+                    offset: blender_blood.math3d.read_u32_le(body, oa + 4u64),
+                    size: blender_blood.math3d.read_u32_le(body, at + 4u64),
+                    header_offset: -1i32,
+                })
+            } else {
+                sizes.push(TocLocator {
+                    asset_id: aid,
+                    span: span_idx.to_u32(),
+                    archive_idx: blender_blood.math3d.read_u32_le(body, at + 4u64),
+                    offset: blender_blood.math3d.read_u32_le(body, at + 8u64),
+                    size: blender_blood.math3d.read_u32_le(body, at),
+                    header_offset: blender_blood.math3d.read_i32_le(body, at + 12u64),
+                })
+            }
+            i = i + 1u64
+        }
+    }
+
+    let archives = Vec.new<TocArchive>()
+    if section_range(body, c, TAG_TOC_ARCHIVES) is .Some((off, sz)) {
+        let entry_len: u64 = if is_rm { 72u64 } else { 66u64 }
+        let n = sz / entry_len
+        let i: u64 = 0u64
+        while i < n {
+            let at = off + i * entry_len
+            let name = read_fixed_cstr(body, at, 40u64)
+            archives.push(TocArchive { name })
+            i = i + 1u64
+        }
+    }
+
+    TocIndex {
+        is_remastered: is_rm,
+        asset_ids,
+        spans,
+        sizes,
+        archives,
+    }
+}
+
+// Find all span locators matching `asset_id` in `toc`.
+pub fn lookup_toc_asset(toc: TocIndex, asset_id: u64) -> Vec<TocLocator> {
+    let out = Vec.new<TocLocator>()
+    let i: u64 = 0u64
+    let n = toc.sizes.len()
+    while i < n {
+        if toc.sizes[i].asset_id == asset_id {
+            out.push(toc.sizes[i])
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+// Build a synthetic DAT1 container (for unit tests and synthetic fixtures).
+pub fn build_synthetic_dat1(
+    asset_type: u32,
+    sections: Vec<(u32, Vec<u8>)>,
+    strings: Vec<str>,
+    wrapped: bool,
+) -> Vec<u8> {
+    let sc = sections.len()
+    let header_len = 16u64 + 12u64 * sc
+
+    let str_buf = std.bytes.Bytes.new()
+    let si: u64 = 0u64
+    while si < strings.len() {
+        str_buf.push_str(strings[si])
+        str_buf.push_byte(0u8)
+        si = si + 1u64
+    }
+    while str_buf.len() % 4u64 != 0u64 {
+        str_buf.push_byte(0u8)
+    }
+
+    let body = std.bytes.Bytes.new()
+    let offsets = Vec.with_capacity<u32>(sc)
+    let base_data_off = header_len + str_buf.len()
+    let i: u64 = 0u64
+    while i < sc {
+        while (base_data_off + body.len()) % 16u64 != 0u64 {
+            body.push_byte(0u8)
+        }
+        offsets.push((base_data_off + body.len()).to_u32())
+        let (_, payload) = sections[i]
+        body.push_bytes(payload.view_of())
+        i = i + 1u64
+    }
+
+    let total_dat1 = base_data_off + body.len()
+    let out = std.bytes.Bytes.with_capacity(total_dat1 + (if wrapped { ASSET_WRAPPER_LEN } else { 0u64 }))
+    if wrapped {
+        out.push_u32_le(asset_type)
+        out.push_u32_le(total_dat1.to_u32())
+        let pad: u64 = 8u64
+        while pad < ASSET_WRAPPER_LEN {
+            out.push_byte(0u8)
+            pad = pad + 1u64
+        }
+    }
+    out.push_u32_le(DAT1_MAGIC)
+    out.push_u32_le(asset_type)
+    out.push_u32_le(total_dat1.to_u32())
+    out.push_u16_le(sc.to_u16())
+    out.push_u16_le(0u16)
+
+    let j: u64 = 0u64
+    while j < sc {
+        let (tag, payload) = sections[j]
+        out.push_u32_le(tag)
+        out.push_u32_le(offsets[j])
+        out.push_u32_le(payload.len().to_u32())
+        j = j + 1u64
+    }
+    out.push_bytes(str_buf.view_of())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
