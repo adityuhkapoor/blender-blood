@@ -736,7 +736,22 @@ static int bb_trace_occluded(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, float tma
     return 0;
 }
 
-static bb_v3 bb_trace_ray(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, uint32_t *rng, float *out_alpha) {
+typedef struct {
+    bb_v3 albedo;
+    bb_v3 normal;
+    bb_v3 world_pos;
+    float depth;
+    float valid;
+} bb_primary_aov;
+
+static bb_v3 bb_trace_ray(
+    const bb_pt_job *job,
+    bb_v3 ro,
+    bb_v3 rd,
+    uint32_t *rng,
+    float *out_alpha,
+    bb_primary_aov *out_aov
+) {
     bb_v3 radiance = v3(0.0f, 0.0f, 0.0f);
     bb_v3 throughput = v3(1.0f, 1.0f, 1.0f);
     float exposure = job->params[7];
@@ -745,6 +760,13 @@ static bb_v3 bb_trace_ray(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, uint32_t *rn
     if (max_bounces > 8u) max_bounces = 8u;
     int transparent = (job->flags & BB_PT_FLAG_TRANSPARENT) != 0u;
     *out_alpha = 1.0f;
+    if (out_aov) {
+        out_aov->albedo = v3(0.0f, 0.0f, 0.0f);
+        out_aov->normal = v3(0.0f, 0.0f, 0.0f);
+        out_aov->world_pos = v3(0.0f, 0.0f, 0.0f);
+        out_aov->depth = 1.0e20f;
+        out_aov->valid = 0.0f;
+    }
 
     for (uint32_t bounce = 0; bounce < max_bounces; ++bounce) {
         bb_hit hit;
@@ -846,6 +868,14 @@ static bb_v3 bb_trace_ray(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, uint32_t *rn
                     }
                 }
             }
+        }
+
+        if (bounce == 0u && out_aov) {
+            out_aov->albedo = base;
+            out_aov->normal = hit.nrm;
+            out_aov->world_pos = hit.pos;
+            out_aov->depth = hit.t;
+            out_aov->valid = 1.0f;
         }
 
         radiance = v3_add(radiance, v3_mul(throughput, emissive));
@@ -1023,6 +1053,9 @@ static bb_v3 bb_trace_ray(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, uint32_t *rn
 typedef struct {
     const bb_pt_job *job;
     float *hdr; // w * h * 4 (r,g,b,a)
+    float *aov_albedo;    // optional w * h * 4 (rgb, valid)
+    float *aov_normal;    // optional w * h * 4 (nrm, depth)
+    float *aov_world_pos; // optional w * h * 4 (pos, valid)
     bb_v3 cam_eye;
     bb_v3 cam_fwd;
     bb_v3 cam_right;
@@ -1042,12 +1075,18 @@ static void bb_pt_tile_worker(uint32_t tx, uint32_t ty, uint32_t x0, uint32_t y0
     uint32_t h = job->height;
     uint32_t spp = job->samples == 0u ? 1u : job->samples;
     float inv_spp = 1.0f / (float)spp;
+    int write_aov = (c->aov_albedo != NULL && c->aov_normal != NULL && c->aov_world_pos != NULL);
 
     for (uint32_t y = y0; y < y1; ++y) {
         for (uint32_t x = x0; x < x1; ++x) {
             uint32_t rng = bb_hash_u32(x * 1973u ^ y * 9277u ^ job->seed * 26699u ^ 0x9e3779b9u);
             bb_v3 acc = v3(0.0f, 0.0f, 0.0f);
             float alpha_acc = 0.0f;
+            bb_v3 alb_acc = v3(0.0f, 0.0f, 0.0f);
+            bb_v3 nrm_acc = v3(0.0f, 0.0f, 0.0f);
+            bb_v3 pos_acc = v3(0.0f, 0.0f, 0.0f);
+            float depth_acc = 0.0f;
+            float hit_count = 0.0f;
             for (uint32_t s = 0; s < spp; ++s) {
                 float jx = bb_rng_f32(&rng);
                 float jy = bb_rng_f32(&rng);
@@ -1076,19 +1115,362 @@ static void bb_pt_tile_worker(uint32_t tx, uint32_t ty, uint32_t x0, uint32_t y0
                     rd = v3_norm(v3_sub(focus_pt, ray_o));
                 }
                 float a = 1.0f;
-                bb_v3 col = bb_trace_ray(job, ray_o, rd, &rng, &a);
+                bb_primary_aov aov;
+                bb_v3 col = bb_trace_ray(job, ray_o, rd, &rng, &a, write_aov ? &aov : NULL);
                 // Firefly clamp
                 col.x = fminf(col.x, 16.0f);
                 col.y = fminf(col.y, 16.0f);
                 col.z = fminf(col.z, 16.0f);
                 acc = v3_add(acc, col);
                 alpha_acc += a;
+                if (write_aov && aov.valid > 0.5f) {
+                    alb_acc = v3_add(alb_acc, aov.albedo);
+                    nrm_acc = v3_add(nrm_acc, aov.normal);
+                    pos_acc = v3_add(pos_acc, aov.world_pos);
+                    depth_acc += aov.depth;
+                    hit_count += 1.0f;
+                }
             }
             size_t pi = ((size_t)y * (size_t)w + (size_t)x) * 4u;
             c->hdr[pi] = acc.x * inv_spp;
             c->hdr[pi + 1u] = acc.y * inv_spp;
             c->hdr[pi + 2u] = acc.z * inv_spp;
             c->hdr[pi + 3u] = clampf(alpha_acc * inv_spp, 0.0f, 1.0f);
+            if (write_aov) {
+                if (hit_count > 0.0f) {
+                    float inv_h = 1.0f / hit_count;
+                    bb_v3 nn = v3_norm(v3_scale(nrm_acc, inv_h));
+                    c->aov_albedo[pi] = alb_acc.x * inv_h;
+                    c->aov_albedo[pi + 1u] = alb_acc.y * inv_h;
+                    c->aov_albedo[pi + 2u] = alb_acc.z * inv_h;
+                    c->aov_albedo[pi + 3u] = 1.0f;
+                    c->aov_normal[pi] = nn.x;
+                    c->aov_normal[pi + 1u] = nn.y;
+                    c->aov_normal[pi + 2u] = nn.z;
+                    c->aov_normal[pi + 3u] = depth_acc * inv_h;
+                    c->aov_world_pos[pi] = pos_acc.x * inv_h;
+                    c->aov_world_pos[pi + 1u] = pos_acc.y * inv_h;
+                    c->aov_world_pos[pi + 2u] = pos_acc.z * inv_h;
+                    c->aov_world_pos[pi + 3u] = 1.0f;
+                } else {
+                    c->aov_albedo[pi] = 0.0f; c->aov_albedo[pi + 1u] = 0.0f;
+                    c->aov_albedo[pi + 2u] = 0.0f; c->aov_albedo[pi + 3u] = 0.0f;
+                    c->aov_normal[pi] = 0.0f; c->aov_normal[pi + 1u] = 0.0f;
+                    c->aov_normal[pi + 2u] = 0.0f; c->aov_normal[pi + 3u] = 1.0e20f;
+                    c->aov_world_pos[pi] = 0.0f; c->aov_world_pos[pi + 1u] = 0.0f;
+                    c->aov_world_pos[pi + 2u] = 0.0f; c->aov_world_pos[pi + 3u] = 0.0f;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPU SVGF Temporal Denoiser (mirrors Metal bb_svgf_* kernels)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    float eye[3];
+    float fov_deg;
+    float fwd[3];
+    float vp_r0[4];
+    float vp_r1[4];
+    float vp_r2[4];
+} bb_cpu_svgf_cam;
+
+typedef struct {
+    int valid;
+    uint32_t w;
+    uint32_t h;
+    size_t cap_floats;
+    float *prev_hdr;
+    float *prev_moments;
+    float *prev_albedo;
+    float *prev_normal;
+    float *accum_hdr;
+    float *accum_moments;
+    float *ping;
+    float *pong;
+    bb_cpu_svgf_cam prev_cam;
+} bb_cpu_svgf_state;
+
+#if defined(_WIN32)
+static SRWLOCK g_cpu_svgf_lock = SRWLOCK_INIT;
+static void bb_cpu_svgf_lock(void) { AcquireSRWLockExclusive(&g_cpu_svgf_lock); }
+static void bb_cpu_svgf_unlock(void) { ReleaseSRWLockExclusive(&g_cpu_svgf_lock); }
+#else
+static pthread_mutex_t g_cpu_svgf_mu = PTHREAD_MUTEX_INITIALIZER;
+static void bb_cpu_svgf_lock(void) { pthread_mutex_lock(&g_cpu_svgf_mu); }
+static void bb_cpu_svgf_unlock(void) { pthread_mutex_unlock(&g_cpu_svgf_mu); }
+#endif
+
+static bb_cpu_svgf_state g_cpu_svgf;
+
+void bb_cpu_svgf_reset(void) {
+    bb_cpu_svgf_lock();
+    g_cpu_svgf.valid = 0;
+    g_cpu_svgf.w = 0u;
+    g_cpu_svgf.h = 0u;
+    bb_cpu_svgf_unlock();
+}
+
+static inline float bb_cpu_luma(float r, float g, float b) {
+    return 0.2126f * r + 0.7152f * g + 0.0722f * b;
+}
+
+static int bb_cpu_svgf_ensure_locked(size_t npx) {
+    size_t need = npx * 4u;
+    if (g_cpu_svgf.cap_floats >= need && g_cpu_svgf.prev_hdr && g_cpu_svgf.pong) {
+        return 0;
+    }
+    free(g_cpu_svgf.prev_hdr);
+    free(g_cpu_svgf.prev_moments);
+    free(g_cpu_svgf.prev_albedo);
+    free(g_cpu_svgf.prev_normal);
+    free(g_cpu_svgf.accum_hdr);
+    free(g_cpu_svgf.accum_moments);
+    free(g_cpu_svgf.ping);
+    free(g_cpu_svgf.pong);
+    memset(&g_cpu_svgf, 0, sizeof(g_cpu_svgf));
+
+    g_cpu_svgf.prev_hdr      = (float *)calloc(need, sizeof(float));
+    g_cpu_svgf.prev_moments  = (float *)calloc(need, sizeof(float));
+    g_cpu_svgf.prev_albedo   = (float *)calloc(need, sizeof(float));
+    g_cpu_svgf.prev_normal   = (float *)calloc(need, sizeof(float));
+    g_cpu_svgf.accum_hdr     = (float *)calloc(need, sizeof(float));
+    g_cpu_svgf.accum_moments = (float *)calloc(need, sizeof(float));
+    g_cpu_svgf.ping          = (float *)calloc(need, sizeof(float));
+    g_cpu_svgf.pong          = (float *)calloc(need, sizeof(float));
+    if (!g_cpu_svgf.prev_hdr || !g_cpu_svgf.prev_moments || !g_cpu_svgf.prev_albedo ||
+        !g_cpu_svgf.prev_normal || !g_cpu_svgf.accum_hdr || !g_cpu_svgf.accum_moments ||
+        !g_cpu_svgf.ping || !g_cpu_svgf.pong) {
+        return -1;
+    }
+    g_cpu_svgf.cap_floats = need;
+    return 0;
+}
+
+static void bb_cpu_svgf_build_cam(bb_v3 eye, bb_v3 fwd, bb_v3 right, bb_v3 cup,
+                                  float fov_deg, float aspect, float tan_half_fov, bb_cpu_svgf_cam *out) {
+    float inv_x = 1.0f / fmaxf(aspect * tan_half_fov, 1.0e-5f);
+    float inv_y = 1.0f / fmaxf(tan_half_fov, 1.0e-5f);
+    out->eye[0] = eye.x; out->eye[1] = eye.y; out->eye[2] = eye.z;
+    out->fov_deg = fov_deg;
+    out->fwd[0] = fwd.x; out->fwd[1] = fwd.y; out->fwd[2] = fwd.z;
+    out->vp_r0[0] = right.x * inv_x; out->vp_r0[1] = right.y * inv_x; out->vp_r0[2] = right.z * inv_x;
+    out->vp_r0[3] = -v3_dot(right, eye) * inv_x;
+    out->vp_r1[0] = cup.x * inv_y; out->vp_r1[1] = cup.y * inv_y; out->vp_r1[2] = cup.z * inv_y;
+    out->vp_r1[3] = -v3_dot(cup, eye) * inv_y;
+    out->vp_r2[0] = fwd.x; out->vp_r2[1] = fwd.y; out->vp_r2[2] = fwd.z;
+    out->vp_r2[3] = -v3_dot(fwd, eye);
+}
+
+static int bb_cpu_svgf_is_teleport(const bb_cpu_svgf_cam *prev, const bb_cpu_svgf_cam *cur) {
+    float dx = cur->eye[0] - prev->eye[0];
+    float dy = cur->eye[1] - prev->eye[1];
+    float dz = cur->eye[2] - prev->eye[2];
+    if (dx * dx + dy * dy + dz * dz > 25.0f) return 1;
+    float df = cur->fwd[0] * prev->fwd[0] + cur->fwd[1] * prev->fwd[1] + cur->fwd[2] * prev->fwd[2];
+    if (df < 0.5f) return 1;
+    if (fabsf(cur->fov_deg - prev->fov_deg) > 15.0f) return 1;
+    return 0;
+}
+
+static int bb_cpu_env_disabled(const char *name) {
+    const char *v = getenv(name);
+    if (!v || v[0] == '\0') return 0;
+#if defined(_WIN32)
+    return (_stricmp(v, "0") == 0 || _stricmp(v, "false") == 0 ||
+            _stricmp(v, "off") == 0 || _stricmp(v, "no") == 0);
+#else
+    return (strcmp(v, "0") == 0 || strcasecmp(v, "false") == 0 ||
+            strcasecmp(v, "off") == 0 || strcasecmp(v, "no") == 0);
+#endif
+}
+
+typedef struct {
+    uint32_t w;
+    uint32_t h;
+    int reset;
+    int step;
+    const float *hdr;
+    const float *aov_albedo;
+    const float *aov_normal;
+    const float *aov_world_pos;
+    const float *prev_hdr;
+    const float *prev_moments;
+    const float *prev_albedo;
+    const float *prev_normal;
+    float *accum_hdr;
+    float *accum_moments;
+    float *src_cv;
+    float *dst_cv;
+    uint8_t *out_rgba;
+    bb_cpu_svgf_cam prev_cam;
+} bb_cpu_svgf_ctx;
+
+static void bb_cpu_svgf_temporal_worker(uint32_t y0, uint32_t y1, void *vctx) {
+    bb_cpu_svgf_ctx *c = (bb_cpu_svgf_ctx *)vctx;
+    uint32_t w = c->w, h = c->h;
+    const bb_cpu_svgf_cam *pc = &c->prev_cam;
+    for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            size_t ci = ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            float cr = c->hdr[ci], cg = c->hdr[ci + 1u], cb = c->hdr[ci + 2u], ca = c->hdr[ci + 3u];
+            float clum = bb_cpu_luma(cr, cg, cb);
+            float ar = c->aov_albedo[ci], ag = c->aov_albedo[ci + 1u], ab = c->aov_albedo[ci + 2u];
+            float av = c->aov_albedo[ci + 3u];
+            float nx_c = c->aov_normal[ci], ny_c = c->aov_normal[ci + 1u], nz_c = c->aov_normal[ci + 2u];
+            float wx = c->aov_world_pos[ci], wy = c->aov_world_pos[ci + 1u], wz = c->aov_world_pos[ci + 2u];
+            float wv = c->aov_world_pos[ci + 3u];
+
+            if (av < 0.5f || wv < 0.5f) {
+                c->accum_hdr[ci] = cr; c->accum_hdr[ci + 1u] = cg; c->accum_hdr[ci + 2u] = cb; c->accum_hdr[ci + 3u] = ca;
+                c->accum_moments[ci] = clum; c->accum_moments[ci + 1u] = clum * clum;
+                c->accum_moments[ci + 2u] = 1.0f; c->accum_moments[ci + 3u] = 0.0f;
+                c->dst_cv[ci] = cr; c->dst_cv[ci + 1u] = cg; c->dst_cv[ci + 2u] = cb; c->dst_cv[ci + 3u] = 0.0f;
+                continue;
+            }
+
+            float hr = 0.0f, hg = 0.0f, hb = 0.0f, hm1 = 0.0f, hm2 = 0.0f, hlen = 0.0f, wsum = 0.0f;
+            if (!c->reset) {
+                float cz = pc->vp_r2[0] * wx + pc->vp_r2[1] * wy + pc->vp_r2[2] * wz + pc->vp_r2[3];
+                if (cz > 1.0e-4f) {
+                    float ndc_x = (pc->vp_r0[0] * wx + pc->vp_r0[1] * wy + pc->vp_r0[2] * wz + pc->vp_r0[3]) / cz;
+                    float ndc_y = (pc->vp_r1[0] * wx + pc->vp_r1[1] * wy + pc->vp_r1[2] * wz + pc->vp_r1[3]) / cz;
+                    float uv_x = (ndc_x + 1.0f) * 0.5f;
+                    float uv_y = (1.0f - ndc_y) * 0.5f;
+                    if (uv_x >= 0.0f && uv_x <= 1.0f && uv_y >= 0.0f && uv_y <= 1.0f) {
+                        float px = uv_x * (float)w - 0.5f;
+                        float py = uv_y * (float)h - 0.5f;
+                        int ix = (int)floorf(px), iy = (int)floorf(py);
+                        float fx = px - (float)ix, fy = py - (float)iy;
+                        float rdx = wx - pc->eye[0], rdy = wy - pc->eye[1], rdz = wz - pc->eye[2];
+                        float reproj_dist = sqrtf(rdx * rdx + rdy * rdy + rdz * rdz);
+                        float z_tol = fmaxf(0.10f * fmaxf(reproj_dist, 0.1f), 0.04f);
+                        const int ox[4] = { 0, 1, 0, 1 };
+                        const int oy[4] = { 0, 0, 1, 1 };
+                        const float bw[4] = {
+                            (1.0f - fx) * (1.0f - fy), fx * (1.0f - fy),
+                            (1.0f - fx) * fy,          fx * fy
+                        };
+                        for (int k = 0; k < 4; ++k) {
+                            int qx = ix + ox[k], qy = iy + oy[k];
+                            if (qx < 0 || qx >= (int)w || qy < 0 || qy >= (int)h) continue;
+                            size_t qi = ((size_t)qy * (size_t)w + (size_t)qx) * 4u;
+                            if (c->prev_albedo[qi + 3u] < 0.5f) continue;
+                            float ndot = nx_c * c->prev_normal[qi] + ny_c * c->prev_normal[qi + 1u] + nz_c * c->prev_normal[qi + 2u];
+                            if (ndot < 0.85f) continue;
+                            if (fabsf(c->prev_normal[qi + 3u] - reproj_dist) > z_tol) continue;
+                            float dar = ar - c->prev_albedo[qi];
+                            float dag = ag - c->prev_albedo[qi + 1u];
+                            float dab = ab - c->prev_albedo[qi + 2u];
+                            if (dar * dar + dag * dag + dab * dab > 0.25f) continue;
+                            float wt = bw[k];
+                            if (wt <= 1.0e-5f) continue;
+                            hr += c->prev_hdr[qi] * wt;
+                            hg += c->prev_hdr[qi + 1u] * wt;
+                            hb += c->prev_hdr[qi + 2u] * wt;
+                            hm1 += c->prev_moments[qi] * wt;
+                            hm2 += c->prev_moments[qi + 1u] * wt;
+                            hlen += c->prev_moments[qi + 2u] * wt;
+                            wsum += wt;
+                        }
+                    }
+                }
+            }
+
+            float ocr = cr, ocg = cg, ocb = cb;
+            float m1 = clum, m2 = clum * clum, nlen = 1.0f, var = 1.0f;
+            if (wsum > 1.0e-4f) {
+                float iw = 1.0f / wsum;
+                hr *= iw; hg *= iw; hb *= iw; hm1 *= iw; hm2 *= iw;
+                nlen = fminf(hlen * iw + 1.0f, 32.0f);
+                float alpha = fmaxf(0.2f, 1.0f / nlen);
+                ocr = lerpf(hr, cr, alpha);
+                ocg = lerpf(hg, cg, alpha);
+                ocb = lerpf(hb, cb, alpha);
+                m1 = lerpf(hm1, clum, alpha);
+                m2 = lerpf(hm2, clum * clum, alpha);
+                var = clampf(m2 - m1 * m1, 0.0f, 16.0f);
+            }
+            c->accum_hdr[ci] = ocr; c->accum_hdr[ci + 1u] = ocg; c->accum_hdr[ci + 2u] = ocb; c->accum_hdr[ci + 3u] = ca;
+            c->accum_moments[ci] = m1; c->accum_moments[ci + 1u] = m2;
+            c->accum_moments[ci + 2u] = nlen; c->accum_moments[ci + 3u] = var;
+            c->dst_cv[ci] = ocr; c->dst_cv[ci + 1u] = ocg; c->dst_cv[ci + 2u] = ocb; c->dst_cv[ci + 3u] = var;
+        }
+    }
+}
+
+static void bb_cpu_svgf_atrous_worker(uint32_t y0, uint32_t y1, void *vctx) {
+    bb_cpu_svgf_ctx *c = (bb_cpu_svgf_ctx *)vctx;
+    uint32_t w = c->w, h = c->h;
+    int step = c->step;
+    const float kw[5] = { 1.0f, 4.0f, 6.0f, 4.0f, 1.0f };
+    for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            size_t ci = ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            if (c->aov_albedo[ci + 3u] < 0.5f) {
+                memcpy(c->dst_cv + ci, c->src_cv + ci, 4u * sizeof(float));
+                continue;
+            }
+            float cr = c->src_cv[ci], cg = c->src_cv[ci + 1u], cb = c->src_cv[ci + 2u];
+            float var_p = fmaxf(c->src_cv[ci + 3u], 0.0f);
+            float lum_p = bb_cpu_luma(cr, cg, cb);
+            float ar = c->aov_albedo[ci], ag = c->aov_albedo[ci + 1u], ab = c->aov_albedo[ci + 2u];
+            float nx_p = c->aov_normal[ci], ny_p = c->aov_normal[ci + 1u], nz_p = c->aov_normal[ci + 2u];
+            float z_p = c->aov_normal[ci + 3u];
+            float inv_sz = 1.0f / (0.08f * (float)step * fmaxf(z_p, 0.1f) + 1.0e-3f);
+            float inv_sl = 1.0f / (4.0f * sqrtf(var_p) + 0.05f);
+
+            float sr = 0.0f, sg = 0.0f, sb = 0.0f, sv = 0.0f, wsum = 0.0f;
+            for (int dy = -2; dy <= 2; ++dy) {
+                int qy = (int)y + dy * step;
+                if (qy < 0) qy = 0; else if (qy >= (int)h) qy = (int)h - 1;
+                float wy = kw[dy + 2];
+                for (int dx = -2; dx <= 2; ++dx) {
+                    int qx = (int)x + dx * step;
+                    if (qx < 0) qx = 0; else if (qx >= (int)w) qx = (int)w - 1;
+                    size_t qi = ((size_t)qy * (size_t)w + (size_t)qx) * 4u;
+                    if (c->aov_albedo[qi + 3u] < 0.5f) continue;
+                    float ndot = nx_p * c->aov_normal[qi] + ny_p * c->aov_normal[qi + 1u] + nz_p * c->aov_normal[qi + 2u];
+                    float wn = powf(fmaxf(0.0f, ndot), 16.0f);
+                    float wz = expf(-fabsf(z_p - c->aov_normal[qi + 3u]) * inv_sz);
+                    float qr = c->src_cv[qi], qg = c->src_cv[qi + 1u], qb = c->src_cv[qi + 2u];
+                    float wl = expf(-fabsf(lum_p - bb_cpu_luma(qr, qg, qb)) * inv_sl);
+                    float dar = ar - c->aov_albedo[qi];
+                    float dag = ag - c->aov_albedo[qi + 1u];
+                    float dab = ab - c->aov_albedo[qi + 2u];
+                    float wa = expf(-(dar * dar + dag * dag + dab * dab) * 16.0f);
+                    float wt = wy * kw[dx + 2] * wn * wz * wl * wa;
+                    sr += qr * wt; sg += qg * wt; sb += qb * wt;
+                    sv += (wt * wt) * fmaxf(c->src_cv[qi + 3u], 0.0f);
+                    wsum += wt;
+                }
+            }
+            if (wsum > 1.0e-6f) {
+                float iw = 1.0f / wsum;
+                c->dst_cv[ci] = sr * iw; c->dst_cv[ci + 1u] = sg * iw; c->dst_cv[ci + 2u] = sb * iw;
+                c->dst_cv[ci + 3u] = clampf(sv * (iw * iw), 0.0f, 16.0f);
+            } else {
+                memcpy(c->dst_cv + ci, c->src_cv + ci, 4u * sizeof(float));
+            }
+        }
+    }
+}
+
+static void bb_cpu_svgf_tonemap_worker(uint32_t y0, uint32_t y1, void *vctx) {
+    bb_cpu_svgf_ctx *c = (bb_cpu_svgf_ctx *)vctx;
+    uint32_t w = c->w;
+    for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            size_t ci = ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            bb_v3 mapped = bb_aces(v3(c->src_cv[ci], c->src_cv[ci + 1u], c->src_cv[ci + 2u]));
+            float alpha = c->hdr[ci + 3u];
+            c->out_rgba[ci] = bb_lin_to_srgb_u8(mapped.x);
+            c->out_rgba[ci + 1u] = bb_lin_to_srgb_u8(mapped.y);
+            c->out_rgba[ci + 2u] = bb_lin_to_srgb_u8(mapped.z);
+            c->out_rgba[ci + 3u] = (uint8_t)clampf(alpha * 255.0f + 0.5f, 0.0f, 255.0f);
         }
     }
 }
@@ -1173,9 +1555,27 @@ int32_t bb_cpu_trace_pt(const bb_pt_job *job, uint32_t requested_threads) {
         if (focus_dist < 1.0e-4f) focus_dist = 1.0f;
     }
 
+    int use_svgf = ((job->flags & BB_PT_FLAG_SVGF) != 0u) && !bb_cpu_env_disabled("BLENDER_BLOOD_SVGF");
+    float *aov_albedo = NULL;
+    float *aov_normal = NULL;
+    float *aov_world_pos = NULL;
+    if (use_svgf) {
+        aov_albedo = (float *)calloc(npx * 4u, sizeof(float));
+        aov_normal = (float *)calloc(npx * 4u, sizeof(float));
+        aov_world_pos = (float *)calloc(npx * 4u, sizeof(float));
+        if (!aov_albedo || !aov_normal || !aov_world_pos) {
+            free(aov_albedo); free(aov_normal); free(aov_world_pos);
+            aov_albedo = NULL; aov_normal = NULL; aov_world_pos = NULL;
+            use_svgf = 0;
+        }
+    }
+
     bb_pt_ctx pctx;
     pctx.job = job;
     pctx.hdr = hdr;
+    pctx.aov_albedo = aov_albedo;
+    pctx.aov_normal = aov_normal;
+    pctx.aov_world_pos = aov_world_pos;
     pctx.cam_eye = eye;
     pctx.cam_fwd = fwd;
     pctx.cam_right = right;
@@ -1187,14 +1587,79 @@ int32_t bb_cpu_trace_pt(const bb_pt_job *job, uint32_t requested_threads) {
 
     bb_mt_run_tiles_c(job->width, job->height, 16u, requested_threads, bb_pt_tile_worker, &pctx);
 
-    bb_tonemap_ctx tctx;
-    tctx.w = job->width;
-    tctx.h = job->height;
-    tctx.hdr = hdr;
-    tctx.out_rgba = job->out_rgba;
-    tctx.denoise = (job->flags & BB_PT_FLAG_DENOISE) != 0u;
-    bb_mt_run_rows_c(job->height, 16u, requested_threads, bb_tonemap_row_worker, &tctx);
+    if (use_svgf) {
+        bb_cpu_svgf_lock();
+        if (bb_cpu_svgf_ensure_locked(npx) == 0) {
+            bb_cpu_svgf_cam cur_cam;
+            bb_cpu_svgf_build_cam(eye, fwd, right, cup, fov_deg, pctx.aspect, pctx.tan_half_fov, &cur_cam);
+            int reset = (!g_cpu_svgf.valid ||
+                         (job->flags & BB_PT_FLAG_SVGF_RESET) != 0u ||
+                         g_cpu_svgf.w != job->width ||
+                         g_cpu_svgf.h != job->height ||
+                         bb_cpu_svgf_is_teleport(&g_cpu_svgf.prev_cam, &cur_cam)) ? 1 : 0;
 
+            bb_cpu_svgf_ctx sctx;
+            memset(&sctx, 0, sizeof(sctx));
+            sctx.w = job->width;
+            sctx.h = job->height;
+            sctx.reset = reset;
+            sctx.hdr = hdr;
+            sctx.aov_albedo = aov_albedo;
+            sctx.aov_normal = aov_normal;
+            sctx.aov_world_pos = aov_world_pos;
+            sctx.prev_hdr = g_cpu_svgf.prev_hdr;
+            sctx.prev_moments = g_cpu_svgf.prev_moments;
+            sctx.prev_albedo = g_cpu_svgf.prev_albedo;
+            sctx.prev_normal = g_cpu_svgf.prev_normal;
+            sctx.accum_hdr = g_cpu_svgf.accum_hdr;
+            sctx.accum_moments = g_cpu_svgf.accum_moments;
+            sctx.dst_cv = g_cpu_svgf.ping;
+            sctx.out_rgba = job->out_rgba;
+            sctx.prev_cam = g_cpu_svgf.prev_cam;
+
+            bb_mt_run_rows_c(job->height, 16u, requested_threads, bb_cpu_svgf_temporal_worker, &sctx);
+
+            const int steps[3] = { 1, 2, 4 };
+            float *src_cv = g_cpu_svgf.ping;
+            float *dst_cv = g_cpu_svgf.pong;
+            for (int it = 0; it < 3; ++it) {
+                sctx.step = steps[it];
+                sctx.src_cv = src_cv;
+                sctx.dst_cv = dst_cv;
+                bb_mt_run_rows_c(job->height, 16u, requested_threads, bb_cpu_svgf_atrous_worker, &sctx);
+                float *tmp = src_cv; src_cv = dst_cv; dst_cv = tmp;
+            }
+            sctx.src_cv = src_cv;
+            bb_mt_run_rows_c(job->height, 16u, requested_threads, bb_cpu_svgf_tonemap_worker, &sctx);
+
+            size_t copy_bytes = npx * 4u * sizeof(float);
+            memcpy(g_cpu_svgf.prev_hdr, g_cpu_svgf.accum_hdr, copy_bytes);
+            memcpy(g_cpu_svgf.prev_moments, g_cpu_svgf.accum_moments, copy_bytes);
+            memcpy(g_cpu_svgf.prev_albedo, aov_albedo, copy_bytes);
+            memcpy(g_cpu_svgf.prev_normal, aov_normal, copy_bytes);
+            g_cpu_svgf.prev_cam = cur_cam;
+            g_cpu_svgf.w = job->width;
+            g_cpu_svgf.h = job->height;
+            g_cpu_svgf.valid = 1;
+        } else {
+            use_svgf = 0;
+        }
+        bb_cpu_svgf_unlock();
+    }
+
+    if (!use_svgf) {
+        bb_tonemap_ctx tctx;
+        tctx.w = job->width;
+        tctx.h = job->height;
+        tctx.hdr = hdr;
+        tctx.out_rgba = job->out_rgba;
+        tctx.denoise = (job->flags & BB_PT_FLAG_DENOISE) != 0u;
+        bb_mt_run_rows_c(job->height, 16u, requested_threads, bb_tonemap_row_worker, &tctx);
+    }
+
+    free(aov_albedo);
+    free(aov_normal);
+    free(aov_world_pos);
     free(hdr);
     return 0;
 }

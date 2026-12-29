@@ -26,6 +26,7 @@ pub struct PtOptions {
     pub env_rot_deg: f64,
     pub denoise: bool,
     pub denoise_strength: f64,
+    pub svgf: bool,
     pub enable_floor: bool,
     pub floor_roughness: f64,
     pub floor_reflect: f64,
@@ -48,6 +49,7 @@ pub fn PtOptions.default() -> PtOptions {
         env_rot_deg: 0.0,
         denoise: true,
         denoise_strength: 1.0,
+        svgf: false,
         enable_floor: true,
         floor_roughness: 0.22,
         floor_reflect: 0.38,
@@ -1962,6 +1964,377 @@ pub fn denoise_hdr(mut buf: PtBuffer, strength: f64) {
     }
 }
 
+pub struct SvgfHistory {
+    pub valid: bool,
+    pub width: u32,
+    pub height: u32,
+    pub prev_hdr: Vec<f32>,     // 3 f32 / px
+    pub prev_moments: Vec<f32>, // 4 f32 / px (m1, m2, history_len, variance)
+    pub prev_albedo: Vec<f32>,  // 3 f32 / px
+    pub prev_normal: Vec<f32>,  // 3 f32 / px
+    pub prev_depth: Vec<f32>,   // 1 f32 / px
+    pub prev_eye: blender_blood.math3d.Vec3,
+    pub prev_fwd: blender_blood.math3d.Vec3,
+    pub prev_fov_deg: f64,
+    pub prev_vp_r0: [f64; 4],
+    pub prev_vp_r1: [f64; 4],
+    pub prev_vp_r2: [f64; 4],
+}
+
+pub fn SvgfHistory.empty() -> SvgfHistory {
+    SvgfHistory {
+        valid: false,
+        width: 0u32,
+        height: 0u32,
+        prev_hdr: Vec.new<f32>(),
+        prev_moments: Vec.new<f32>(),
+        prev_albedo: Vec.new<f32>(),
+        prev_normal: Vec.new<f32>(),
+        prev_depth: Vec.new<f32>(),
+        prev_eye: blender_blood.math3d.VEC3_ZERO,
+        prev_fwd: blender_blood.math3d.Vec3.new(0.0, 0.0, -1.0),
+        prev_fov_deg: 38.0,
+        prev_vp_r0: [1.0, 0.0, 0.0, 0.0],
+        prev_vp_r1: [0.0, 1.0, 0.0, 0.0],
+        prev_vp_r2: [0.0, 0.0, -1.0, 0.0],
+    }
+}
+
+pub fn svgf_reset(mut hist: SvgfHistory) {
+    hist.valid = false
+    hist.width = 0u32
+    hist.height = 0u32
+}
+
+priv fn svgf_luma(r: f64, g: f64, b: f64) -> f64 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+priv fn svgf_cam_basis(
+    cam: blender_blood.render.CameraSpec,
+    width: u32,
+    height: u32,
+) -> (blender_blood.math3d.Vec3, blender_blood.math3d.Vec3, blender_blood.math3d.Vec3, f64, f64) {
+    let fwd = cam.target.sub(cam.eye).normalize()
+    let up_ref = if cam.up.length_sq() > 1.0e-6 { cam.up } else { blender_blood.math3d.VEC3_Y }
+    let right = fwd.cross(up_ref).normalize()
+    let cup = right.cross(fwd)
+    let fov_deg = if cam.fov_deg > 1.0 { cam.fov_deg } else { 38.0 }
+    let tan_half_fov = std.f64.tan(blender_blood.math3d.deg_to_rad(fov_deg * 0.5))
+    let aspect = if height > 0u32 { width.to_f64() / height.to_f64() } else { 1.0 }
+    (fwd, right, cup, aspect, tan_half_fov)
+}
+
+// Pure-Blood SVGF temporal denoiser (mirrors Metal/CPU C kernels).
+// Reprojects primary-hit world position through prev_cam_vp, rejects disocclusions
+// by normal dot + relative depth + albedo, blends EMA (alpha=0.2) with clamped
+// variance moments, and executes a 3-iteration edge-stopping A-Trous wavelet pass.
+pub fn svgf_filter_hdr(
+    mut buf: PtBuffer,
+    mut hist: SvgfHistory,
+    cam: blender_blood.render.CameraSpec,
+    reset_in: bool,
+    strength: f64,
+) {
+    if buf.width < 4u32 || buf.height < 4u32 {
+        return
+    }
+    let w = buf.width.to_u64()
+    let h = buf.height.to_u64()
+    let npx = w * h
+    let (fwd, right, cup, aspect, tan_half_fov) = svgf_cam_basis(cam, buf.width, buf.height)
+    let inv_x = 1.0 / std.f64.max(aspect * tan_half_fov, 1.0e-5)
+    let inv_y = 1.0 / std.f64.max(tan_half_fov, 1.0e-5)
+    let fov_deg = if cam.fov_deg > 1.0 { cam.fov_deg } else { 38.0 }
+
+    let teleport = if hist.valid {
+        let d = cam.eye.sub(hist.prev_eye)
+        d.length_sq() > 25.0 || fwd.dot(hist.prev_fwd) < 0.5 || std.f64.abs(fov_deg - hist.prev_fov_deg) > 15.0
+    } else {
+        true
+    }
+    let do_reset = reset_in || !hist.valid || hist.width != buf.width || hist.height != buf.height || teleport
+
+    let accum_hdr = Vec.filled<f32>(npx * 3u64, 0.0f32)
+    let accum_moments = Vec.filled<f32>(npx * 4u64, 0.0f32)
+    let ping = Vec.filled<f32>(npx * 4u64, 0.0f32)
+    let pong = Vec.filled<f32>(npx * 4u64, 0.0f32)
+
+    // Pass 1: temporal reprojection & moment clamping
+    let y: u64 = 0u64
+    while y < h {
+        let ndc_y = 1.0 - ((y.to_f64() + 0.5) / h.to_f64()) * 2.0
+        let x: u64 = 0u64
+        while x < w {
+            let ndc_x = ((x.to_f64() + 0.5) / w.to_f64()) * 2.0 - 1.0
+            let ci = y * w + x
+            let ci3 = ci * 3u64
+            let ci4 = ci * 4u64
+            let cr = buf.hdr[ci3].to_f64()
+            let cg = buf.hdr[ci3 + 1u64].to_f64()
+            let cb = buf.hdr[ci3 + 2u64].to_f64()
+            let clum = svgf_luma(cr, cg, cb)
+            let nr = buf.normal[ci3].to_f64()
+            let ng = buf.normal[ci3 + 1u64].to_f64()
+            let nb = buf.normal[ci3 + 2u64].to_f64()
+            let z_c = buf.depth[ci].to_f64()
+            let cur_valid = (nr * nr + ng * ng + nb * nb) >= 0.01 && z_c < 1.0e18
+
+            if !cur_valid {
+                accum_hdr[ci3] = cr.to_f32()
+                accum_hdr[ci3 + 1u64] = cg.to_f32()
+                accum_hdr[ci3 + 2u64] = cb.to_f32()
+                accum_moments[ci4] = clum.to_f32()
+                accum_moments[ci4 + 1u64] = (clum * clum).to_f32()
+                accum_moments[ci4 + 2u64] = 1.0f32
+                accum_moments[ci4 + 3u64] = 0.0f32
+                ping[ci4] = cr.to_f32()
+                ping[ci4 + 1u64] = cg.to_f32()
+                ping[ci4 + 2u64] = cb.to_f32()
+                ping[ci4 + 3u64] = 0.0f32
+                x = x + 1u64
+                continue
+            }
+
+            let hr = 0.0; let hg = 0.0; let hb = 0.0
+            let hm1 = 0.0; let hm2 = 0.0; let hlen = 0.0
+            let wsum = 0.0
+
+            if !do_reset {
+                let rd = fwd
+                    .add(right.scale(ndc_x * aspect * tan_half_fov))
+                    .add(cup.scale(ndc_y * tan_half_fov))
+                    .normalize()
+                let wp = cam.eye.add(rd.scale(z_c))
+                let cz = hist.prev_vp_r2[0u64] * wp.x + hist.prev_vp_r2[1u64] * wp.y + hist.prev_vp_r2[2u64] * wp.z + hist.prev_vp_r2[3u64]
+                if cz > 1.0e-4 {
+                    let p_ndc_x = (hist.prev_vp_r0[0u64] * wp.x + hist.prev_vp_r0[1u64] * wp.y + hist.prev_vp_r0[2u64] * wp.z + hist.prev_vp_r0[3u64]) / cz
+                    let p_ndc_y = (hist.prev_vp_r1[0u64] * wp.x + hist.prev_vp_r1[1u64] * wp.y + hist.prev_vp_r1[2u64] * wp.z + hist.prev_vp_r1[3u64]) / cz
+                    let uv_x = (p_ndc_x + 1.0) * 0.5
+                    let uv_y = (1.0 - p_ndc_y) * 0.5
+                    if uv_x >= 0.0 && uv_x <= 1.0 && uv_y >= 0.0 && uv_y <= 1.0 {
+                        let px = uv_x * w.to_f64() - 0.5
+                        let py = uv_y * h.to_f64() - 0.5
+                        let ix = std.f64.floor(px).to_i64()
+                        let iy = std.f64.floor(py).to_i64()
+                        let fx = px - ix.to_f64()
+                        let fy = py - iy.to_f64()
+                        let reproj_dist = wp.sub(hist.prev_eye).length()
+                        let z_tol = std.f64.max(0.10 * std.f64.max(reproj_dist, 0.1), 0.04)
+                        let ar = buf.albedo[ci3].to_f64()
+                        let ag = buf.albedo[ci3 + 1u64].to_f64()
+                        let ab = buf.albedo[ci3 + 2u64].to_f64()
+                        let wi_h = w.to_i64()
+                        let hi_h = h.to_i64()
+                        let ox: [i64; 4] = [0i64, 1i64, 0i64, 1i64]
+                        let oy: [i64; 4] = [0i64, 0i64, 1i64, 1i64]
+                        let bw: [f64; 4] = [
+                            (1.0 - fx) * (1.0 - fy),
+                            fx * (1.0 - fy),
+                            (1.0 - fx) * fy,
+                            fx * fy,
+                        ]
+                        let k: u64 = 0u64
+                        while k < 4u64 {
+                            let qx = ix + ox[k]
+                            let qy = iy + oy[k]
+                            if qx >= 0i64 && qx < wi_h && qy >= 0i64 && qy < hi_h {
+                                let qi = qy.to_u64() * w + qx.to_u64()
+                                let qi3 = qi * 3u64
+                                let qi4 = qi * 4u64
+                                let pnr = hist.prev_normal[qi3].to_f64()
+                                let png = hist.prev_normal[qi3 + 1u64].to_f64()
+                                let pnb = hist.prev_normal[qi3 + 2u64].to_f64()
+                                if (pnr * pnr + png * png + pnb * pnb) >= 0.01 {
+                                    let ndot = nr * pnr + ng * png + nb * pnb
+                                    let pz = hist.prev_depth[qi].to_f64()
+                                    let dar = ar - hist.prev_albedo[qi3].to_f64()
+                                    let dag = ag - hist.prev_albedo[qi3 + 1u64].to_f64()
+                                    let dab = ab - hist.prev_albedo[qi3 + 2u64].to_f64()
+                                    if ndot >= 0.85 && std.f64.abs(pz - reproj_dist) <= z_tol && (dar * dar + dag * dag + dab * dab) <= 0.25 {
+                                        let wt = bw[k]
+                                        if wt > 1.0e-5 {
+                                            hr = hr + hist.prev_hdr[qi3].to_f64() * wt
+                                            hg = hg + hist.prev_hdr[qi3 + 1u64].to_f64() * wt
+                                            hb = hb + hist.prev_hdr[qi3 + 2u64].to_f64() * wt
+                                            hm1 = hm1 + hist.prev_moments[qi4].to_f64() * wt
+                                            hm2 = hm2 + hist.prev_moments[qi4 + 1u64].to_f64() * wt
+                                            hlen = hlen + hist.prev_moments[qi4 + 2u64].to_f64() * wt
+                                            wsum = wsum + wt
+                                        }
+                                    }
+                                }
+                            }
+                            k = k + 1u64
+                        }
+                    }
+                }
+            }
+
+            let ocr = cr; let ocg = cg; let ocb = cb
+            let m1 = clum; let m2 = clum * clum
+            let nlen = 1.0
+            let var = 1.0
+            if wsum > 1.0e-4 {
+                let iw = 1.0 / wsum
+                hr = hr * iw; hg = hg * iw; hb = hb * iw
+                hm1 = hm1 * iw; hm2 = hm2 * iw
+                nlen = std.f64.min(hlen * iw + 1.0, 32.0)
+                let alpha = std.f64.max(0.2, 1.0 / nlen)
+                ocr = blender_blood.math3d.lerp_f64(hr, cr, alpha)
+                ocg = blender_blood.math3d.lerp_f64(hg, cg, alpha)
+                ocb = blender_blood.math3d.lerp_f64(hb, cb, alpha)
+                m1 = blender_blood.math3d.lerp_f64(hm1, clum, alpha)
+                m2 = blender_blood.math3d.lerp_f64(hm2, clum * clum, alpha)
+                var = blender_blood.math3d.clamp_f64(m2 - m1 * m1, 0.0, 16.0)
+            }
+            accum_hdr[ci3] = ocr.to_f32()
+            accum_hdr[ci3 + 1u64] = ocg.to_f32()
+            accum_hdr[ci3 + 2u64] = ocb.to_f32()
+            accum_moments[ci4] = m1.to_f32()
+            accum_moments[ci4 + 1u64] = m2.to_f32()
+            accum_moments[ci4 + 2u64] = nlen.to_f32()
+            accum_moments[ci4 + 3u64] = var.to_f32()
+            ping[ci4] = ocr.to_f32()
+            ping[ci4 + 1u64] = ocg.to_f32()
+            ping[ci4 + 2u64] = ocb.to_f32()
+            ping[ci4 + 3u64] = var.to_f32()
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+
+    // Save pre-A-Trous history for next frame
+    let prev_alb = Vec.with_capacity<f32>(npx * 3u64)
+    let prev_nrm = Vec.with_capacity<f32>(npx * 3u64)
+    let prev_dep = Vec.with_capacity<f32>(npx)
+    let ci_copy: u64 = 0u64
+    while ci_copy < npx * 3u64 {
+        prev_alb.push(buf.albedo[ci_copy])
+        prev_nrm.push(buf.normal[ci_copy])
+        ci_copy = ci_copy + 1u64
+    }
+    let cd_copy: u64 = 0u64
+    while cd_copy < npx {
+        prev_dep.push(buf.depth[cd_copy])
+        cd_copy = cd_copy + 1u64
+    }
+    hist.prev_hdr = accum_hdr
+    hist.prev_moments = accum_moments
+    hist.prev_albedo = prev_alb
+    hist.prev_normal = prev_nrm
+    hist.prev_depth = prev_dep
+    hist.prev_eye = cam.eye
+    hist.prev_fwd = fwd
+    hist.prev_fov_deg = fov_deg
+    hist.prev_vp_r0 = [right.x * inv_x, right.y * inv_x, right.z * inv_x, -right.dot(cam.eye) * inv_x]
+    hist.prev_vp_r1 = [cup.x * inv_y, cup.y * inv_y, cup.z * inv_y, -cup.dot(cam.eye) * inv_y]
+    hist.prev_vp_r2 = [fwd.x, fwd.y, fwd.z, -fwd.dot(cam.eye)]
+    hist.width = buf.width
+    hist.height = buf.height
+    hist.valid = true
+
+    // Pass 2 (x3): edge-stopping A-Trous wavelet filter (steps 1, 2, 4)
+    let str_c = blender_blood.math3d.clamp_f64(strength, 0.25, 3.0)
+    let kw: [f64; 5] = [1.0, 4.0, 6.0, 4.0, 1.0]
+    let steps: [i64; 3] = [1i64, 2i64, 4i64]
+    let wi = buf.width.to_i64()
+    let hi = buf.height.to_i64()
+
+    let pass: u64 = 0u64
+    while pass < 3u64 {
+        let step = steps[pass]
+        let yy: i64 = 0i64
+        while yy < hi {
+            let xx: i64 = 0i64
+            while xx < wi {
+                let ci = yy.to_u64() * w + xx.to_u64()
+                let ci3 = ci * 3u64
+                let ci4 = ci * 4u64
+                let n_p_x = buf.normal[ci3].to_f64()
+                let n_p_y = buf.normal[ci3 + 1u64].to_f64()
+                let n_p_z = buf.normal[ci3 + 2u64].to_f64()
+                if (n_p_x * n_p_x + n_p_y * n_p_y + n_p_z * n_p_z) < 0.01 {
+                    pong[ci4] = ping[ci4]; pong[ci4 + 1u64] = ping[ci4 + 1u64]
+                    pong[ci4 + 2u64] = ping[ci4 + 2u64]; pong[ci4 + 3u64] = ping[ci4 + 3u64]
+                    xx = xx + 1i64
+                    continue
+                }
+                let cr = ping[ci4].to_f64()
+                let cg = ping[ci4 + 1u64].to_f64()
+                let cb = ping[ci4 + 2u64].to_f64()
+                let var_p = std.f64.max(ping[ci4 + 3u64].to_f64(), 0.0)
+                let lum_p = svgf_luma(cr, cg, cb)
+                let z_p = buf.depth[ci].to_f64()
+                let ar = buf.albedo[ci3].to_f64()
+                let ag = buf.albedo[ci3 + 1u64].to_f64()
+                let ab = buf.albedo[ci3 + 2u64].to_f64()
+                let inv_sz = 1.0 / (0.08 * step.to_f64() * std.f64.max(z_p, 0.1) + 1.0e-3)
+                let inv_sl = 1.0 / (4.0 * str_c * std.f64.sqrt(var_p) + 0.05)
+
+                let sr = 0.0; let sg = 0.0; let sb = 0.0; let sv = 0.0; let wsum = 0.0
+                let dy: i64 = -2i64
+                while dy <= 2i64 {
+                    let qy = yy + dy * step
+                    if qy < 0i64 { qy = 0i64 } else if qy >= hi { qy = hi - 1i64 }
+                    let wy = kw[(dy + 2i64).to_u64()]
+                    let dx: i64 = -2i64
+                    while dx <= 2i64 {
+                        let qx = xx + dx * step
+                        if qx < 0i64 { qx = 0i64 } else if qx >= wi { qx = wi - 1i64 }
+                        let qi = qy.to_u64() * w + qx.to_u64()
+                        let qi3 = qi * 3u64
+                        let qi4 = qi * 4u64
+                        let n_q_x = buf.normal[qi3].to_f64()
+                        let n_q_y = buf.normal[qi3 + 1u64].to_f64()
+                        let n_q_z = buf.normal[qi3 + 2u64].to_f64()
+                        if (n_q_x * n_q_x + n_q_y * n_q_y + n_q_z * n_q_z) >= 0.01 {
+                            let nd = std.f64.max(0.0, n_p_x * n_q_x + n_p_y * n_q_y + n_p_z * n_q_z)
+                            let wn = std.f64.pow(nd, 16.0)
+                            let wz = gauss_exp(std.f64.abs(z_p - buf.depth[qi].to_f64()) * inv_sz)
+                            let qr = ping[qi4].to_f64(); let qg = ping[qi4 + 1u64].to_f64(); let qb = ping[qi4 + 2u64].to_f64()
+                            let wl = gauss_exp(std.f64.abs(lum_p - svgf_luma(qr, qg, qb)) * inv_sl)
+                            let dar = ar - buf.albedo[qi3].to_f64()
+                            let dag = ag - buf.albedo[qi3 + 1u64].to_f64()
+                            let dab = ab - buf.albedo[qi3 + 2u64].to_f64()
+                            let wa = gauss_exp((dar * dar + dag * dag + dab * dab) * 16.0)
+                            let wt = wy * kw[(dx + 2i64).to_u64()] * wn * wz * wl * wa
+                            sr = sr + qr * wt; sg = sg + qg * wt; sb = sb + qb * wt
+                            sv = sv + (wt * wt) * std.f64.max(ping[qi4 + 3u64].to_f64(), 0.0)
+                            wsum = wsum + wt
+                        }
+                        dx = dx + 1i64
+                    }
+                    dy = dy + 1i64
+                }
+                let out_r = if wsum > 1.0e-6 { sr / wsum } else { cr }
+                let out_g = if wsum > 1.0e-6 { sg / wsum } else { cg }
+                let out_b = if wsum > 1.0e-6 { sb / wsum } else { cb }
+                let out_v = if wsum > 1.0e-6 { blender_blood.math3d.clamp_f64(sv / (wsum * wsum), 0.0, 16.0) } else { var_p }
+                pong[ci4] = out_r.to_f32(); pong[ci4 + 1u64] = out_g.to_f32()
+                pong[ci4 + 2u64] = out_b.to_f32(); pong[ci4 + 3u64] = out_v.to_f32()
+                xx = xx + 1i64
+            }
+            yy = yy + 1i64
+        }
+        let tmp_buf = move ping
+        ping = move pong
+        pong = move tmp_buf
+        pass = pass + 1u64
+    }
+
+    // After 3 swaps, `ping` holds the final filtered HDR result.
+    let p_i: u64 = 0u64
+    while p_i < npx {
+        let i3 = p_i * 3u64
+        let i4 = p_i * 4u64
+        buf.hdr[i3] = ping[i4]
+        buf.hdr[i3 + 1u64] = ping[i4 + 1u64]
+        buf.hdr[i3 + 2u64] = ping[i4 + 2u64]
+        p_i = p_i + 1u64
+    }
+}
+
 // Tone-map linear HDR buffer with exposure + ACES filmic curve into RGBA8 Framebuffer.
 pub fn tonemap_to_framebuffer(buf: PtBuffer, exposure_ev: f64, transparent_bg: bool) -> blender_blood.render.Framebuffer {
     let fb = blender_blood.render.Framebuffer.new(buf.width, buf.height)
@@ -2006,7 +2379,10 @@ pub fn pathtrace_scene_hdr(
     let bvh = build_pt_bvh(sc)
     // Single tile dispatch point — ready to swap to multi-threaded/GPU backend post-merge.
     pathtrace_tile(bvh, sc, extras, cam, width, height, opts, env, lights, 0u32, 0u32, width, height, mut buf)
-    if opts.denoise {
+    if opts.svgf {
+        let hist = SvgfHistory.empty()
+        svgf_filter_hdr(mut buf, mut hist, cam, true, opts.denoise_strength)
+    } else if opts.denoise {
         denoise_hdr(mut buf, opts.denoise_strength)
     }
     buf
@@ -2427,6 +2803,8 @@ pub fn run_pathtrace(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std
         }
         if a == "--denoise" { opts.denoise = true; i = i + 1u64; continue }
         if a == "--no-denoise" { opts.denoise = false; i = i + 1u64; continue }
+        if a == "--svgf" { opts.svgf = true; i = i + 1u64; continue }
+        if a == "--no-svgf" { opts.svgf = false; i = i + 1u64; continue }
         if a == "--floor" { opts.enable_floor = true; i = i + 1u64; continue }
         if a == "--no-floor" { opts.enable_floor = false; i = i + 1u64; continue }
         if a == "--transparent" { opts.transparent_bg = true; i = i + 1u64; continue }
@@ -2437,13 +2815,16 @@ pub fn run_pathtrace(args: Vec<str>) -> i32 needs { std.sys.Env, std.sys.Fs, std
     }
 
     if in_path.is_empty() || out_path.is_empty() {
-        std.sys.Stdio.eprintln("blender-blood pathtrace: usage: blender-blood pathtrace <in> <out.png> [--width W] [--height H] [--samples N] [--bounces N] [--angle DEG] [--elevation DEG] [--preset studio|product|dramatic|rim|neutral] [--hdri file.hdr] [--denoise|--no-denoise] [--transparent] [--exposure EV]")
+        std.sys.Stdio.eprintln("blender-blood pathtrace: usage: blender-blood pathtrace <in> <out.png> [--width W] [--height H] [--samples N] [--bounces N] [--angle DEG] [--elevation DEG] [--preset studio|product|dramatic|rim|neutral] [--hdri file.hdr] [--denoise|--no-denoise] [--svgf|--no-svgf] [--transparent] [--exposure EV]")
         return 2i32
     }
 
     if bg_opt is .Some(rgb) {
         opts.bg_top = rgb
         opts.bg_bot = rgb
+    }
+    if opts.svgf && blender_blood.render_backend.env_svgf_disabled() {
+        opts.svgf = false
     }
 
     let .Some(scene) = blender_blood.shoot.load_render_scene_posed(

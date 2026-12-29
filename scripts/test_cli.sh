@@ -583,6 +583,7 @@ pass "keyframe animation export (glTF 2.0 animations[]), inspect, and --anim/--f
 "$BIN" info | grep -q "gpu=" || fail "info missing gpu="
 "$BIN" gpu-info --json | grep -q '"cpu_threads":' || fail "gpu-info --json missing cpu_threads"
 "$BIN" gpu-info --json | grep -q '"metal":' || fail "gpu-info --json missing metal"
+"$BIN" gpu-info --json | grep -q '"hwrt_enabled":' || fail "gpu-info --json missing hwrt_enabled"
 "$BIN" gpu-info --json | grep -q '"cuda":' || fail "gpu-info --json missing cuda"
 "$BIN" gpu-info --json | grep -q '"vulkan":' || fail "gpu-info --json missing vulkan"
 "$BIN" mt-render "$TMP/sphere.glb" "$TMP/mt1.png" --width 96 --height 96 --samples 4 --bounces 3 --threads 1 --gpu cpu --timing | grep -q '"backend":"cpu"'
@@ -657,6 +658,22 @@ pass "pathtrace subcommand + --engine pathtrace on render and shots"
 "$BIN" film "$TMP/demo_film.json" "$TMP/film_mt.png" --engine mt --gpu cpu --threads 2 --shot 01 --frame 0 --width 96 --height 72 --samples 2 --bounces 2
 [ -s "$TMP/film_mt.png" ] || fail "film mt PNG empty"
 "$BIN" inspect "$TMP/film_mt.png" | grep -q '"format": "png"' || fail "film_mt.png invalid PNG"
+
+# Multi-frame film with SVGF enabled (default for mt multi-frame), disabled via --no-svgf / BLENDER_BLOOD_SVGF=0, and SW BVH override
+"$BIN" film "$TMP/demo_film.json" "$TMP/film_svgf_frames" --engine mt --gpu auto --width 96 --height 72 --samples 2 --bounces 2 --svgf > "$TMP/film_svgf_report.json"
+grep -q '"svgf":true' "$TMP/film_svgf_report.json" || fail "film --svgf report missing svgf:true: $(cat "$TMP/film_svgf_report.json")"
+grep -q '"hwrt":' "$TMP/film_svgf_report.json" || fail "film --svgf report missing hwrt: $(cat "$TMP/film_svgf_report.json")"
+[ -s "$TMP/film_svgf_frames/frame_0000.png" ] || fail "film svgf frames missing frame_0000.png"
+[ -s "$TMP/film_svgf_frames/frame_0011.png" ] || fail "film svgf frames missing frame_0011.png"
+BLENDER_BLOOD_HWRT=0 "$BIN" film "$TMP/demo_film.json" "$TMP/film_sw_frames" --engine mt --gpu auto --width 64 --height 48 --samples 1 --bounces 2 --start-frame 0 --end-frame 3 > "$TMP/film_sw_report.json"
+grep -q '"hwrt":false' "$TMP/film_sw_report.json" || fail "BLENDER_BLOOD_HWRT=0 report expected hwrt:false: $(cat "$TMP/film_sw_report.json")"
+grep -q '"svgf":true' "$TMP/film_sw_report.json" || fail "film multi-frame mt default expected svgf:true: $(cat "$TMP/film_sw_report.json")"
+BLENDER_BLOOD_SVGF=0 "$BIN" film "$TMP/demo_film.json" "$TMP/film_nosvgf.png" --engine mt --gpu auto --shot 01 --frame 0 --width 64 --height 48 --samples 1 --bounces 2 --svgf > "$TMP/film_nosvgf_report.json"
+grep -q '"svgf":false' "$TMP/film_nosvgf_report.json" || fail "BLENDER_BLOOD_SVGF=0 report expected svgf:false: $(cat "$TMP/film_nosvgf_report.json")"
+"$BIN" film "$TMP/demo_film.json" "$TMP/film_nosvgf2.png" --engine mt --gpu auto --shot 01 --frame 0 --width 64 --height 48 --samples 1 --bounces 2 --no-svgf > "$TMP/film_nosvgf2_report.json"
+grep -q '"svgf":false' "$TMP/film_nosvgf2_report.json" || fail "film --no-svgf report expected svgf:false: $(cat "$TMP/film_nosvgf2_report.json")"
+"$BIN" pathtrace "$TMP/sphere.glb" "$TMP/pt_svgf.png" --width 64 --height 64 --samples 2 --bounces 2 --svgf
+[ -s "$TMP/pt_svgf.png" ] || fail "pathtrace --svgf output empty"
 
 # Frame directory dump
 "$BIN" film "$TMP/demo_film.json" "$TMP/film_frames" --engine raster --shot 02 --width 96 --height 72 --quiet

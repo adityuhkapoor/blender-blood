@@ -23,6 +23,8 @@ pub const TEX_META_INTS: u64 = 4u64
 pub const FLAG_TRANSPARENT: u32 = 1u32
 pub const FLAG_DENOISE: u32 = 2u32
 pub const FLAG_FLOOR: u32 = 4u32
+pub const FLAG_SVGF: u32 = 8u32
+pub const FLAG_SVGF_RESET: u32 = 16u32
 
 pub const TEX_FLAG_RGB8: u32 = 1u32
 pub const TEX_FLAG_LINEAR: u32 = 2u32
@@ -36,6 +38,11 @@ pub shareable extern service NativeBackend {
     fn gpu_cuda_available() -> i32 = "bb_gpu_cuda_available";
     fn gpu_vulkan_available() -> i32 = "bb_gpu_vulkan_available";
     fn gpu_metal_available() -> i32 = "bb_gpu_metal_available";
+    fn gpu_metal_hwrt_enabled() -> i32 = "bb_gpu_metal_hwrt_enabled";
+    fn gpu_metal_blas_cache_hits() -> u64 = "bb_gpu_metal_blas_cache_hits";
+    fn gpu_metal_blas_builds() -> u64 = "bb_gpu_metal_blas_builds";
+    fn gpu_metal_set_hwrt_override(mode: i32) -> () = "bb_gpu_metal_set_hwrt_override";
+    fn svgf_reset_history() -> () = "bb_svgf_reset_history";
     fn gpu_metal_tex_cache_hits() -> u64 = "bb_gpu_metal_tex_cache_hits";
     fn gpu_active_backend_id(backend_req: i32) -> i32 = "bb_gpu_active_backend_id";
     fn gpu_probe_json(mut out_buf: [u8]) -> i32 = "bb_gpu_probe_json";
@@ -188,6 +195,34 @@ pub fn vulkan_available() -> bool needs { NativeBackend } {
 
 pub fn metal_available() -> bool needs { NativeBackend } {
     NativeBackend.gpu_metal_available() != 0i32
+}
+
+pub fn metal_hwrt_enabled() -> bool needs { NativeBackend } {
+    NativeBackend.gpu_metal_hwrt_enabled() != 0i32
+}
+
+pub fn metal_blas_cache_hits() -> u64 needs { NativeBackend } {
+    NativeBackend.gpu_metal_blas_cache_hits()
+}
+
+pub fn metal_blas_builds() -> u64 needs { NativeBackend } {
+    NativeBackend.gpu_metal_blas_builds()
+}
+
+pub fn metal_set_hwrt_override(mode: i32) needs { NativeBackend } {
+    NativeBackend.gpu_metal_set_hwrt_override(mode)
+}
+
+pub fn svgf_reset_history() needs { NativeBackend } {
+    NativeBackend.svgf_reset_history()
+}
+
+pub fn env_svgf_disabled() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("BLENDER_BLOOD_SVGF") is .Some(v) {
+        let low = blender_blood.cli.to_ascii_lower(v.trim())
+        return low == "0" || low == "false" || low == "off" || low == "no"
+    }
+    false
 }
 
 pub fn metal_tex_cache_hits() -> u64 needs { NativeBackend } {
