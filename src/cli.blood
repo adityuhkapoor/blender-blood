@@ -502,9 +502,8 @@ pub fn help_text() -> str {
     s.push("  blender-blood info                                            Print build, CPU, and upstream Blender info\n\n")
     s.push("BLENDER CLI COMPATIBILITY:\n")
     s.push("  blender-blood -b <scene.blend>                                Instant sub-10ms .blend SDNA inspection\n")
-    s.push("  blender-blood -b <scene.blend> -P script.py ...               Safe pre-run execv fallback to upstream Blender\n")
-    s.push("  blender-blood --allow-upstream [args...]  Requires BLOOD_FALLBACK_REASON (also for passthrough)\n")
-    s.push("  Env: BLENDER_BLOOD_REAL_BIN=/path/to/Blender | BLENDER_BLOOD_PASSTHROUGH=1 | BLENDER_BLOOD_FALLBACK_LOG=<path|0>\n")
+    s.push("  Upstream Blender fallback / bpy passthrough is disabled; open a PR to add missing native capabilities.\n")
+    s.push("  Env: BLENDER_BLOOD_FALLBACK_LOG=<path|0>\n")
     s
 }
 
