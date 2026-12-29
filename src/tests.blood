@@ -876,6 +876,8 @@ test "blend scene zup conversion and blend_audit catches bad normals winding and
         nonfinite_vertices: 0u64,
         nan_vertices: 0u64,
         tri_sharp_face: tri_sf,
+        shape_keys: Vec.new<blender_blood.fmt_blend.BlendShapeKey>(),
+        shape_key_is_relative: false,
     }
     let solid_px = Vec.with_capacity<u8>(64u64 * 4u64)
     let pi: u64 = 0u64
@@ -902,7 +904,10 @@ test "blend scene zup conversion and blend_audit catches bad normals winding and
         scale: blender_blood.math3d.VEC3_ONE,
         local_mat: blender_blood.math3d.Mat4.identity(),
         world_mat: blender_blood.math3d.Mat4.identity(),
-        hide_render: false, material_slots: obj_slots, props: Map.new<str, str>(),
+        hide_viewport: false,
+        hide_render: false,
+        collections: Vec.new<str>(),
+        material_slots: obj_slots, props: Map.new<str, str>(),
     }
     let objs = Vec.new<blender_blood.fmt_blend.BlendObject>(); objs.push(move obj)
     let meshes_v = Vec.new<blender_blood.fmt_blend.BlendMesh>(); meshes_v.push(move bm)
@@ -917,6 +922,7 @@ test "blend scene zup conversion and blend_audit catches bad normals winding and
         objects: objs, meshes: meshes_v, materials: mats_v, images: imgs_v,
         cameras: Vec.new<blender_blood.fmt_blend.BlendCamera>(),
         lights: Vec.new<blender_blood.fmt_blend.BlendLight>(),
+        collections: Vec.new<blender_blood.fmt_blend.BlendCollection>(),
         mesh_index, material_index, image_index, object_index,
     }
     let opts = blender_blood.blend_audit.AuditOptions.default()
@@ -1165,6 +1171,8 @@ test "blend_scene_to_mesh_with_exts exports packed PNG and transforms cleanly to
         sharp_face_count: 0u64, sharp_edge_count: 0u64,
         nonfinite_vertices: 0u64, nan_vertices: 0u64,
         tri_sharp_face,
+        shape_keys: Vec.new<blender_blood.fmt_blend.BlendShapeKey>(),
+        shape_key_is_relative: false,
     }
     let px = Vec.filled<u8>(16u64 * 4u64, 200u8)
     let raw_png = blender_blood.render.encode_png(blender_blood.render.Framebuffer {
@@ -1192,7 +1200,10 @@ test "blend_scene_to_mesh_with_exts exports packed PNG and transforms cleanly to
             blender_blood.math3d.QUAT_IDENTITY,
             blender_blood.math3d.VEC3_ONE,
         ),
-        hide_render: false, material_slots: ["PackedMat"], props: Map.new<str, str>(),
+        hide_viewport: false,
+        hide_render: false,
+        collections: Vec.new<str>(),
+        material_slots: ["PackedMat"], props: Map.new<str, str>(),
     }
     let mesh_index = Map.new<str, u64>(); mesh_index.insert("TriMesh", 0u64)
     let material_index = Map.new<str, u64>(); material_index.insert("PackedMat", 0u64)
@@ -1203,6 +1214,7 @@ test "blend_scene_to_mesh_with_exts exports packed PNG and transforms cleanly to
         objects: [obj], meshes: [bm], materials: [ma], images: [im],
         cameras: Vec.new<blender_blood.fmt_blend.BlendCamera>(),
         lights: Vec.new<blender_blood.fmt_blend.BlendLight>(),
+        collections: Vec.new<blender_blood.fmt_blend.BlendCollection>(),
         mesh_index, material_index, image_index, object_index,
     }
 
@@ -2849,6 +2861,8 @@ test "film exclude_objects and include_objects on mesh and blend scene" {
         nonfinite_vertices: 0u64,
         nan_vertices: 0u64,
         tri_sharp_face: Vec.new<bool>(),
+        shape_keys: Vec.new<blender_blood.fmt_blend.BlendShapeKey>(),
+        shape_key_is_relative: false,
     }
     let mesh_idx = Map.new<str, u64>()
     mesh_idx.insert("BoxMesh", 0u64)
@@ -2865,7 +2879,8 @@ test "film exclude_objects and include_objects on mesh and blend scene" {
                 quat: blender_blood.math3d.QUAT_IDENTITY, rot_mode: 1i32,
                 scale: blender_blood.math3d.VEC3_ONE,
                 local_mat: blender_blood.math3d.Mat4.identity(), world_mat: blender_blood.math3d.Mat4.identity(),
-                hide_render: false, material_slots: Vec.new<str>(), props: Map.new<str, str>(),
+                hide_viewport: false, hide_render: false, collections: Vec.new<str>(),
+                material_slots: Vec.new<str>(), props: Map.new<str, str>(),
             },
             blender_blood.fmt_blend.BlendObject {
                 name: "Cyc", obj_type: 1i32, parent_name: "", mesh_name: "BoxMesh",
@@ -2873,7 +2888,8 @@ test "film exclude_objects and include_objects on mesh and blend scene" {
                 quat: blender_blood.math3d.QUAT_IDENTITY, rot_mode: 1i32,
                 scale: blender_blood.math3d.VEC3_ONE,
                 local_mat: blender_blood.math3d.Mat4.identity(), world_mat: blender_blood.math3d.Mat4.identity(),
-                hide_render: false, material_slots: Vec.new<str>(), props: Map.new<str, str>(),
+                hide_viewport: false, hide_render: false, collections: Vec.new<str>(),
+                material_slots: Vec.new<str>(), props: Map.new<str, str>(),
             },
         ],
         meshes: [bmesh_box],
@@ -2881,6 +2897,7 @@ test "film exclude_objects and include_objects on mesh and blend scene" {
         images: Vec.new<blender_blood.fmt_blend.BlendImage>(),
         cameras: Vec.new<blender_blood.fmt_blend.BlendCamera>(),
         lights: Vec.new<blender_blood.fmt_blend.BlendLight>(),
+        collections: Vec.new<blender_blood.fmt_blend.BlendCollection>(),
         mesh_index: mesh_idx,
         material_index: Map.new<str, u64>(),
         image_index: Map.new<str, u64>(),
@@ -3150,6 +3167,8 @@ test "fmt_blend principled bsdf emission strength gates emission color" {
         nonfinite_vertices: 0u64,
         nan_vertices: 0u64,
         tri_sharp_face: Vec.new<bool>(),
+        shape_keys: Vec.new<blender_blood.fmt_blend.BlendShapeKey>(),
+        shape_key_is_relative: false,
     }
     let box_m2 = blender_blood.mesh.make_box(1.0, 1.0, 1.0)
     let tc2 = box_m2.tri_count()
@@ -3171,6 +3190,8 @@ test "fmt_blend principled bsdf emission strength gates emission color" {
         nonfinite_vertices: 0u64,
         nan_vertices: 0u64,
         tri_sharp_face: Vec.new<bool>(),
+        shape_keys: Vec.new<blender_blood.fmt_blend.BlendShapeKey>(),
+        shape_key_is_relative: false,
     }
     let mesh_idx = Map.new<str, u64>()
     mesh_idx.insert("M", 0u64)
@@ -3191,7 +3212,8 @@ test "fmt_blend principled bsdf emission strength gates emission color" {
                 quat: blender_blood.math3d.QUAT_IDENTITY, rot_mode: 1i32,
                 scale: blender_blood.math3d.VEC3_ONE,
                 local_mat: blender_blood.math3d.Mat4.identity(), world_mat: blender_blood.math3d.Mat4.identity(),
-                hide_render: false, material_slots: Vec.new<str>(), props: Map.new<str, str>(),
+                hide_viewport: false, hide_render: false, collections: Vec.new<str>(),
+                material_slots: Vec.new<str>(), props: Map.new<str, str>(),
             },
             blender_blood.fmt_blend.BlendObject {
                 name: "O2", obj_type: 1i32, parent_name: "", mesh_name: "M2",
@@ -3199,7 +3221,8 @@ test "fmt_blend principled bsdf emission strength gates emission color" {
                 quat: blender_blood.math3d.QUAT_IDENTITY, rot_mode: 1i32,
                 scale: blender_blood.math3d.VEC3_ONE,
                 local_mat: blender_blood.math3d.Mat4.identity(), world_mat: blender_blood.math3d.Mat4.identity(),
-                hide_render: false, material_slots: Vec.new<str>(), props: Map.new<str, str>(),
+                hide_viewport: false, hide_render: false, collections: Vec.new<str>(),
+                material_slots: Vec.new<str>(), props: Map.new<str, str>(),
             },
         ],
         meshes: [bmesh, bmesh2],
@@ -3207,6 +3230,7 @@ test "fmt_blend principled bsdf emission strength gates emission color" {
         images: Vec.new<blender_blood.fmt_blend.BlendImage>(),
         cameras: Vec.new<blender_blood.fmt_blend.BlendCamera>(),
         lights: Vec.new<blender_blood.fmt_blend.BlendLight>(),
+        collections: Vec.new<blender_blood.fmt_blend.BlendCollection>(),
         mesh_index: mesh_idx,
         material_index: mat_idx,
         image_index: Map.new<str, u64>(),
@@ -3752,4 +3776,516 @@ test "film expand_frame_pattern and path_pattern plus clearcoat parsing" {
     assert spec.instances.len() == 1u64
     assert std.f64.abs(spec.instances[0u64].coat_weight - 0.85) < 1.0e-6
     assert std.f64.abs(spec.instances[0u64].coat_roughness - 0.06) < 1.0e-6
+}
+
+// ============================================================================
+// BVH Closest-Point Clearance & .blend Collections / Shape Keys Tests
+// ============================================================================
+
+test "spatial closest_point_on_triangle and BVH closest_point distance and normals" {
+    let a = blender_blood.math3d.Vec3.new(0.0, 0.0, 0.0)
+    let b = blender_blood.math3d.Vec3.new(2.0, 0.0, 0.0)
+    let c = blender_blood.math3d.Vec3.new(0.0, 0.0, 2.0)
+
+    // Interior projection
+    let q_in = blender_blood.spatial.closest_point_on_triangle(blender_blood.math3d.Vec3.new(0.5, 1.5, 0.5), a, b, c)
+    assert std.f64.abs(q_in.x - 0.5) < 1.0e-9 && std.f64.abs(q_in.y) < 1.0e-9 && std.f64.abs(q_in.z - 0.5) < 1.0e-9
+    // Vertex region a
+    let q_a = blender_blood.spatial.closest_point_on_triangle(blender_blood.math3d.Vec3.new(-1.0, 0.0, -1.0), a, b, c)
+    assert q_a.sub(a).length() < 1.0e-9
+    // Edge region ab
+    let q_ab = blender_blood.spatial.closest_point_on_triangle(blender_blood.math3d.Vec3.new(1.0, 0.0, -0.5), a, b, c)
+    assert std.f64.abs(q_ab.x - 1.0) < 1.0e-9 && std.f64.abs(q_ab.y) < 1.0e-9 && std.f64.abs(q_ab.z) < 1.0e-9
+    // Edge region bc (hypotenuse)
+    let q_bc = blender_blood.spatial.closest_point_on_triangle(blender_blood.math3d.Vec3.new(2.0, 0.0, 2.0), a, b, c)
+    assert std.f64.abs(q_bc.x - 1.0) < 1.0e-9 && std.f64.abs(q_bc.z - 1.0) < 1.0e-9
+
+    // BVH closest point against a 2x2x2 cube centered at origin
+    let cube = blender_blood.mesh.make_box(2.0, 2.0, 2.0)
+    let tree = blender_blood.spatial.obstacle(cube)
+
+    // Outside +Y face by 0.25
+    let h_out = blender_blood.spatial.closest_point(tree, blender_blood.math3d.Vec3.new(0.1, 1.25, -0.2))
+    assert h_out.found
+    assert std.f64.abs(h_out.dist - 0.25) < 1.0e-9
+    assert std.f64.abs(h_out.signed_dist - 0.25) < 1.0e-9
+    assert std.f64.abs(h_out.point.y - 1.0) < 1.0e-9
+    assert h_out.normal.y > 0.999
+
+    // Inside near +X face by 0.15 -> negative signed distance
+    let h_in = blender_blood.spatial.closest_point(tree, blender_blood.math3d.Vec3.new(0.85, 0.0, 0.0))
+    assert h_in.found
+    assert std.f64.abs(h_in.dist - 0.15) < 1.0e-9
+    assert std.f64.abs(h_in.signed_dist + 0.15) < 1.0e-9
+    assert h_in.normal.x > 0.999
+
+    // Empty tree returns found=false cleanly
+    let empty_tree = blender_blood.spatial.obstacle(blender_blood.mesh.Mesh.new("empty"))
+    let h_empty = blender_blood.spatial.closest_point(empty_tree, blender_blood.math3d.VEC3_ZERO)
+    assert !h_empty.found
+}
+
+test "spatial sort_f64 percentile_sorted and sample_clearance report" {
+    let vals: Vec<f64> = [5.0, 1.0, 9.0, 3.0, 7.0, 2.0, 8.0, 4.0, 6.0, 0.0]
+    blender_blood.spatial.sort_f64(mut vals)
+    assert std.f64.abs(vals[0u64] - 0.0) < 1.0e-12
+    assert std.f64.abs(vals[9u64] - 9.0) < 1.0e-12
+    assert std.f64.abs(blender_blood.spatial.percentile_sorted(vals, 0.5) - 4.5) < 1.0e-12
+    assert std.f64.abs(blender_blood.spatial.percentile_sorted(vals, 0.0) - 0.0) < 1.0e-12
+    assert std.f64.abs(blender_blood.spatial.percentile_sorted(vals, 1.0) - 9.0) < 1.0e-12
+
+    let ref_box = blender_blood.mesh.make_box(2.0, 2.0, 2.0)
+    let ref_tree = blender_blood.spatial.obstacle(ref_box)
+
+    // Separated target box translated +1.5 in X from a 2-unit cube (gap = 0.25 at closest face)
+    let sep = blender_blood.mesh.make_box(0.5, 0.5, 0.5)
+    blender_blood.mesh.translate_mesh(mut sep, blender_blood.math3d.Vec3.new(1.5, 0.0, 0.0))
+    let r_sep = blender_blood.spatial.sample_clearance(sep, ref_tree, 0.1, true)
+    assert r_sep.sampled_vertices == 8u64
+    assert r_sep.penetration_count == 0u64
+    assert r_sep.passed
+    assert std.f64.abs(r_sep.min_dist - 0.25) < 1.0e-6
+    assert std.f64.abs(r_sep.min_signed_dist - 0.25) < 1.0e-6
+    assert r_sep.min_hit_normal.x > 0.999
+    assert r_sep.samples.len() == 8u64
+    let j_sep = blender_blood.spatial.format_clearance_json(r_sep)
+    assert j_sep.contains("\"penetration_count\": 0")
+    assert j_sep.contains("\"samples\": [")
+
+    // Penetrating target box shifted into +X wall (min x = 0.8 -> -0.20 signed dist)
+    let pen = blender_blood.mesh.make_box(0.5, 0.5, 0.5)
+    blender_blood.mesh.translate_mesh(mut pen, blender_blood.math3d.Vec3.new(1.05, 0.0, 0.0))
+    let r_pen = blender_blood.spatial.sample_clearance(pen, ref_tree, 0.0, false)
+    assert r_pen.penetration_count == 4u64
+    assert std.f64.abs(r_pen.penetration_fraction - 0.5) < 1.0e-6
+    assert !r_pen.passed
+    assert std.f64.abs(r_pen.min_signed_dist + 0.2) < 1.0e-6
+    assert r_pen.samples.is_empty()
+}
+
+priv fn push_ptr_bhead(mut out: std.bytes.Bytes, code: [u8], sdna_nr: i32, old_ptr: u64, payload: [u8]) {
+    out.push_bytes(code)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_u64_le(old_ptr)
+    out.push_u32_le(sdna_nr.to_u32())
+    out.push_u32_le(1u32)
+    out.push_bytes(payload)
+}
+
+priv fn push_cstr_padded(mut b: std.bytes.Bytes, s: str, width: u64) {
+    let i: u64 = 0u64
+    while i < s.len() && i < width {
+        b.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    while i < width {
+        b.push_byte(0u8)
+        i = i + 1u64
+    }
+}
+
+priv fn build_synthetic_collection_shapekey_blend() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("BLENDER-v402")
+
+    // Fixed synthetic addresses
+    let ptr_ob_cloth: u64 = 0x1000u64
+    let ptr_ob_hidden: u64 = 0x1100u64
+    let ptr_me: u64 = 0x2000u64
+    let ptr_me_pos: u64 = 0x2100u64
+    let ptr_me_cv: u64 = 0x2200u64
+    let ptr_me_po: u64 = 0x2300u64
+    let ptr_me_attr_arr: u64 = 0x2400u64
+    let ptr_me_n_pos: u64 = 0x2410u64
+    let ptr_me_n_cv: u64 = 0x2420u64
+    let ptr_me_aa_pos: u64 = 0x2430u64
+    let ptr_me_aa_cv: u64 = 0x2440u64
+
+    let ptr_ke: u64 = 0x3000u64
+    let ptr_kb_basis: u64 = 0x3100u64
+    let ptr_kb_fit: u64 = 0x3200u64
+    let ptr_kb_puff: u64 = 0x3300u64
+    let ptr_kb_basis_d: u64 = 0x3110u64
+    let ptr_kb_fit_d: u64 = 0x3210u64
+    let ptr_kb_puff_d: u64 = 0x3310u64
+
+    let ptr_col_root: u64 = 0x4000u64
+    let ptr_col_cloth: u64 = 0x4100u64
+    let ptr_col_hidden: u64 = 0x4200u64
+    let ptr_cc_cloth: u64 = 0x4300u64
+    let ptr_co_cloth: u64 = 0x4400u64
+    let ptr_co_hidden: u64 = 0x4500u64
+
+    let ptr_im: u64 = 0x5000u64
+    let ptr_pf: u64 = 0x5100u64
+    let ptr_pf_data: u64 = 0x5200u64
+
+    // SDNA structs (64-bit LE, packed offsets matching parse_sdna):
+    // 0: ID { *next(0), *prev(8), name[66](16) } = 82 bytes
+    // 1: ListBase { *first(0), *last(8) } = 16 bytes
+    // 2: AttributeStorage { *attributes(0), attributes_num(8) } = 12 bytes
+    // 3: Object { ID(0), pad[2](82), short type(84), pad2[2](86), *data(88), float loc[3](96), float size[3](108), float rot[3](120), short visibility_flag(132) } = 134 bytes
+    // 4: Mesh { ID(0), pad[2](82), verts_num(84), edges_num(88), faces_num(92), corners_num(96), *face_offset_indices(104?), wait no padding! }
+    // Keep exact no-padding field sums:
+    // 4: Mesh { ID(0), pad[2](82), verts_num(84), edges_num(88), faces_num(92), corners_num(96), *face_offset_indices(100), AttributeStorage attribute_storage(108), *key(120) } = 128 bytes
+    // 5: Key { ID(0), pad[2](82), short type(84), pad2[2](86), *refkey(88), ListBase block(96) } = 112 bytes
+    // 6: KeyBlock { *next(0), *prev(8), float curval(16), char name[64](20), *data(84), int totelem(92), float slidermin(96), float slidermax(100), short relative(104) } = 106 bytes
+    // 7: Collection { ID(0), ListBase gobject(82), ListBase children(98), short flag(114) } = 116 bytes
+    // 8: CollectionObject { *next(0), *prev(8), *ob(16) } = 24 bytes
+    // 9: CollectionChild { *next(0), *prev(8), *collection(16) } = 24 bytes
+    // 10: Image { ID(0), *packedfile(82) } = 90 bytes
+    // 11: PackedFile { int size(0), *data(4) } = 12 bytes
+
+    // OB ClothObj (visible, type=1, loc=(0,0,0), size=(1,1,1), rot=(0,0,0))
+    let ob1 = make_test_id_block("OBClothObj", 134u64)
+    ob1.put_u16_le(84u64, 1u16)
+    ob1.put_u64_le(88u64, ptr_me)
+    ob1.put_u32_le(108u64, 0x3F800000u32); ob1.put_u32_le(112u64, 0x3F800000u32); ob1.put_u32_le(116u64, 0x3F800000u32)
+    push_ptr_bhead(mut out, b"OB\0\0", 3i32, ptr_ob_cloth, ob1.view_of())
+
+    // OB HiddenObj (visibility_flag=5 => hide_viewport | hide_render)
+    let ob2 = make_test_id_block("OBHiddenObj", 134u64)
+    ob2.put_u16_le(84u64, 1u16)
+    ob2.put_u64_le(88u64, ptr_me)
+    ob2.put_u32_le(108u64, 0x3F800000u32); ob2.put_u32_le(112u64, 0x3F800000u32); ob2.put_u32_le(116u64, 0x3F800000u32)
+    ob2.put_u16_le(132u64, 5u16)
+    push_ptr_bhead(mut out, b"OB\0\0", 3i32, ptr_ob_hidden, ob2.view_of())
+
+    // ME ClothMesh (3-vertex single triangle in XY plane)
+    let me = make_test_id_block("MEClothMesh", 128u64)
+    me.put_u32_le(84u64, 3u32) // verts_num
+    me.put_u32_le(88u64, 3u32) // edges_num
+    me.put_u32_le(92u64, 1u32) // faces_num
+    me.put_u32_le(96u64, 3u32) // corners_num
+    me.put_u64_le(100u64, ptr_me_po) // face_offset_indices
+    me.put_u64_le(108u64, ptr_me_attr_arr) // attribute_storage.attributes
+    me.put_u32_le(116u64, 2u32) // attribute_storage.attributes_num
+    me.put_u64_le(120u64, ptr_ke) // key
+    push_ptr_bhead(mut out, b"ME\0\0", 4i32, ptr_me, me.view_of())
+
+    // ME DATA: face_offset_indices [0, 3]
+    let po = std.bytes.Bytes.new()
+    po.push_u32_le(0u32); po.push_u32_le(3u32)
+    push_ptr_bhead(mut out, b"DATA", 0i32, ptr_me_po, po.view_of())
+
+    // ME DATA: positions [(0,0,0), (1,0,0), (0,1,0)]
+    let pos_b = std.bytes.Bytes.new()
+    blender_blood.math3d.push_f32_le(mut pos_b, 0.0); blender_blood.math3d.push_f32_le(mut pos_b, 0.0); blender_blood.math3d.push_f32_le(mut pos_b, 0.0)
+    blender_blood.math3d.push_f32_le(mut pos_b, 1.0); blender_blood.math3d.push_f32_le(mut pos_b, 0.0); blender_blood.math3d.push_f32_le(mut pos_b, 0.0)
+    blender_blood.math3d.push_f32_le(mut pos_b, 0.0); blender_blood.math3d.push_f32_le(mut pos_b, 1.0); blender_blood.math3d.push_f32_le(mut pos_b, 0.0)
+    push_ptr_bhead(mut out, b"DATA", 0i32, ptr_me_pos, pos_b.view_of())
+
+    // ME DATA: .corner_vert [0, 1, 2]
+    let cv_b = std.bytes.Bytes.new()
+    cv_b.push_u32_le(0u32); cv_b.push_u32_le(1u32); cv_b.push_u32_le(2u32)
+    push_ptr_bhead(mut out, b"DATA", 0i32, ptr_me_cv, cv_b.view_of())
+
+    // ME DATA: AttributeStorage array (stride = 24 bytes: name*, dt:i16, dom:u8, st:u8, pad[4], data*)
+    let attrs_fixed = std.bytes.Bytes.new()
+    attrs_fixed.push_u64_le(ptr_me_n_pos); attrs_fixed.push_u16_le(7u16); attrs_fixed.push_byte(0u8); attrs_fixed.push_byte(0u8); attrs_fixed.push_u32_le(0u32); attrs_fixed.push_u64_le(ptr_me_aa_pos)
+    attrs_fixed.push_u64_le(ptr_me_n_cv); attrs_fixed.push_u16_le(3u16); attrs_fixed.push_byte(3u8); attrs_fixed.push_byte(0u8); attrs_fixed.push_u32_le(0u32); attrs_fixed.push_u64_le(ptr_me_aa_cv)
+    push_ptr_bhead(mut out, b"DATA", 0i32, ptr_me_attr_arr, attrs_fixed.view_of())
+
+    let aa_pos = std.bytes.Bytes.new(); aa_pos.push_u64_le(ptr_me_pos)
+    push_ptr_bhead(mut out, b"DATA", 0i32, ptr_me_aa_pos, aa_pos.view_of())
+    let aa_cv = std.bytes.Bytes.new(); aa_cv.push_u64_le(ptr_me_cv)
+    push_ptr_bhead(mut out, b"DATA", 0i32, ptr_me_aa_cv, aa_cv.view_of())
+    let n_pos = std.bytes.Bytes.new(); n_pos.push_str("position"); n_pos.push_byte(0u8)
+    push_ptr_bhead(mut out, b"DATA", 0i32, ptr_me_n_pos, n_pos.view_of())
+    let n_cv = std.bytes.Bytes.new(); n_cv.push_str(".corner_vert"); n_cv.push_byte(0u8)
+    push_ptr_bhead(mut out, b"DATA", 0i32, ptr_me_n_cv, n_cv.view_of())
+
+    // KE ClothKey (relative, refkey = Basis)
+    let ke = make_test_id_block("KEClothKey", 112u64)
+    ke.put_u16_le(84u64, 1u16) // KEY_RELATIVE
+    ke.put_u64_le(88u64, ptr_kb_basis)
+    ke.put_u64_le(96u64, ptr_kb_basis)
+    ke.put_u64_le(104u64, ptr_kb_puff)
+    push_ptr_bhead(mut out, b"KE\0\0", 5i32, ptr_ke, ke.view_of())
+
+    // KeyBlock: Basis
+    let kb0 = std.bytes.Bytes.with_capacity(106u64)
+    kb0.push_u64_le(ptr_kb_fit); kb0.push_u64_le(0u64)
+    blender_blood.math3d.push_f32_le(mut kb0, 0.0)
+    push_cstr_padded(mut kb0, "Basis", 64u64)
+    kb0.push_u64_le(ptr_kb_basis_d); kb0.push_u32_le(3u32)
+    blender_blood.math3d.push_f32_le(mut kb0, 0.0); blender_blood.math3d.push_f32_le(mut kb0, 1.0); kb0.push_u16_le(0u16)
+    push_ptr_bhead(mut out, b"DATA", 6i32, ptr_kb_basis, kb0.view_of())
+
+    let kbd0 = std.bytes.Bytes.new()
+    blender_blood.math3d.push_f32_le(mut kbd0, 0.0); blender_blood.math3d.push_f32_le(mut kbd0, 0.0); blender_blood.math3d.push_f32_le(mut kbd0, 0.0)
+    blender_blood.math3d.push_f32_le(mut kbd0, 1.0); blender_blood.math3d.push_f32_le(mut kbd0, 0.0); blender_blood.math3d.push_f32_le(mut kbd0, 0.0)
+    blender_blood.math3d.push_f32_le(mut kbd0, 0.0); blender_blood.math3d.push_f32_le(mut kbd0, 1.0); blender_blood.math3d.push_f32_le(mut kbd0, 0.0)
+    push_ptr_bhead(mut out, b"DATA", 0i32, ptr_kb_basis_d, kbd0.view_of())
+
+    // KeyBlock: Fit (curval = 0.5, moves all verts +0.4 in Y)
+    let kb1 = std.bytes.Bytes.with_capacity(106u64)
+    kb1.push_u64_le(ptr_kb_puff); kb1.push_u64_le(ptr_kb_basis)
+    blender_blood.math3d.push_f32_le(mut kb1, 0.5)
+    push_cstr_padded(mut kb1, "Fit", 64u64)
+    kb1.push_u64_le(ptr_kb_fit_d); kb1.push_u32_le(3u32)
+    blender_blood.math3d.push_f32_le(mut kb1, 0.0); blender_blood.math3d.push_f32_le(mut kb1, 1.0); kb1.push_u16_le(0u16)
+    push_ptr_bhead(mut out, b"DATA", 6i32, ptr_kb_fit, kb1.view_of())
+
+    let kbd1 = std.bytes.Bytes.new()
+    blender_blood.math3d.push_f32_le(mut kbd1, 0.0); blender_blood.math3d.push_f32_le(mut kbd1, 0.4); blender_blood.math3d.push_f32_le(mut kbd1, 0.0)
+    blender_blood.math3d.push_f32_le(mut kbd1, 1.0); blender_blood.math3d.push_f32_le(mut kbd1, 0.4); blender_blood.math3d.push_f32_le(mut kbd1, 0.0)
+    blender_blood.math3d.push_f32_le(mut kbd1, 0.0); blender_blood.math3d.push_f32_le(mut kbd1, 1.4); blender_blood.math3d.push_f32_le(mut kbd1, 0.0)
+    push_ptr_bhead(mut out, b"DATA", 0i32, ptr_kb_fit_d, kbd1.view_of())
+
+    // KeyBlock: Puff (curval = 0.0, moves all verts +1.0 in Z)
+    let kb2 = std.bytes.Bytes.with_capacity(106u64)
+    kb2.push_u64_le(0u64); kb2.push_u64_le(ptr_kb_fit)
+    blender_blood.math3d.push_f32_le(mut kb2, 0.0)
+    push_cstr_padded(mut kb2, "Puff", 64u64)
+    kb2.push_u64_le(ptr_kb_puff_d); kb2.push_u32_le(3u32)
+    blender_blood.math3d.push_f32_le(mut kb2, -1.0); blender_blood.math3d.push_f32_le(mut kb2, 2.0); kb2.push_u16_le(0u16)
+    push_ptr_bhead(mut out, b"DATA", 6i32, ptr_kb_puff, kb2.view_of())
+
+    let kbd2 = std.bytes.Bytes.new()
+    blender_blood.math3d.push_f32_le(mut kbd2, 0.0); blender_blood.math3d.push_f32_le(mut kbd2, 0.0); blender_blood.math3d.push_f32_le(mut kbd2, 1.0)
+    blender_blood.math3d.push_f32_le(mut kbd2, 1.0); blender_blood.math3d.push_f32_le(mut kbd2, 0.0); blender_blood.math3d.push_f32_le(mut kbd2, 1.0)
+    blender_blood.math3d.push_f32_le(mut kbd2, 0.0); blender_blood.math3d.push_f32_le(mut kbd2, 1.0); blender_blood.math3d.push_f32_le(mut kbd2, 1.0)
+    push_ptr_bhead(mut out, b"DATA", 0i32, ptr_kb_puff_d, kbd2.view_of())
+
+    // GR Garments (visible parent collection, child = Cloth)
+    let gr0 = make_test_id_block("GRGarments", 116u64)
+    gr0.put_u64_le(98u64, ptr_cc_cloth)
+    gr0.put_u64_le(106u64, ptr_cc_cloth)
+    push_ptr_bhead(mut out, b"GR\0\0", 7i32, ptr_col_root, gr0.view_of())
+    let cc0 = std.bytes.Bytes.new()
+    cc0.push_u64_le(0u64); cc0.push_u64_le(0u64); cc0.push_u64_le(ptr_col_cloth)
+    push_ptr_bhead(mut out, b"DATA", 9i32, ptr_cc_cloth, cc0.view_of())
+
+    // GR Cloth (visible, object = ClothObj)
+    let gr1 = make_test_id_block("GRCloth", 116u64)
+    gr1.put_u64_le(82u64, ptr_co_cloth)
+    gr1.put_u64_le(90u64, ptr_co_cloth)
+    push_ptr_bhead(mut out, b"GR\0\0", 7i32, ptr_col_cloth, gr1.view_of())
+    let co1 = std.bytes.Bytes.new()
+    co1.push_u64_le(0u64); co1.push_u64_le(0u64); co1.push_u64_le(ptr_ob_cloth)
+    push_ptr_bhead(mut out, b"DATA", 8i32, ptr_co_cloth, co1.view_of())
+
+    // GR HiddenProxies (hide_viewport | hide_render = 5, object = HiddenObj)
+    let gr2 = make_test_id_block("GRHiddenProxies", 116u64)
+    gr2.put_u64_le(82u64, ptr_co_hidden)
+    gr2.put_u64_le(90u64, ptr_co_hidden)
+    gr2.put_u16_le(114u64, 5u16)
+    push_ptr_bhead(mut out, b"GR\0\0", 7i32, ptr_col_hidden, gr2.view_of())
+    let co2 = std.bytes.Bytes.new()
+    co2.push_u64_le(0u64); co2.push_u64_le(0u64); co2.push_u64_le(ptr_ob_hidden)
+    push_ptr_bhead(mut out, b"DATA", 8i32, ptr_co_hidden, co2.view_of())
+
+    // IM with PackedFile (8 bytes)
+    let im = make_test_id_block("IMalbedo.png", 90u64)
+    im.put_u64_le(82u64, ptr_pf)
+    push_ptr_bhead(mut out, b"IM\0\0", 10i32, ptr_im, im.view_of())
+    let pf = std.bytes.Bytes.new()
+    pf.push_u32_le(8u32); pf.push_u64_le(ptr_pf_data)
+    push_ptr_bhead(mut out, b"DATA", 11i32, ptr_pf, pf.view_of())
+    let pfd = std.bytes.Bytes.new()
+    pfd.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    push_ptr_bhead(mut out, b"DATA", 0i32, ptr_pf_data, pfd.view_of())
+
+    // Build DNA1
+    let names_list: Vec<str> = [
+        "*next", "*prev", "name[66]", "*first", "*last",
+        "*attributes", "attributes_num",
+        "id", "pad[2]", "type", "pad2[2]", "*data",
+        "loc[3]", "size[3]", "rot[3]", "visibility_flag",
+        "verts_num", "edges_num", "faces_num", "corners_num",
+        "*face_offset_indices", "attribute_storage", "*key",
+        "*refkey", "block", "curval", "name[64]", "totelem",
+        "slidermin", "slidermax", "relative",
+        "gobject", "children", "flag", "*ob", "*collection",
+        "*packedfile", "size",
+    ]
+    let types_list: Vec<str> = [
+        "void", "char", "short", "int", "float",
+        "ID", "ListBase", "AttributeStorage", "Object", "Mesh",
+        "Key", "KeyBlock", "Collection", "CollectionObject", "CollectionChild",
+        "Image", "PackedFile",
+    ]
+    let tlens_list: Vec<u16> = [
+        0u16, 1u16, 2u16, 4u16, 4u16,
+        82u16, 16u16, 12u16, 134u16, 128u16,
+        112u16, 106u16, 116u16, 24u16, 24u16,
+        90u16, 12u16,
+    ]
+    let dna2 = std.bytes.Bytes.with_capacity(1024u64)
+    dna2.push_str("SDNA")
+    dna2.push_str("NAME")
+    dna2.push_u32_le(names_list.len().to_u32())
+    for nm in names_list { dna2.push_str(nm); dna2.push_byte(0u8) }
+    while dna2.len() % 4u64 != 0u64 { dna2.push_byte(0u8) }
+    dna2.push_str("TYPE")
+    dna2.push_u32_le(types_list.len().to_u32())
+    for ty in types_list { dna2.push_str(ty); dna2.push_byte(0u8) }
+    while dna2.len() % 4u64 != 0u64 { dna2.push_byte(0u8) }
+    dna2.push_str("TLEN")
+    for tl in tlens_list { dna2.push_u16_le(tl) }
+    while dna2.len() % 4u64 != 0u64 { dna2.push_byte(0u8) }
+    dna2.push_str("STRC")
+    dna2.push_u32_le(12u32)
+    // 0: ID
+    dna2.push_u16_le(5u16); dna2.push_u16_le(3u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(0u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(1u16)
+    dna2.push_u16_le(1u16); dna2.push_u16_le(2u16)
+    // 1: ListBase
+    dna2.push_u16_le(6u16); dna2.push_u16_le(2u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(3u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(4u16)
+    // 2: AttributeStorage
+    dna2.push_u16_le(7u16); dna2.push_u16_le(2u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(5u16)
+    dna2.push_u16_le(3u16); dna2.push_u16_le(6u16)
+    // 3: Object (9 fields)
+    dna2.push_u16_le(8u16); dna2.push_u16_le(9u16)
+    dna2.push_u16_le(5u16); dna2.push_u16_le(7u16)
+    dna2.push_u16_le(1u16); dna2.push_u16_le(8u16)
+    dna2.push_u16_le(2u16); dna2.push_u16_le(9u16)
+    dna2.push_u16_le(1u16); dna2.push_u16_le(10u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(11u16)
+    dna2.push_u16_le(4u16); dna2.push_u16_le(12u16)
+    dna2.push_u16_le(4u16); dna2.push_u16_le(13u16)
+    dna2.push_u16_le(4u16); dna2.push_u16_le(14u16)
+    dna2.push_u16_le(2u16); dna2.push_u16_le(15u16)
+    // 4: Mesh (9 fields)
+    dna2.push_u16_le(9u16); dna2.push_u16_le(9u16)
+    dna2.push_u16_le(5u16); dna2.push_u16_le(7u16)
+    dna2.push_u16_le(1u16); dna2.push_u16_le(8u16)
+    dna2.push_u16_le(3u16); dna2.push_u16_le(16u16)
+    dna2.push_u16_le(3u16); dna2.push_u16_le(17u16)
+    dna2.push_u16_le(3u16); dna2.push_u16_le(18u16)
+    dna2.push_u16_le(3u16); dna2.push_u16_le(19u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(20u16)
+    dna2.push_u16_le(7u16); dna2.push_u16_le(21u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(22u16)
+    // 5: Key (6 fields)
+    dna2.push_u16_le(10u16); dna2.push_u16_le(6u16)
+    dna2.push_u16_le(5u16); dna2.push_u16_le(7u16)
+    dna2.push_u16_le(1u16); dna2.push_u16_le(8u16)
+    dna2.push_u16_le(2u16); dna2.push_u16_le(9u16)
+    dna2.push_u16_le(1u16); dna2.push_u16_le(10u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(23u16)
+    dna2.push_u16_le(6u16); dna2.push_u16_le(24u16)
+    // 6: KeyBlock (9 fields)
+    dna2.push_u16_le(11u16); dna2.push_u16_le(9u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(0u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(1u16)
+    dna2.push_u16_le(4u16); dna2.push_u16_le(25u16)
+    dna2.push_u16_le(1u16); dna2.push_u16_le(26u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(11u16)
+    dna2.push_u16_le(3u16); dna2.push_u16_le(27u16)
+    dna2.push_u16_le(4u16); dna2.push_u16_le(28u16)
+    dna2.push_u16_le(4u16); dna2.push_u16_le(29u16)
+    dna2.push_u16_le(2u16); dna2.push_u16_le(30u16)
+    // 7: Collection (4 fields)
+    dna2.push_u16_le(12u16); dna2.push_u16_le(4u16)
+    dna2.push_u16_le(5u16); dna2.push_u16_le(7u16)
+    dna2.push_u16_le(6u16); dna2.push_u16_le(31u16)
+    dna2.push_u16_le(6u16); dna2.push_u16_le(32u16)
+    dna2.push_u16_le(2u16); dna2.push_u16_le(33u16)
+    // 8: CollectionObject (3 fields)
+    dna2.push_u16_le(13u16); dna2.push_u16_le(3u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(0u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(1u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(34u16)
+    // 9: CollectionChild (3 fields)
+    dna2.push_u16_le(14u16); dna2.push_u16_le(3u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(0u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(1u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(35u16)
+    // 10: Image (2 fields)
+    dna2.push_u16_le(15u16); dna2.push_u16_le(2u16)
+    dna2.push_u16_le(5u16); dna2.push_u16_le(7u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(36u16)
+    // 11: PackedFile (2 fields)
+    dna2.push_u16_le(16u16); dna2.push_u16_le(2u16)
+    dna2.push_u16_le(3u16); dna2.push_u16_le(37u16)
+    dna2.push_u16_le(0u16); dna2.push_u16_le(11u16)
+
+    push_ptr_bhead(mut out, b"DNA1", 0i32, 0u64, dna2.view_of())
+    let empty = std.bytes.Bytes.new()
+    push_ptr_bhead(mut out, b"ENDB", 0i32, 0u64, empty.view_of())
+    out.into_vec()
+}
+
+test "blend SDNA inspects collections visibility shape keys and packed images" {
+    let raw = build_synthetic_collection_shapekey_blend()
+    let rep = blender_blood.fmt_blend.inspect_blend_bytes(raw.view_of())?
+    assert rep.collections.len() == 3u64
+    assert rep.collections[0u64].name == "Garments"
+    assert !rep.collections[0u64].hide_render
+    assert rep.collections[0u64].children.len() == 1u64
+    assert rep.collections[0u64].children[0u64] == "Cloth"
+    assert rep.collections[1u64].name == "Cloth"
+    assert rep.collections[1u64].objects.len() == 1u64
+    assert rep.collections[1u64].objects[0u64] == "ClothObj"
+    assert rep.collections[2u64].name == "HiddenProxies"
+    assert rep.collections[2u64].hide_viewport && rep.collections[2u64].hide_render
+    assert rep.shape_keys.len() == 3u64
+    assert rep.shape_keys[0u64].name == "Basis"
+    assert rep.shape_keys[1u64].name == "Fit"
+    assert std.f64.abs(rep.shape_keys[1u64].value - 0.5) < 1.0e-5
+    assert rep.shape_keys[2u64].name == "Puff"
+    assert rep.shape_keys[2u64].relative
+    assert rep.shape_keys[2u64].vertex_count == 3u64
+    assert rep.packed_images == 1u64
+    assert rep.image_details.len() == 1u64
+    assert rep.image_details[0u64].packed
+    assert rep.image_details[0u64].packed_bytes == 8u64
+
+    let json = blender_blood.fmt_blend.format_blend_report_json(rep)
+    assert json.contains("\"collections\": [")
+    assert json.contains("\"shape_keys\": [")
+    assert json.contains("\"packed_images\": 1")
+    assert json.contains("\"HiddenProxies\"")
+    assert json.contains("\"Fit\"")
+}
+
+test "blend scene evaluates shape keys and filters collections and visibility" {
+    let raw = build_synthetic_collection_shapekey_blend()
+    let bs = blender_blood.fmt_blend.load_blend_scene_bytes(raw.view_of())?
+    assert bs.collections.len() == 3u64
+    assert bs.meshes.len() == 1u64
+    assert bs.meshes[0u64].shape_keys.len() == 3u64
+    assert bs.objects[0u64].name == "ClothObj" && !bs.objects[0u64].hide_render
+    assert bs.objects[1u64].name == "HiddenObj" && bs.objects[1u64].hide_viewport && bs.objects[1u64].hide_render
+
+    // 1) Default saved curval (Fit = 0.5 => +0.2 in Y)
+    let p_def = blender_blood.fmt_blend.evaluate_shape_keys(bs.meshes[0u64], Map.new<str, f64>(), false)
+    assert std.f64.abs(p_def[0u64].y - 0.2) < 1.0e-5
+    assert std.f64.abs(p_def[0u64].z) < 1.0e-5
+
+    // 2) Override Fit = 1.0, Puff = 2.0 => (+0.4 in Y, +2.0 in Z)
+    let ov = Map.new<str, f64>()
+    ov.insert("Fit", 1.0)
+    ov.insert("Puff", 2.0)
+    let p_ov = blender_blood.fmt_blend.evaluate_shape_keys(bs.meshes[0u64], ov, false)
+    assert std.f64.abs(p_ov[0u64].y - 0.4) < 1.0e-5
+    assert std.f64.abs(p_ov[0u64].z - 2.0) < 1.0e-5
+
+    // 3) zero_unlisted=true keeps Basis unless explicitly overridden
+    let ov2 = Map.new<str, f64>()
+    ov2.insert("Puff", 0.5)
+    let p_z = blender_blood.fmt_blend.evaluate_shape_keys(bs.meshes[0u64], ov2, true)
+    assert std.f64.abs(p_z[0u64].y) < 1.0e-5
+    assert std.f64.abs(p_z[0u64].z - 0.5) < 1.0e-5
+
+    // 4) Collection filter on parent collection Garments recurses into Cloth & skips HiddenObj
+    let (m_col, _) = blender_blood.fmt_blend.blend_scene_to_mesh_ex(
+        bs, false, false, Vec.new<str>(), Vec.new<str>(), ["Garments"], ov, false, false,
+    )
+    assert m_col.submeshes.len() == 1u64
+    assert m_col.submeshes[0u64].name == "ClothObj"
+    assert std.f64.abs(m_col.positions[0u64].y - 0.4) < 1.0e-5
+    assert std.f64.abs(m_col.positions[0u64].z - 2.0) < 1.0e-5
+
+    // 5) include_hidden=true includes HiddenObj too
+    let (m_all, _) = blender_blood.fmt_blend.blend_scene_to_mesh_ex(
+        bs, false, false, Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), Map.new<str, f64>(), true, true,
+    )
+    assert m_all.submeshes.len() == 2u64
 }

@@ -110,6 +110,8 @@ priv fn dispatch(mut args: Vec<str>) -> i32
                 blender_blood.cli.run_decimate(args)
             } else if cmd == "sweep" {
                 blender_blood.cli.run_sweep(args)
+            } else if cmd == "clearance" {
+                blender_blood.cli.run_clearance(args)
             } else if cmd == "lod" {
                 blender_blood.cli.run_lod(args)
             } else if cmd == "render" {

@@ -367,3 +367,403 @@ pub fn reversed(m: blender_blood.mesh.Mesh) -> u64 {
     }
     count
 }
+
+// ============================================================================
+// Exact BVH Closest-Point, Surface Normal & Signed Clearance Sampling
+// ============================================================================
+
+@derive(Copy, Show)
+pub struct ClosestHit {
+    pub found: bool,
+    pub point: blender_blood.math3d.Vec3,
+    pub normal: blender_blood.math3d.Vec3,
+    pub dist: f64,
+    pub signed_dist: f64,
+    pub face_index: u64,
+}
+
+@derive(Copy, Show)
+pub struct VertexSample {
+    pub index: u64,
+    pub dist: f64,
+    pub signed_dist: f64,
+    pub point: blender_blood.math3d.Vec3,
+    pub normal: blender_blood.math3d.Vec3,
+}
+
+@derive(Show)
+pub struct ClearanceReport {
+    pub target_vertices: u64,
+    pub reference_triangles: u64,
+    pub sampled_vertices: u64,
+    pub penetration_count: u64,
+    pub penetration_fraction: f64,
+    pub below_threshold_count: u64,
+    pub threshold: f64,
+    pub min_dist: f64,
+    pub max_dist: f64,
+    pub p01_dist: f64,
+    pub p05_dist: f64,
+    pub p50_dist: f64,
+    pub min_signed_dist: f64,
+    pub max_signed_dist: f64,
+    pub p01_signed_dist: f64,
+    pub p05_signed_dist: f64,
+    pub p50_signed_dist: f64,
+    pub min_vertex_index: u64,
+    pub min_hit_point: blender_blood.math3d.Vec3,
+    pub min_hit_normal: blender_blood.math3d.Vec3,
+    pub passed: bool,
+    pub samples: Vec<VertexSample>,
+}
+
+// Exact closest point on triangle (a, b, c) to query point p using Ericson's Voronoi regions.
+pub fn closest_point_on_triangle(
+    p: blender_blood.math3d.Vec3,
+    a: blender_blood.math3d.Vec3,
+    b: blender_blood.math3d.Vec3,
+    c: blender_blood.math3d.Vec3,
+) -> blender_blood.math3d.Vec3 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return a }
+
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return b }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let denom = d1 - d3
+        let v = if denom != 0.0 { d1 / denom } else { 0.0 }
+        return a.add(ab.scale(v))
+    }
+
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return c }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let denom = d2 - d6
+        let w = if denom != 0.0 { d2 / denom } else { 0.0 }
+        return a.add(ac.scale(w))
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let denom = (d4 - d3) + (d5 - d6)
+        let w = if denom != 0.0 { (d4 - d3) / denom } else { 0.0 }
+        return b.add(c.sub(b).scale(w))
+    }
+
+    let sum = va + vb + vc
+    if sum == 0.0 { return a }
+    let inv = 1.0 / sum
+    let v = vb * inv
+    let w = vc * inv
+    a.add(ab.scale(v)).add(ac.scale(w))
+}
+
+priv fn aabb_dist_sq(p: blender_blood.math3d.Vec3, b: blender_blood.math3d.Aabb) -> f64 {
+    let dx = if p.x < b.min.x { b.min.x - p.x } else if p.x > b.max.x { p.x - b.max.x } else { 0.0 }
+    let dy = if p.y < b.min.y { b.min.y - p.y } else if p.y > b.max.y { p.y - b.max.y } else { 0.0 }
+    let dz = if p.z < b.min.z { b.min.z - p.z } else if p.z > b.max.z { p.z - b.max.z } else { 0.0 }
+    dx * dx + dy * dy + dz * dz
+}
+
+priv struct ClosestState {
+    found: bool,
+    best_d2: f64,
+    point: blender_blood.math3d.Vec3,
+    normal: blender_blood.math3d.Vec3,
+    face_index: u64,
+}
+
+priv fn search_closest_node(tree: Tree, node_idx: u64, p: blender_blood.math3d.Vec3, mut st: ClosestState) {
+    let node = tree.nodes[node_idx]
+    if aabb_dist_sq(p, node.bounds) >= st.best_d2 {
+        return
+    }
+    if node.end > node.start {
+        let j = node.start
+        while j < node.end {
+            let f = tree.faces[j]
+            if aabb_dist_sq(p, f.bounds) < st.best_d2 {
+                let q = closest_point_on_triangle(p, f.p[0u64], f.p[1u64], f.p[2u64])
+                let d2 = p.sub(q).length_sq()
+                if d2 < st.best_d2 {
+                    st.found = true
+                    st.best_d2 = d2
+                    st.point = q
+                    st.normal = f.n
+                    st.face_index = f.index
+                }
+            }
+            j = j + 1u64
+        }
+        return
+    }
+    let left = node_idx + 1u64
+    if left >= tree.nodes.len() { return }
+    let right = tree.nodes[left].skip
+    if right < tree.nodes.len() && right < node.skip {
+        let dl = aabb_dist_sq(p, tree.nodes[left].bounds)
+        let dr = aabb_dist_sq(p, tree.nodes[right].bounds)
+        if dl <= dr {
+            if dl < st.best_d2 { search_closest_node(tree, left, p, mut st) }
+            if dr < st.best_d2 { search_closest_node(tree, right, p, mut st) }
+        } else {
+            if dr < st.best_d2 { search_closest_node(tree, right, p, mut st) }
+            if dl < st.best_d2 { search_closest_node(tree, left, p, mut st) }
+        }
+    } else {
+        search_closest_node(tree, left, p, mut st)
+    }
+}
+
+pub fn closest_point(tree: Tree, p: blender_blood.math3d.Vec3) -> ClosestHit {
+    if tree.nodes.is_empty() || tree.faces.is_empty() || !finite(p) {
+        return ClosestHit {
+            found: false,
+            point: blender_blood.math3d.VEC3_ZERO,
+            normal: blender_blood.math3d.VEC3_Y,
+            dist: 0.0,
+            signed_dist: 0.0,
+            face_index: 0u64,
+        }
+    }
+    let st = ClosestState {
+        found: false,
+        best_d2: 1.0e300,
+        point: blender_blood.math3d.VEC3_ZERO,
+        normal: blender_blood.math3d.VEC3_Y,
+        face_index: 0u64,
+    }
+    search_closest_node(tree, 0u64, p, mut st)
+    if !st.found {
+        return ClosestHit {
+            found: false,
+            point: blender_blood.math3d.VEC3_ZERO,
+            normal: blender_blood.math3d.VEC3_Y,
+            dist: 0.0,
+            signed_dist: 0.0,
+            face_index: 0u64,
+        }
+    }
+    let dist = std.f64.sqrt(st.best_d2)
+    let signed_dist = p.sub(st.point).dot(st.normal)
+    ClosestHit {
+        found: true,
+        point: st.point,
+        normal: st.normal,
+        dist,
+        signed_dist,
+        face_index: st.face_index,
+    }
+}
+
+priv fn sift_down_f64(mut xs: Vec<f64>, start: u64, end: u64) {
+    let root_i = start
+    while root_i * 2u64 + 1u64 < end {
+        let child = root_i * 2u64 + 1u64
+        let swap_i = root_i
+        if xs[swap_i] < xs[child] { swap_i = child }
+        if child + 1u64 < end && xs[swap_i] < xs[child + 1u64] { swap_i = child + 1u64 }
+        if swap_i == root_i { return }
+        xs.swap(root_i, swap_i)
+        root_i = swap_i
+    }
+}
+
+// In-place O(n log n) heapsort with O(1) stack space.
+pub fn sort_f64(mut xs: Vec<f64>) {
+    let n = xs.len()
+    if n < 2u64 { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start = start - 1u64
+        sift_down_f64(mut xs, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end = end - 1u64
+        xs.swap(0u64, end)
+        sift_down_f64(mut xs, 0u64, end)
+    }
+}
+
+pub fn percentile_sorted(sorted: Vec<f64>, q: f64) -> f64 {
+    let n = sorted.len()
+    if n == 0u64 { return 0.0 }
+    if n == 1u64 { return sorted[0u64] }
+    let qc = blender_blood.math3d.clamp_f64(q, 0.0, 1.0)
+    let pos = qc * (n - 1u64).to_f64()
+    let lo = pos.to_u64()
+    let hi = if lo + 1u64 < n { lo + 1u64 } else { lo }
+    let frac = pos - lo.to_f64()
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+pub fn sample_clearance(
+    target: blender_blood.mesh.Mesh,
+    ref_tree: Tree,
+    threshold: f64,
+    include_samples: bool,
+) -> ClearanceReport {
+    let vcount = target.positions.len()
+    let ref_tris = ref_tree.faces.len()
+    let dists = Vec.with_capacity<f64>(vcount)
+    let sdists = Vec.with_capacity<f64>(vcount)
+    let samples = if include_samples { Vec.with_capacity<VertexSample>(vcount) } else { Vec.new<VertexSample>() }
+    let pen_count: u64 = 0u64
+    let below_count: u64 = 0u64
+    let min_signed = 1.0e300
+    let min_v_idx: u64 = 0u64
+    let min_hit_pt = blender_blood.math3d.VEC3_ZERO
+    let min_hit_n = blender_blood.math3d.VEC3_Y
+
+    let i: u64 = 0u64
+    while i < vcount {
+        let p = target.positions[i]
+        let hit = closest_point(ref_tree, p)
+        if hit.found {
+            dists.push(hit.dist)
+            sdists.push(hit.signed_dist)
+            if hit.signed_dist < 0.0 { pen_count = pen_count + 1u64 }
+            if hit.signed_dist < threshold { below_count = below_count + 1u64 }
+            if hit.signed_dist < min_signed {
+                min_signed = hit.signed_dist
+                min_v_idx = i
+                min_hit_pt = hit.point
+                min_hit_n = hit.normal
+            }
+            if include_samples {
+                samples.push(VertexSample {
+                    index: i,
+                    dist: hit.dist,
+                    signed_dist: hit.signed_dist,
+                    point: hit.point,
+                    normal: hit.normal,
+                })
+            }
+        }
+        i = i + 1u64
+    }
+
+    let sampled = dists.len()
+    if sampled == 0u64 {
+        return ClearanceReport {
+            target_vertices: vcount,
+            reference_triangles: ref_tris,
+            sampled_vertices: 0u64,
+            penetration_count: 0u64,
+            penetration_fraction: 0.0,
+            below_threshold_count: 0u64,
+            threshold,
+            min_dist: 0.0,
+            max_dist: 0.0,
+            p01_dist: 0.0,
+            p05_dist: 0.0,
+            p50_dist: 0.0,
+            min_signed_dist: 0.0,
+            max_signed_dist: 0.0,
+            p01_signed_dist: 0.0,
+            p05_signed_dist: 0.0,
+            p50_signed_dist: 0.0,
+            min_vertex_index: 0u64,
+            min_hit_point: blender_blood.math3d.VEC3_ZERO,
+            min_hit_normal: blender_blood.math3d.VEC3_Y,
+            passed: false,
+            samples,
+        }
+    }
+
+    sort_f64(mut dists)
+    sort_f64(mut sdists)
+    let pen_frac = pen_count.to_f64() / sampled.to_f64()
+    let passed = below_count == 0u64
+    ClearanceReport {
+        target_vertices: vcount,
+        reference_triangles: ref_tris,
+        sampled_vertices: sampled,
+        penetration_count: pen_count,
+        penetration_fraction: pen_frac,
+        below_threshold_count: below_count,
+        threshold,
+        min_dist: dists[0u64],
+        max_dist: dists[sampled - 1u64],
+        p01_dist: percentile_sorted(dists, 0.01),
+        p05_dist: percentile_sorted(dists, 0.05),
+        p50_dist: percentile_sorted(dists, 0.50),
+        min_signed_dist: sdists[0u64],
+        max_signed_dist: sdists[sampled - 1u64],
+        p01_signed_dist: percentile_sorted(sdists, 0.01),
+        p05_signed_dist: percentile_sorted(sdists, 0.05),
+        p50_signed_dist: percentile_sorted(sdists, 0.50),
+        min_vertex_index: min_v_idx,
+        min_hit_point: min_hit_pt,
+        min_hit_normal: min_hit_n,
+        passed,
+        samples,
+    }
+}
+
+priv fn push_v3(mut out: std.bytes.Bytes, v: blender_blood.math3d.Vec3) {
+    out.push_byte(91u8)
+    blender_blood.math3d.push_f64_fixed(mut out, v.x, 6u64); out.push_str(", ")
+    blender_blood.math3d.push_f64_fixed(mut out, v.y, 6u64); out.push_str(", ")
+    blender_blood.math3d.push_f64_fixed(mut out, v.z, 6u64)
+    out.push_byte(93u8)
+}
+
+pub fn format_clearance_json(r: ClearanceReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(if r.samples.is_empty() { 1024u64 } else { 1024u64 + r.samples.len() * 140u64 })
+    out.push_str("{\n")
+    out.push_str("  \"target_vertices\": "); out.push_u64(r.target_vertices); out.push_str(",\n")
+    out.push_str("  \"reference_triangles\": "); out.push_u64(r.reference_triangles); out.push_str(",\n")
+    out.push_str("  \"sampled_vertices\": "); out.push_u64(r.sampled_vertices); out.push_str(",\n")
+    out.push_str("  \"penetration_count\": "); out.push_u64(r.penetration_count); out.push_str(",\n")
+    out.push_str("  \"penetration_fraction\": "); blender_blood.math3d.push_f64_fixed(mut out, r.penetration_fraction, 6u64); out.push_str(",\n")
+    out.push_str("  \"threshold\": "); blender_blood.math3d.push_f64_fixed(mut out, r.threshold, 6u64); out.push_str(",\n")
+    out.push_str("  \"below_threshold_count\": "); out.push_u64(r.below_threshold_count); out.push_str(",\n")
+    out.push_str("  \"passed\": "); out.push_str(if r.passed { "true" } else { "false" }); out.push_str(",\n")
+    out.push_str("  \"min_dist\": "); blender_blood.math3d.push_f64_fixed(mut out, r.min_dist, 6u64); out.push_str(",\n")
+    out.push_str("  \"p01_dist\": "); blender_blood.math3d.push_f64_fixed(mut out, r.p01_dist, 6u64); out.push_str(",\n")
+    out.push_str("  \"p05_dist\": "); blender_blood.math3d.push_f64_fixed(mut out, r.p05_dist, 6u64); out.push_str(",\n")
+    out.push_str("  \"p50_dist\": "); blender_blood.math3d.push_f64_fixed(mut out, r.p50_dist, 6u64); out.push_str(",\n")
+    out.push_str("  \"max_dist\": "); blender_blood.math3d.push_f64_fixed(mut out, r.max_dist, 6u64); out.push_str(",\n")
+    out.push_str("  \"min_signed_dist\": "); blender_blood.math3d.push_f64_fixed(mut out, r.min_signed_dist, 6u64); out.push_str(",\n")
+    out.push_str("  \"p01_signed_dist\": "); blender_blood.math3d.push_f64_fixed(mut out, r.p01_signed_dist, 6u64); out.push_str(",\n")
+    out.push_str("  \"p05_signed_dist\": "); blender_blood.math3d.push_f64_fixed(mut out, r.p05_signed_dist, 6u64); out.push_str(",\n")
+    out.push_str("  \"p50_signed_dist\": "); blender_blood.math3d.push_f64_fixed(mut out, r.p50_signed_dist, 6u64); out.push_str(",\n")
+    out.push_str("  \"max_signed_dist\": "); blender_blood.math3d.push_f64_fixed(mut out, r.max_signed_dist, 6u64); out.push_str(",\n")
+    out.push_str("  \"min_vertex_index\": "); out.push_u64(r.min_vertex_index); out.push_str(",\n")
+    out.push_str("  \"min_hit_point\": "); push_v3(mut out, r.min_hit_point); out.push_str(",\n")
+    out.push_str("  \"min_hit_normal\": "); push_v3(mut out, r.min_hit_normal);
+    if !r.samples.is_empty() {
+        out.push_str(",\n  \"samples\": [\n")
+        let i: u64 = 0u64
+        while i < r.samples.len() {
+            let s = r.samples[i]
+            if i > 0u64 { out.push_str(",\n") }
+            out.push_str("    {\"index\": "); out.push_u64(s.index)
+            out.push_str(", \"dist\": "); blender_blood.math3d.push_f64_fixed(mut out, s.dist, 6u64)
+            out.push_str(", \"signed_dist\": "); blender_blood.math3d.push_f64_fixed(mut out, s.signed_dist, 6u64)
+            out.push_str(", \"point\": "); push_v3(mut out, s.point)
+            out.push_str(", \"normal\": "); push_v3(mut out, s.normal)
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("\n  ]\n")
+    } else {
+        out.push_str("\n")
+    }
+    out.push_str("}\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
