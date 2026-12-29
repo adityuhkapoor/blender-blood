@@ -3739,3 +3739,17 @@ test "film resolve_auto_cluster_spec honors explicit flags, env default, subrang
     assert blender_blood.film.resolve_auto_cluster_spec("", 0u64, false, false, "", true, 12u64) == ""
     assert blender_blood.film.resolve_auto_cluster_spec("", 0u64, false, false, "", false, 120u64) == ""
 }
+
+test "film expand_frame_pattern and path_pattern plus clearcoat parsing" {
+    assert blender_blood.film.expand_frame_pattern("frames/f_{frame:04d}.glb", 7u64) == "frames/f_0007.glb"
+    assert blender_blood.film.expand_frame_pattern("frames/f_%06d.glb", 42u64) == "frames/f_000042.glb"
+    assert blender_blood.film.expand_frame_pattern("frames/f_{frame}.obj", 123u64) == "frames/f_123.obj"
+    let json_txt = "{\"name\":\"SeqTest\",\"fps\":30,\"assets\":[{\"name\":\"cloth\",\"path_pattern\":\"seq/f_%04d.glb\"}],\"instances\":[{\"name\":\"c0\",\"asset\":\"cloth\",\"coat_weight\":0.85,\"coat_roughness\":0.06}],\"shots\":[{\"id\":\"01\",\"start_frame\":0,\"end_frame\":4}]}"
+    let bytes = std.bytes.of_str(json_txt)
+    let spec = blender_blood.film.parse_film_json(bytes.view_of())?
+    assert spec.assets.len() == 1u64
+    assert spec.assets[0u64].path_pattern == "seq/f_%04d.glb"
+    assert spec.instances.len() == 1u64
+    assert std.f64.abs(spec.instances[0u64].coat_weight - 0.85) < 1.0e-6
+    assert std.f64.abs(spec.instances[0u64].coat_roughness - 0.06) < 1.0e-6
+}
