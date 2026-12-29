@@ -125,63 +125,38 @@ RC_FB=$?
 set -e
 [ "$RC_FB" -eq 1 ] || fail "expected exit 1 on blocked automatic fallback, got $RC_FB"
 [ -z "$OUT_FB" ] || fail "upstream binary ran unexpectedly: $OUT_FB"
-grep -Fq "automatic fallback to upstream Blender is disabled" "$TMP/err" || fail "missing disabled fallback message"
+grep -Fq "fallback to upstream Blender is disabled" "$TMP/err" || fail "missing disabled fallback message"
 grep -Fq "blender-blood build" "$TMP/err" || fail "missing native command guidance"
-grep -Fq "BLOOD_ALLOW_UPSTREAM=1" "$TMP/err" || fail "missing opt-in env guidance"
 grep -Fq "$HINT" "$TMP/err" || fail "missing PR hint"
 [ ! -f "$LOG" ] || fail "blocked fallback must not write usage log"
 pass "automatic Python/bpy fallback fails loudly with exit 1 and native guidance"
 
-# Explicit opt-in gates: BLOOD_ALLOW_UPSTREAM=1, BLENDER_BLOOD_PASSTHROUGH=1, --allow-upstream all require BLOOD_FALLBACK_REASON
-if "$BIN" --allow-upstream --version >"$TMP/out" 2>"$TMP/err"; then fail "ungated bypass"; fi
-grep -q BLOOD_FALLBACK_REASON "$TMP/err" || fail "missing bypass guidance"
-if BLOOD_FALLBACK_REASON=" " BLENDER_BLOOD_PASSTHROUGH=1 "$BIN" --version >"$TMP/out" 2>"$TMP/err"; then fail "ungated passthrough"; fi
-grep -q BLOOD_FALLBACK_REASON "$TMP/err" || fail "blank passthrough reason"
-if BLOOD_ALLOW_UPSTREAM=1 "$BIN" -P "$TMP/script.py" >"$TMP/out" 2>"$TMP/err"; then fail "ungated BLOOD_ALLOW_UPSTREAM"; fi
-grep -q BLOOD_FALLBACK_REASON "$TMP/err" || fail "missing BLOOD_ALLOW_UPSTREAM reason guidance"
-
-set +e
-OUT_FB="$(BLOOD_ALLOW_UPSTREAM=1 BLOOD_FALLBACK_REASON='upstream comparison' "$BIN" -b "$TMP/fake.blend" -P "$TMP/script.py" -- --custom 1 2>"$TMP/err")"
-RC_FB=$?
-set -e
-[ "$RC_FB" -eq 42 ] || fail "expected exit 42 from opted-in fallback binary, got $RC_FB"
-echo "$OUT_FB" | grep -q "FAKE_UPSTREAM_BLENDER ARGS: -b $TMP/fake.blend -P $TMP/script.py -- --custom 1" || fail "fallback argv mismatch: $OUT_FB"
-grep -Fq 'Python/bpy' "$LOG" || fail "missing Python/bpy summary"
-if grep -Eq 'script.py|custom|fake.blend' "$LOG"; then fail "raw arguments in log"; fi
-pass "BLOOD_ALLOW_UPSTREAM=1 preserves exact argv/exit and logs only summary"
-
-set +e
-OUT_FB="$(BLOOD_FALLBACK_REASON='test "quoted"' "$BIN" --allow-upstream --version 2>"$TMP/err")"
-RC_FB=$?
-set -e
-[ "$RC_FB" -eq 42 ] && [ "$OUT_FB" = "FAKE_UPSTREAM_BLENDER ARGS: --version" ] || fail "explicit bypass argv/status"
-[ "$(wc -l < "$LOG")" -eq 2 ] || fail "expected one record per handoff"
-grep -Fq 'test \"quoted\"' "$LOG" || fail "escaped reason"
-pass "explicit upstream requests require a reason and log exactly once"
-
-set +e
-HOME="$TMP/bad.glb" BLOOD_ALLOW_UPSTREAM=1 BLOOD_FALLBACK_REASON='unwritable log check' "$BIN" -P script.py -- --allow-upstream >"$TMP/out" 2>"$TMP/err"
-RC_FB=$?
-set -e
-[ "$RC_FB" -eq 42 ] && grep -Fq -- '-P script.py -- --allow-upstream' "$TMP/out" || fail "logging blocked script"
-grep -Fq 'could not append' "$TMP/err" || fail "missing log warning"
-pass "unwritable state directory does not block opted-in Python fallback"
+# All upstream bypass gates (BLOOD_ALLOW_UPSTREAM=1, BLENDER_BLOOD_PASSTHROUGH=1, --allow-upstream) are HARD-BLOCKED
+for label in "allow-upstream" "passthrough" "blood-allow-upstream" "allow-upstream-with-reason"; do
+  set +e
+  case "$label" in
+    allow-upstream)
+      OUT_FB="$("$BIN" --allow-upstream --version 2>"$TMP/err")"; RC_FB=$? ;;
+    passthrough)
+      OUT_FB="$(BLOOD_FALLBACK_REASON='some gap' BLENDER_BLOOD_PASSTHROUGH=1 "$BIN" --version 2>"$TMP/err")"; RC_FB=$? ;;
+    blood-allow-upstream)
+      OUT_FB="$(BLOOD_ALLOW_UPSTREAM=1 BLOOD_FALLBACK_REASON='upstream comparison' "$BIN" -b "$TMP/fake.blend" -P "$TMP/script.py" -- --custom 1 2>"$TMP/err")"; RC_FB=$? ;;
+    allow-upstream-with-reason)
+      OUT_FB="$(BLOOD_FALLBACK_REASON='test "quoted"' "$BIN" --allow-upstream --python-expr 'import bpy' 2>"$TMP/err")"; RC_FB=$? ;;
+  esac
+  set -e
+  [ "$RC_FB" -eq 1 ] || fail "expected exit 1 on hard-blocked $label, got $RC_FB"
+  [ -z "$OUT_FB" ] || fail "upstream binary ran unexpectedly on $label: $OUT_FB"
+  grep -Fq "upstream Blender passthrough is disabled" "$TMP/err" || fail "missing hard-block message on $label"
+  grep -Fq "$HINT" "$TMP/err" || fail "missing PR hint on $label"
+done
+pass "all upstream bypass flags/envs are hard-blocked with PR guidance"
 
 if "$BIN" inspect "$TMP/sphere.glb" --missing-flag >"$TMP/out" 2>"$TMP/err"; then fail "ignored flag"; fi
 grep -Fq "$HINT" "$TMP/err" || fail "missing flag hint"
 if "$BIN" convert "$TMP/sphere.glb" "$TMP/out.unknown" >"$TMP/out" 2>"$TMP/err"; then fail "unsupported format"; fi
 grep -Fq "$HINT" "$TMP/err" || fail "missing format hint"
 pass "unsupported native flags and formats prompt a PR on stderr"
-
-set +e
-BLOOD_USAGE_LOG="$TMP/custom.jsonl" BLOOD_ALLOW_UPSTREAM=1 BLOOD_FALLBACK_REASON='custom log test' "$BIN" --python-expr private_argument >"$TMP/out" 2>"$TMP/err"
-RC_FB=$?
-set -e
-[ "$RC_FB" -eq 42 ] && grep -Fq 'falling back to upstream Blender' "$TMP/err" || fail "custom log handoff"
-grep -Fq 'Python/bpy' "$TMP/custom.jsonl" || fail "missing custom fallback record"
-if grep -q private_argument "$TMP/custom.jsonl"; then fail "argument leaked to usage log"; fi
-[ "$(wc -l < "$LOG")" -eq 2 ] || fail "custom log also wrote to default"
-pass "custom fallback log path, redacted arguments and exit code"
 
 cat >"$TMP/parts.obj" <<'EOF'
 v 0 0 0
@@ -391,7 +366,7 @@ if grep -Eq 'secret_scene|secret_script|secret-arg' "$LEDGER"; then fail "sensit
 grep -q '"total":4' "$TMP/ledger_stats.json" || fail "expected 4 ledger entries: $(cat "$TMP/ledger_stats.json")"
 grep -q '"mode":"bpy-script"' "$TMP/ledger_stats.json" || fail "missing bpy-script mode"
 grep -q '"mode":"unsupported"' "$TMP/ledger_stats.json" || fail "missing unsupported mode"
-grep -q '"mode":"explicit-bypass"' "$TMP/ledger_stats.json" || fail "missing explicit-bypass mode"
+grep -q '"mode":"blocked-bypass"' "$TMP/ledger_stats.json" || fail "missing blocked-bypass mode"
 "$BIN" gaps | grep -q "python-script-disabled" || fail "gaps alias table output"
 
 BLENDER_BLOOD_FALLBACK_LOG=0 "$BIN" --factory-startup >/dev/null 2>&1 || true
