@@ -3374,3 +3374,122 @@ test "render_backend 19-light stochastic NEE preserves CPU vs Metal parity" {
         }
     }
 }
+
+test "film_cluster parses local and ssh worker specs with weights and ports" {
+    let w1 = blender_blood.film_cluster.parse_cluster_spec("local", "", "")?
+    assert w1.len() == 1u64
+    assert w1[0u64].kind == blender_blood.film_cluster.WorkerKind.Local
+    assert w1[0u64].label == "local"
+    assert std.f64.abs(w1[0u64].weight - 1.0) < 1.0e-9
+
+    let w2 = blender_blood.film_cluster.parse_cluster_spec("local:2", "", "")?
+    assert w2.len() == 2u64
+    assert w2[0u64].label == "local#0"
+    assert w2[1u64].label == "local#1"
+    assert std.f64.abs(w2[0u64].weight - 1.0) < 1.0e-9
+
+    let w3 = blender_blood.film_cluster.parse_cluster_spec("local:1.5, ssh://user@node-a.example:1.0, ssh://node-b.example:2222:2.5", "/usr/local/bin/blender-blood", "/var/tmp/bb")?
+    assert w3.len() == 3u64
+    assert w3[0u64].kind == blender_blood.film_cluster.WorkerKind.Local
+    assert std.f64.abs(w3[0u64].weight - 1.5) < 1.0e-9
+    assert w3[1u64].kind == blender_blood.film_cluster.WorkerKind.Ssh
+    assert w3[1u64].target == "user@node-a.example"
+    assert w3[1u64].port == 0u32
+    assert std.f64.abs(w3[1u64].weight - 1.0) < 1.0e-9
+    assert w3[1u64].remote_bin == "/usr/local/bin/blender-blood"
+    assert w3[1u64].remote_dir == "/var/tmp/bb"
+    assert w3[2u64].target == "node-b.example"
+    assert w3[2u64].port == 2222u32
+    assert std.f64.abs(w3[2u64].weight - 2.5) < 1.0e-9
+
+    let w4 = blender_blood.film_cluster.parse_cluster_spec("ssh://node-c.example:2222", "", "")?
+    assert w4.len() == 1u64
+    assert w4[0u64].port == 2222u32
+    assert std.f64.abs(w4[0u64].weight - 1.0) < 1.0e-9
+
+    let w5 = blender_blood.film_cluster.parse_cluster_spec("ssh://node-d.example:3", "", "")?
+    assert w5.len() == 1u64
+    assert w5[0u64].port == 0u32
+    assert std.f64.abs(w5[0u64].weight - 3.0) < 1.0e-9
+
+    // Reject malformed and shell-unsafe specs.
+    let bad_specs: Vec<str> = [
+        "",
+        "local:0",
+        "local:-2",
+        "local:0.0",
+        "ssh://",
+        "ssh://bad host",
+        "ssh://host;id",
+        "ssh://-option",
+        "ssh://host/path",
+        "unknown",
+    ]
+    for bad in bad_specs {
+        let rejected = try {
+            let _ = blender_blood.film_cluster.parse_cluster_spec(bad, "", "")?
+            false
+        } catch {
+            std.Malformed { .. } => true
+        }
+        assert rejected
+    }
+}
+
+test "film_cluster partitions chunks skips resume frames and handles failover" {
+    assert blender_blood.film_cluster.resolve_default_chunk_size(12u64, 2u64, 0u64) == 3u64
+    assert blender_blood.film_cluster.resolve_default_chunk_size(600u64, 2u64, 0u64) == 24u64
+    assert blender_blood.film_cluster.resolve_default_chunk_size(100u64, 2u64, 5u64) == 5u64
+
+    // Frames [2, 10) with 2,3,6 already complete -> missing [4,6), [7,9), [9,10) at chunk_size=2
+    let mask: Vec<bool> = [true, true, false, false, true, false, false, false]
+    let (chunks, skipped) = blender_blood.film_cluster.plan_frame_chunks(2u64, 10u64, 2u64, mask)
+    assert skipped == 3u64
+    assert chunks.len() == 3u64
+    assert chunks[0u64].start_frame == 4u64 && chunks[0u64].end_frame == 6u64
+    assert chunks[1u64].start_frame == 7u64 && chunks[1u64].end_frame == 9u64
+    assert chunks[2u64].start_frame == 9u64 && chunks[2u64].end_frame == 10u64
+
+    // Weight-priority idle worker selection.
+    let workers = blender_blood.film_cluster.parse_cluster_spec("local:1.0,ssh://node-a.example:2.0", "", "")?
+    let busy: Vec<bool> = [false, false]
+    let pick1 = blender_blood.film_cluster.pick_next_worker_idx(workers, busy)
+    assert pick1 == Option.Some(1u64)
+    let busy2: Vec<bool> = [false, true]
+    let pick2 = blender_blood.film_cluster.pick_next_worker_idx(workers, busy2)
+    assert pick2 == Option.Some(0u64)
+
+    // Remote failure with healthy local sibling requeues chunk without spawning extra fallback.
+    let q = Vec.new<blender_blood.film_cluster.ClusterChunk>()
+    let (req1, fb1) = blender_blood.film_cluster.handle_worker_failure(mut workers, 1u64, chunks[0u64], mut q, 3u32)
+    assert req1 && !fb1
+    assert !workers[1u64].healthy
+    assert workers[1u64].failures == 1u32
+    assert q.len() == 1u64 && q[0u64].attempts == 1u32
+
+    // Only-remote cluster failure automatically adds a local-fallback worker.
+    let ssh_only = blender_blood.film_cluster.parse_cluster_spec("ssh://offline.example", "", "")?
+    let q2 = Vec.new<blender_blood.film_cluster.ClusterChunk>()
+    let (req2, fb2) = blender_blood.film_cluster.handle_worker_failure(mut ssh_only, 0u64, chunks[0u64], mut q2, 3u32)
+    assert req2 && fb2
+    assert ssh_only.len() == 2u64
+    assert ssh_only[1u64].kind == blender_blood.film_cluster.WorkerKind.Local
+    assert ssh_only[1u64].is_fallback
+    assert ssh_only[1u64].healthy
+
+    // Retries cap stops requeueing.
+    let exhausted = blender_blood.film_cluster.ClusterChunk { start_frame: 0u64, end_frame: 2u64, attempts: 3u32 }
+    let (req3, _) = blender_blood.film_cluster.handle_worker_failure(mut ssh_only, 1u64, exhausted, mut q2, 3u32)
+    assert !req3
+
+    // Shell quoting and summary JSON formatting.
+    assert blender_blood.film_cluster.sh_quote("simple") == "'simple'"
+    assert blender_blood.film_cluster.sh_quote("a'b $$c") == "'a'\\''b $$c'"
+    let sum = blender_blood.film_cluster.format_cluster_summary_json(
+        "Demo", "raster", "local:2", 12u64, 0u64, 160u32, 120u32, 12u32, 100u64, 100u64, 180u64, 1u32, ssh_only,
+    )
+    assert sum.contains("\"frames\":12")
+    assert sum.contains("\"speedup\":1.80")
+    assert sum.contains("\"failovers\":1")
+    assert sum.contains("\"fallback\":true")
+}

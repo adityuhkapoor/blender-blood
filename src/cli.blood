@@ -410,6 +410,7 @@ pub fn help_text() -> str {
     s.push("                          [--width W] [--height H] [--fps F] [--audio audio.wav] [--shot ID] [--frame N]\n")
     s.push("                          [--start-frame N] [--end-frame N] [--resume] [--fast-png]\n")
     s.push("                          [--crf 0..51] [--audio-bitrate RATE] [--mobile|--fast-mobile]\n")
+    s.push("                          [--cluster SPEC] [--workers N] [--cluster-chunk N] [--remote-bin PATH] [--remote-dir DIR]\n")
     s.push("  blender-blood film-demo <out.json> [options]                  Generate a procedural multi-shot film.json showcase\n")
     s.push("                          [--width W] [--height H] [--fps F] [--frames N] [--samples S]\n")
     s.push("  blender-blood demo      <out.glb|obj> [--shape sphere|torus|box] [--rings N] [--sectors N]\n")
