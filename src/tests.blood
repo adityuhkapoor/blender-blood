@@ -3721,3 +3721,21 @@ test "film_cluster partitions chunks skips resume frames and handles failover" {
     assert sum.contains("\"failovers\":1")
     assert sum.contains("\"fallback\":true")
 }
+
+test "film resolve_auto_cluster_spec honors explicit flags, env default, subrange guard, and CPU auto-sharding" {
+    // Explicit --cluster always wins
+    assert blender_blood.film.resolve_auto_cluster_spec("local:4", 0u64, false, false, "local:2", false, 10u64) == "local:4"
+    // Subrange (--start-frame/--end-frame) and single PNG never recurse into cluster
+    assert blender_blood.film.resolve_auto_cluster_spec("", 0u64, true, false, "local:4", true, 100u64) == ""
+    assert blender_blood.film.resolve_auto_cluster_spec("", 0u64, false, true, "local:4", true, 100u64) == ""
+    // Explicit --workers 1 opts out cleanly; --workers N > 1 maps to local:N
+    assert blender_blood.film.resolve_auto_cluster_spec("", 1u64, false, false, "local:4", true, 100u64) == ""
+    assert blender_blood.film.resolve_auto_cluster_spec("", 3u64, false, false, "", false, 10u64) == "local:3"
+    // BLENDER_BLOOD_CLUSTER env default activates automatically unless disabled
+    assert blender_blood.film.resolve_auto_cluster_spec("", 0u64, false, false, "local:2,ssh://gpu.example", false, 10u64) == "local:2,ssh://gpu.example"
+    assert blender_blood.film.resolve_auto_cluster_spec("", 0u64, false, false, "off", false, 100u64) == ""
+    // Multi-frame CPU renders (>= 24 frames) auto-shard to local:2; Metal GPU stays single-process by default
+    assert blender_blood.film.resolve_auto_cluster_spec("", 0u64, false, false, "", true, 24u64) == "local:2"
+    assert blender_blood.film.resolve_auto_cluster_spec("", 0u64, false, false, "", true, 12u64) == ""
+    assert blender_blood.film.resolve_auto_cluster_spec("", 0u64, false, false, "", false, 120u64) == ""
+}

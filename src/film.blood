@@ -3639,6 +3639,46 @@ priv fn resolve_film_gpu(raw: str) -> (blender_blood.render_backend.GpuBackend, 
     (blender_blood.render_backend.GpuBackend.Auto, false)
 }
 
+/// Resolve the effective cluster specification deterministically without requiring
+/// callers to repeat `--cluster` on every run:
+///   1. Explicit `--cluster SPEC` always wins.
+///   2. Explicit `--workers N` (`N > 1`) maps to `local:N`; `--workers 1` opts out.
+///   3. Worker sub-ranges (`--start-frame`/`--end-frame`) and single PNGs never recurse.
+///   4. `BLENDER_BLOOD_CLUSTER` env var sets a machine-wide default (ignore `0`/`off`/`none`/`false`).
+///   5. Multi-frame CPU renders (`>= 24` frames without active GPU) auto-shard to `local:2`.
+pub fn resolve_auto_cluster_spec(
+    explicit_cluster: str,
+    workers_req: u64,
+    is_subrange: bool,
+    is_single_png: bool,
+    env_cluster: str,
+    is_cpu_render: bool,
+    total_frames: u64,
+) -> str {
+    let ec = explicit_cluster.trim()
+    if !ec.is_empty() {
+        return ec.clone()
+    }
+    if is_single_png || is_subrange {
+        return ""
+    }
+    if workers_req == 1u64 {
+        return ""
+    }
+    if workers_req > 1u64 {
+        return "local:$workers_req"
+    }
+    let env_t = env_cluster.trim()
+    let env_l = blender_blood.cli.to_ascii_lower(env_t)
+    if !env_t.is_empty() && env_l != "0" && env_l != "off" && env_l != "none" && env_l != "false" {
+        return env_t.clone()
+    }
+    if is_cpu_render && total_frames >= 24u64 {
+        return "local:2"
+    }
+    ""
+}
+
 pub fn is_video_output(path: str) -> bool {
     let low = blender_blood.cli.to_ascii_lower(path)
     low.ends_with(".mp4") || low.ends_with(".mov") || low.ends_with(".mkv") || low.ends_with(".webm")
@@ -3971,9 +4011,22 @@ pub fn run_film(args: Vec<str>) -> i32
         std.sys.Stdio.eprintln("blender-blood film: empty frame range")
         return 2i32
     }
-    if cluster_spec.is_empty() && workers_req > 0u64 {
-        cluster_spec = "local:$workers_req"
+    let is_subrange = (ov_start_frame is .Some(_)) || (ov_end_frame is .Some(_))
+    let env_cluster = std.sys.Env.var("BLENDER_BLOOD_CLUSTER") ?? ""
+    let is_cpu_render = engine == "raster" || match gpu_backend {
+        blender_blood.render_backend.GpuBackend.Cpu => true,
+        blender_blood.render_backend.GpuBackend.Auto => !blender_blood.render_backend.gpu_probe_json().contains("\"available\":true"),
+        _ => false,
     }
+    cluster_spec = resolve_auto_cluster_spec(
+        cluster_spec,
+        workers_req,
+        is_subrange,
+        is_single_png,
+        env_cluster,
+        is_cpu_render,
+        end_f - start_f,
+    )
     if !cluster_spec.is_empty() && !is_single_png {
         let copts = blender_blood.film_cluster.ClusterOptions {
             film_path,
