@@ -245,6 +245,7 @@ pub enum FilmLightKind {
 pub struct FilmAsset {
     pub name: str,
     pub path: str,
+    pub path_pattern: str,
     pub kind: str,          // optional inline shorthand: box, sphere, torus, cylinder, plane
     pub size: blender_blood.math3d.Vec3,
     pub radius: f64,
@@ -294,6 +295,8 @@ pub struct FilmInstance {
     pub visible_keys: Vec<BoolKey>,
     pub emissive_scale: f64,
     pub emissive_scale_keys: Vec<FloatKey>,
+    pub coat_weight: f64,
+    pub coat_roughness: f64,
     pub anim_clip: str,
     pub anim_clip_keys: Vec<StrKey>,
     pub anim_frame_keys: Vec<FloatKey>,
@@ -715,6 +718,20 @@ pub fn pad6(n: u64) -> str {
     if n < 10000u64 { return "00$n" }
     if n < 100000u64 { return "0$n" }
     "$n"
+}
+
+pub fn expand_frame_pattern(pat: str, frame: u64) -> str {
+    let out = pat.clone()
+    let f4 = pad4(frame)
+    let f6 = pad6(frame)
+    let f0 = "$frame"
+    out = out.replace("{frame:04d}", f4)
+    out = out.replace("{frame:06d}", f6)
+    out = out.replace("{frame}", f0)
+    out = out.replace("%04d", f4)
+    out = out.replace("%06d", f6)
+    out = out.replace("%d", f0)
+    out
 }
 
 pub fn file_non_empty(path: str) -> bool needs { std.sys.Fs } {
@@ -1306,6 +1323,7 @@ pub fn parse_film_json(data: [u8]) -> FilmSpec fails { std.Malformed } {
             let .Some(ao) = elem else { break }
             let aname = opt_str_field(ao, "name", "asset_$ai")
             let apath = opt_str_field(ao, "path", "")
+            let apath_pat = opt_str_field(ao, "path_pattern", "")
             let akind = opt_str_field(ao, "kind", "")
             let asize = read_vec3_field(ao, "size", blender_blood.math3d.VEC3_ONE)
             let arad = opt_f64_field(ao, "radius", 0.5)
@@ -1320,6 +1338,7 @@ pub fn parse_film_json(data: [u8]) -> FilmSpec fails { std.Malformed } {
             assets.push(FilmAsset {
                 name: aname,
                 path: apath,
+                path_pattern: apath_pat,
                 kind: akind,
                 size: asize,
                 radius: arad,
@@ -1357,6 +1376,8 @@ pub fn parse_film_json(data: [u8]) -> FilmSpec fails { std.Malformed } {
             let visible_keys = read_bool_keys(io, "visible_keys", fps)
             let em_s = opt_f64_field(io, "emissive_scale", 1.0)
             let em_keys = read_float_keys(io, "emissive_scale_keys", fps)
+            let cw = std.f64.clamp(opt_f64_field(io, "coat_weight", 0.0), 0.0, 1.0)
+            let cr = std.f64.clamp(opt_f64_field(io, "coat_roughness", 0.12), 0.02, 1.0)
             let aclip = opt_str_field(io, "anim_clip", "")
             let aclip_keys = read_str_keys(io, "anim_clip_keys", fps)
             let af_opt: Option<f64> = try { io.opt_f64("anim_frame")? } catch { std.json.Bad { .. } => Option.None }
@@ -1428,6 +1449,8 @@ pub fn parse_film_json(data: [u8]) -> FilmSpec fails { std.Malformed } {
                 visible_keys,
                 emissive_scale: em_s,
                 emissive_scale_keys: em_keys,
+                coat_weight: cw,
+                coat_roughness: cr,
                 anim_clip: aclip,
                 anim_clip_keys: aclip_keys,
                 anim_frame_keys: aframe_keys,
@@ -2128,6 +2151,10 @@ priv struct LoadedAsset {
     mesh: Option<blender_blood.mesh.Mesh>,
     textures: Vec<blender_blood.png_decode.RgbaImage>,
     mat_tex_idx: Vec<i64>,
+    path_pattern: str,
+    base_dir: str,
+    include_objects: Vec<str>,
+    exclude_objects: Vec<str>,
 }
 
 priv fn make_primitive_asset(a: FilmAsset) -> blender_blood.mesh.Mesh {
@@ -2461,9 +2488,73 @@ pub fn apply_object_tracks(mut m: blender_blood.mesh.Mesh, tracks: Vec<ObjectTra
     }
 }
 
+priv fn load_dynamic_mesh_path(
+    full: str,
+    include_objects: Vec<str>,
+    exclude_objects: Vec<str>,
+) -> Option<(blender_blood.mesh.Mesh, Vec<blender_blood.png_decode.RgbaImage>, Vec<i64>)> needs { std.sys.Fs, std.sys.Stdio } {
+    if !file_non_empty(full) { return Option.None }
+    let low = blender_blood.cli.to_ascii_lower(full)
+    if low.ends_with(".blend") {
+        let res: Option<(blender_blood.mesh.Mesh, Vec<blender_blood.png_decode.RgbaImage>, Vec<i64>)> = try {
+            let raw = std.sys.Fs.read(full)?
+            let bs = blender_blood.fmt_blend.load_blend_scene_bytes(raw.view_of())?
+            let (m, exts) = blender_blood.fmt_blend.blend_scene_to_mesh_filtered(bs, true, true, include_objects, exclude_objects)
+            let (texs, midx) = decode_ext_textures(exts)
+            Option.Some((m, texs, midx))
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+        }
+        return res
+    }
+    let res: Option<(blender_blood.mesh.Mesh, Vec<blender_blood.png_decode.RgbaImage>, Vec<i64>)> = try {
+        let (m_raw, exts) = blender_blood.cli.load_mesh_and_exts(full, false)?
+        let m = filter_mesh_submeshes(m_raw, include_objects, exclude_objects)
+        let (texs, midx) = if low.ends_with(".glb") {
+            let graw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(full)?) } catch { std.sys.IoError { .. } => Option.None }
+            if graw_opt is .Some(gb) {
+                let (gmap, gtexs) = blender_blood.fmt_gltf.extract_glb_textures(gb.view_of())
+                (gtexs, gmap)
+            } else {
+                decode_ext_textures(exts)
+            }
+        } else if low.ends_with(".gltf") {
+            let (gmap, gtexs) = blender_blood.fmt_gltf.extract_gltf_textures_file(full)
+            (gtexs, gmap)
+        } else {
+            decode_ext_textures(exts)
+        }
+        Option.Some((m, texs, midx))
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+    }
+    res
+}
+
+priv fn clone_str_vec(src: Vec<str>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(src.len())
+    for s in src { out.push(s.clone()) }
+    out
+}
+
 priv fn load_film_assets(spec: FilmSpec, base_dir: str) -> Vec<LoadedAsset> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let loaded = Vec.with_capacity<LoadedAsset>(spec.assets.len())
     for a in spec.assets {
+        if !a.path_pattern.is_empty() {
+            loaded.push(LoadedAsset {
+                name: a.name.clone(),
+                is_author: false,
+                author_scene: .None,
+                mesh: .None,
+                textures: Vec.new<blender_blood.png_decode.RgbaImage>(),
+                mat_tex_idx: Vec.new<i64>(),
+                path_pattern: a.path_pattern.clone(),
+                base_dir: base_dir.clone(),
+                include_objects: clone_str_vec(a.include_objects),
+                exclude_objects: clone_str_vec(a.exclude_objects),
+            })
+            continue
+        }
         if !a.inline_scene_json.is_empty() {
             let asc = blender_blood.author.parse_scene_json(a.inline_scene_json.view_of(), base_dir)?
             loaded.push(LoadedAsset {
@@ -2473,6 +2564,10 @@ priv fn load_film_assets(spec: FilmSpec, base_dir: str) -> Vec<LoadedAsset> need
                 mesh: .None,
                 textures: Vec.new<blender_blood.png_decode.RgbaImage>(),
                 mat_tex_idx: Vec.new<i64>(),
+                path_pattern: "",
+                base_dir: base_dir.clone(),
+                include_objects: Vec.new<str>(),
+                exclude_objects: Vec.new<str>(),
             })
             continue
         }
@@ -2489,6 +2584,10 @@ priv fn load_film_assets(spec: FilmSpec, base_dir: str) -> Vec<LoadedAsset> need
                     mesh: .None,
                     textures: Vec.new<blender_blood.png_decode.RgbaImage>(),
                     mat_tex_idx: Vec.new<i64>(),
+                    path_pattern: "",
+                    base_dir: base_dir.clone(),
+                    include_objects: Vec.new<str>(),
+                    exclude_objects: Vec.new<str>(),
                 })
             } else if low.ends_with(".blend") {
                 let raw = std.sys.Fs.read(full)?
@@ -2504,6 +2603,10 @@ priv fn load_film_assets(spec: FilmSpec, base_dir: str) -> Vec<LoadedAsset> need
                     mesh: .Some(m),
                     textures: texs,
                     mat_tex_idx: midx,
+                    path_pattern: "",
+                    base_dir: base_dir.clone(),
+                    include_objects: Vec.new<str>(),
+                    exclude_objects: Vec.new<str>(),
                 })
             } else {
                 let (m_raw, exts) = blender_blood.cli.load_mesh_and_exts(full, false)?
@@ -2529,6 +2632,10 @@ priv fn load_film_assets(spec: FilmSpec, base_dir: str) -> Vec<LoadedAsset> need
                     mesh: .Some(m),
                     textures: texs,
                     mat_tex_idx: midx,
+                    path_pattern: "",
+                    base_dir: base_dir.clone(),
+                    include_objects: Vec.new<str>(),
+                    exclude_objects: Vec.new<str>(),
                 })
             }
             continue
@@ -2541,6 +2648,10 @@ priv fn load_film_assets(spec: FilmSpec, base_dir: str) -> Vec<LoadedAsset> need
             mesh: .Some(pm),
             textures: Vec.new<blender_blood.png_decode.RgbaImage>(),
             mat_tex_idx: Vec.new<i64>(),
+            path_pattern: "",
+            base_dir: base_dir.clone(),
+            include_objects: Vec.new<str>(),
+            exclude_objects: Vec.new<str>(),
         })
     }
     loaded
@@ -2554,6 +2665,7 @@ priv fn compute_geometry_signature(
     bulb_hash: u64,
 ) -> u64 {
     let asset_has_anim = Map.new<str, bool>()
+    let asset_is_seq = Map.new<str, bool>()
     for a in assets {
         let has_an = if a.is_author && a.author_scene is .Some(asc) {
             !asc.animations.is_empty()
@@ -2561,6 +2673,7 @@ priv fn compute_geometry_signature(
             false
         }
         asset_has_anim.insert(a.name.clone(), has_an)
+        asset_is_seq.insert(a.name.clone(), !a.path_pattern.is_empty())
     }
     let h: u64 = 0xCBF29CE484222325u64
     h = fnv_mix(h, bulb_hash)
@@ -2572,6 +2685,9 @@ priv fn compute_geometry_signature(
         h = fnv_str(h, inst.name)
         h = fnv_mix(h, if vis { 1u64 } else { 0u64 })
         if !vis { continue }
+        if asset_is_seq.lookup(inst.asset) ?? false {
+            h = fnv_f64(h, scene_frame)
+        }
         let pos = sample_vec3_keys(inst.pos_keys, scene_frame, inst.pos)
         let rot = sample_euler_quat_keys(inst.rot_keys, scene_frame, inst.rot_deg)
         let scl = sample_vec3_keys(inst.scale_keys, scene_frame, inst.scale)
@@ -2581,6 +2697,8 @@ priv fn compute_geometry_signature(
         h = fnv_f64(h, rot.x); h = fnv_f64(h, rot.y); h = fnv_f64(h, rot.z); h = fnv_f64(h, rot.w)
         h = fnv_f64(h, scl.x); h = fnv_f64(h, scl.y); h = fnv_f64(h, scl.z)
         h = fnv_f64(h, em)
+        h = fnv_f64(h, inst.coat_weight)
+        h = fnv_f64(h, inst.coat_roughness)
         let needs_anim_hash = !clip.is_empty()
             || !inst.anim_frame_keys.is_empty()
             || inst.has_anim_frame
@@ -2634,7 +2752,7 @@ priv fn build_frame_render_scene(
     assets: Vec<LoadedAsset>,
     scene_frame: f64,
     mut bulb_mesh: blender_blood.mesh.Mesh,
-) -> blender_blood.render.RenderScene {
+) -> blender_blood.render.RenderScene needs { std.sys.Fs, std.sys.Stdio } {
     let sc = blender_blood.render.RenderScene.new()
     sc.flip_v = false
     sc.two_sided = true
@@ -2665,7 +2783,19 @@ priv fn build_frame_render_scene(
         let texs = Vec.new<blender_blood.png_decode.RgbaImage>()
         let midx_map = Vec.new<i64>()
 
-        if asset.is_author && asset.author_scene is .Some(src_asc) {
+        if !asset.path_pattern.is_empty() {
+            let fidx = if scene_frame >= 0.0 { scene_frame.to_u64() } else { 0u64 }
+            let raw_p = expand_frame_pattern(asset.path_pattern, fidx)
+            let full_p = resolve_rel_path(asset.base_dir, raw_p)
+            let loaded_dyn = load_dynamic_mesh_path(full_p, asset.include_objects, asset.exclude_objects)
+            if loaded_dyn is .Some((dm, dtexs, dmidx)) {
+                part_mesh = dm
+                texs = dtexs
+                midx_map = dmidx
+            } else {
+                continue
+            }
+        } else if asset.is_author && asset.author_scene is .Some(src_asc) {
             let asc = clone_author_scene(src_asc)
             let extra_poses = Vec.new<blender_blood.author.PoseDelta>()
             let clip = sample_str_keys(inst.anim_clip_keys, scene_frame, inst.anim_clip)
@@ -2772,8 +2902,8 @@ priv fn build_frame_render_scene(
                     mat.emissive[2u64] * em_scale,
                 ],
                 tex_idx: global_ti,
-                coat_weight: 0.0,
-                coat_roughness: 0.12,
+                coat_weight: inst.coat_weight,
+                coat_roughness: inst.coat_roughness,
                 alpha: mat.base_color[3u64],
             })
             mi = mi + 1u64
