@@ -461,6 +461,45 @@ int32_t bb_gpu_metal_available(void) {
 #endif
 }
 
+int32_t bb_gpu_metal_hwrt_enabled(void) {
+#if defined(__APPLE__)
+    return bb_metal_hwrt_enabled();
+#else
+    return 0;
+#endif
+}
+
+uint64_t bb_gpu_metal_blas_cache_hits(void) {
+#if defined(__APPLE__)
+    return bb_metal_blas_cache_hits();
+#else
+    return 0u;
+#endif
+}
+
+uint64_t bb_gpu_metal_blas_builds(void) {
+#if defined(__APPLE__)
+    return bb_metal_blas_builds();
+#else
+    return 0u;
+#endif
+}
+
+void bb_gpu_metal_set_hwrt_override(int32_t mode) {
+#if defined(__APPLE__)
+    bb_metal_set_hwrt_override(mode);
+#else
+    (void)mode;
+#endif
+}
+
+void bb_svgf_reset_history(void) {
+#if defined(__APPLE__)
+    bb_metal_svgf_reset();
+#endif
+    bb_cpu_svgf_reset();
+}
+
 uint64_t bb_gpu_metal_tex_cache_hits(void) {
 #if defined(__APPLE__)
     return bb_metal_tex_cache_hits();
@@ -581,11 +620,12 @@ int32_t bb_gpu_probe_json(uint8_t *out_buf, size_t out_cap) {
     bb_json_escape(g_cuda.name, cuda_name_esc, sizeof(cuda_name_esc));
     bb_json_escape(g_vk.name, vk_name_esc, sizeof(vk_name_esc));
 
+    int32_t hwrt_on = bb_gpu_metal_hwrt_enabled();
     int n = snprintf(
         (char *)out_buf, out_cap,
         "{\"cpu_threads\":%u,\"thread_backend\":\"%s\",\"active_backend\":\"%s\","
         "\"metal\":{\"available\":%s,\"name\":\"%s\",\"working_set_mb\":%llu,"
-        "\"max_buffer_mb\":%llu,\"unified_memory\":%s,\"raytracing_hw\":%s,\"kernel_ready\":%s},"
+        "\"max_buffer_mb\":%llu,\"unified_memory\":%s,\"raytracing_hw\":%s,\"hwrt_enabled\":%s,\"kernel_ready\":%s},"
         "\"cuda\":{\"available\":%s,\"device_count\":%d,\"name\":\"%s\",\"vram_mb\":%llu,"
         "\"sm_count\":%d,\"compute\":\"%d.%d\",\"ptx_ready\":%s},"
         "\"vulkan\":{\"available\":%s,\"device_count\":%u,\"name\":\"%s\","
@@ -594,6 +634,7 @@ int32_t bb_gpu_probe_json(uint8_t *out_buf, size_t out_cap) {
         mi.available ? "true" : "false", metal_name_esc,
         (unsigned long long)mi.working_set_mb, (unsigned long long)mi.max_buffer_mb,
         mi.unified_memory ? "true" : "false", mi.raytracing_hw ? "true" : "false",
+        hwrt_on ? "true" : "false",
         mi.kernel_ready ? "true" : "false",
         g_cuda.available ? "true" : "false", g_cuda.device_count, cuda_name_esc,
         (unsigned long long)g_cuda.vram_mb, g_cuda.sm_count, g_cuda.cc_major, g_cuda.cc_minor,

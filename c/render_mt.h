@@ -100,6 +100,8 @@ extern "C" {
 #define BB_PT_FLAG_TRANSPARENT 1u
 #define BB_PT_FLAG_DENOISE     2u
 #define BB_PT_FLAG_FLOOR       4u
+#define BB_PT_FLAG_SVGF        8u
+#define BB_PT_FLAG_SVGF_RESET  16u
 
 #define BB_TEX_FLAG_RGB8   1u
 #define BB_TEX_FLAG_LINEAR 2u
@@ -261,11 +263,23 @@ int32_t bb_metal_render_pt_tex(
     uint32_t tex_count
 );
 uint64_t bb_metal_tex_cache_hits(void);
+int32_t bb_metal_hwrt_enabled(void);
+uint64_t bb_metal_blas_cache_hits(void);
+uint64_t bb_metal_blas_builds(void);
+void bb_metal_set_hwrt_override(int32_t mode);
+void bb_metal_svgf_reset(void);
 #endif
+
+void bb_cpu_svgf_reset(void);
+void bb_svgf_reset_history(void);
 
 int32_t bb_gpu_cuda_available(void);
 int32_t bb_gpu_vulkan_available(void);
 int32_t bb_gpu_metal_available(void);
+int32_t bb_gpu_metal_hwrt_enabled(void);
+uint64_t bb_gpu_metal_blas_cache_hits(void);
+uint64_t bb_gpu_metal_blas_builds(void);
+void bb_gpu_metal_set_hwrt_override(int32_t mode);
 int32_t bb_gpu_active_backend_id(int32_t backend_req);
 uint64_t bb_gpu_metal_tex_cache_hits(void);
 int32_t bb_gpu_dispatch_pt(const bb_pt_job *job, int32_t backend_req);
