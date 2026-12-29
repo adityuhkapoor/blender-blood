@@ -19,6 +19,10 @@ pub shareable extern service NativeSys {
     fn pipe_open(prog: [u8], argv_buf: [u8], argc: u64) -> u64 = "bb_pipe_open";
     fn pipe_write(handle: u64, data: [u8]) -> i32 = "bb_pipe_write";
     fn pipe_close(handle: u64) -> i32 = "bb_pipe_close";
+    fn spawn_async(prog: [u8], argv_buf: [u8], argc: u64) -> u64 = "bb_spawn_async";
+    fn poll_proc(handle: u64) -> i32 = "bb_poll_proc";
+    fn wait_proc(handle: u64) -> i32 = "bb_wait_proc";
+    fn sleep_ms(ms: u32) = "bb_sleep_ms";
 }
 
 pub fn platform() -> Platform needs { NativeSys } {
@@ -110,6 +114,24 @@ pub fn write_stdin_pipe(handle: u64, data: [u8]) -> bool needs { NativeSys } {
 
 pub fn close_stdin_pipe(handle: u64) -> i32 needs { NativeSys } {
     NativeSys.pipe_close(handle)
+}
+
+pub fn spawn_async(prog: str, args: Vec<str>) -> u64 needs { NativeSys } {
+    let packed = pack_argv(prog, args)
+    let argc: u64 = args.len() + 1u64
+    NativeSys.spawn_async(prog, packed.view_of(), argc)
+}
+
+pub fn poll_process(handle: u64) -> i32 needs { NativeSys } {
+    NativeSys.poll_proc(handle)
+}
+
+pub fn wait_process(handle: u64) -> i32 needs { NativeSys } {
+    NativeSys.wait_proc(handle)
+}
+
+pub fn sleep_ms(ms: u32) needs { NativeSys } {
+    NativeSys.sleep_ms(ms)
 }
 
 pub fn discover_binary(name: str, extra_candidates: Vec<str>) -> Option<str> needs { std.sys.Env, NativeSys } {
