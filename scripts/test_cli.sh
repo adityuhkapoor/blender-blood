@@ -924,4 +924,55 @@ if "$BIN" film "$TMP/demo_film.json" "$TMP/bad_cluster" --cluster "local:2" --cl
 if "$BIN" film "$TMP/demo_film.json" "$TMP/bad_cluster" --cluster "ssh://bad host" >/dev/null 2>&1; then fail "film accepted unsafe ssh host"; fi
 pass "film --cluster local:2 sharding, resume, --workers alias, and MP4 parity"
 
+# 24. Native BVH closest-point clearance subcommand + .blend inspect collections/shape_keys/packed_images
+"$BIN" demo "$TMP/clr_ref.glb" --shape box
+"$BIN" convert "$TMP/clr_ref.glb" "$TMP/clr_sep.glb" --scale 0.333333 --translate 1.5,0,0
+"$BIN" convert "$TMP/clr_ref.glb" "$TMP/clr_pen.glb" --scale 0.333333 --translate 0.9,0,0
+
+# Separated box: zero penetrations, positive min_signed_dist, valid +X normal, --per-vertex & --out
+CLR_LEDGER="$TMP/clr_ledger.jsonl"
+rm -f "$CLR_LEDGER"
+BLENDER_BLOOD_FALLBACK_LOG="$CLR_LEDGER" "$BIN" clearance "$TMP/clr_sep.glb" "$TMP/clr_ref.glb" --json --threshold 0.1 --strict --per-vertex --out "$TMP/clr_sep.json" > "$TMP/clr_sep_stdout.json"
+cmp -s "$TMP/clr_sep.json" "$TMP/clr_sep_stdout.json" || fail "clearance --out differs from stdout"
+grep -q '"penetration_count": 0' "$TMP/clr_sep.json" || fail "expected 0 penetrations for separated boxes: $(cat "$TMP/clr_sep.json")"
+grep -q '"passed": true' "$TMP/clr_sep.json" || fail "expected passed=true for separated boxes"
+grep -q '"samples": \[' "$TMP/clr_sep.json" || fail "clearance --per-vertex missing samples array"
+grep -q '"p01_signed_dist":' "$TMP/clr_sep.json" || fail "clearance missing p01_signed_dist"
+grep -q '"p05_signed_dist":' "$TMP/clr_sep.json" || fail "clearance missing p05_signed_dist"
+grep -q '"p50_signed_dist":' "$TMP/clr_sep.json" || fail "clearance missing p50_signed_dist"
+grep -q '"min_hit_normal": \[1.000000,' "$TMP/clr_sep.json" || fail "expected +X hit normal: $(cat "$TMP/clr_sep.json")"
+
+# Penetrating box: --strict must exit 1 with negative min_signed_dist
+if "$BIN" clearance "$TMP/clr_pen.glb" "$TMP/clr_ref.glb" --strict > "$TMP/clr_pen.json"; then
+    fail "clearance --strict should fail on penetrating meshes"
+fi
+grep -q '"passed": false' "$TMP/clr_pen.json" || fail "expected passed=false on penetrating boxes"
+grep -q '"penetration_count": [1-9]' "$TMP/clr_pen.json" || fail "expected >0 penetrations: $(cat "$TMP/clr_pen.json")"
+grep -q '"min_signed_dist": -' "$TMP/clr_pen.json" || fail "expected negative min_signed_dist: $(cat "$TMP/clr_pen.json")"
+
+# Threshold violation fails with --strict even without penetration
+if "$BIN" clearance "$TMP/clr_sep.glb" "$TMP/clr_ref.glb" --threshold 1.0 --strict > "$TMP/clr_thr.json"; then
+    fail "clearance --strict should fail when min_signed_dist < threshold"
+fi
+grep -q '"below_threshold_count": [1-9]' "$TMP/clr_thr.json" || fail "expected below_threshold_count > 0"
+
+# .blend inspect includes collections, shape_keys, packed_images, image_details
+BLENDER_BLOOD_FALLBACK_LOG="$CLR_LEDGER" "$BIN" inspect "$TMP/authored.blend" > "$TMP/blend_inspect_ext.json"
+grep -q '"collections": \[' "$TMP/blend_inspect_ext.json" || fail "blend inspect missing collections field"
+grep -q '"shape_keys": \[' "$TMP/blend_inspect_ext.json" || fail "blend inspect missing shape_keys field"
+grep -q '"packed_images":' "$TMP/blend_inspect_ext.json" || fail "blend inspect missing packed_images field"
+grep -q '"image_details": \[' "$TMP/blend_inspect_ext.json" || fail "blend inspect missing image_details field"
+
+# clearance --help and negative checks (missing args, unknown flag, bad threshold, missing collection/shape-key)
+BLENDER_BLOOD_FALLBACK_LOG="$CLR_LEDGER" "$BIN" clearance --help > "$TMP/help_clearance.txt"
+grep -q "clearance" "$TMP/help_clearance.txt" || fail "clearance --help missing clearance"
+if "$BIN" clearance >/dev/null 2>&1; then fail "clearance accepted missing args"; fi
+if "$BIN" clearance "$TMP/clr_sep.glb" >/dev/null 2>&1; then fail "clearance accepted single mesh"; fi
+if "$BIN" clearance "$TMP/clr_sep.glb" "$TMP/clr_ref.glb" --threshold nan >/dev/null 2>&1; then fail "clearance accepted nan threshold"; fi
+if "$BIN" clearance "$TMP/authored.blend" "$TMP/clr_ref.glb" --collection NoSuchCollection >/dev/null 2>&1; then fail "clearance accepted unknown collection"; fi
+if "$BIN" convert "$TMP/authored.blend" "$TMP/sk_fail.glb" --shape-key NoSuchKey=1.0 >/dev/null 2>&1; then fail "convert accepted unknown shape key"; fi
+if "$BIN" convert "$TMP/authored.blend" "$TMP/sk_bad.glb" --shape-key BadSyntax >/dev/null 2>&1; then fail "convert accepted malformed --shape-key"; fi
+[ ! -s "$CLR_LEDGER" ] || fail "clearance/inspect polluted fallback ledger: $(cat "$CLR_LEDGER")"
+pass "BVH clearance CLI, .blend inspect collections/shape_keys/packed_images, and validation"
+
 echo "==> ALL $PASS CLI E2E TESTS PASSED!"

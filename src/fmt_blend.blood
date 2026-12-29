@@ -13,6 +13,33 @@ pub struct BlendMeshEntry {
 }
 
 @derive(Show)
+pub struct BlendCollectionSummary {
+    pub name: str,
+    pub hide_viewport: bool,
+    pub hide_render: bool,
+    pub objects: Vec<str>,
+    pub children: Vec<str>,
+}
+
+@derive(Show)
+pub struct BlendShapeKeySummary {
+    pub mesh: str,
+    pub name: str,
+    pub value: f64,
+    pub slider_min: f64,
+    pub slider_max: f64,
+    pub relative: bool,
+    pub vertex_count: u64,
+}
+
+@derive(Show)
+pub struct BlendImageSummary {
+    pub name: str,
+    pub packed: bool,
+    pub packed_bytes: u64,
+}
+
+@derive(Show)
 pub struct BlendReport {
     pub blender_version: str,
     pub compression: str,
@@ -30,9 +57,13 @@ pub struct BlendReport {
     pub armatures: Vec<str>,
     pub materials: Vec<str>,
     pub images: Vec<str>,
+    pub image_details: Vec<BlendImageSummary>,
+    pub packed_images: u64,
     pub cameras: Vec<str>,
     pub lights: Vec<str>,
     pub actions: Vec<str>,
+    pub collections: Vec<BlendCollectionSummary>,
+    pub shape_keys: Vec<BlendShapeKeySummary>,
     pub render_frame_start: i32,
     pub render_frame_end: i32,
     pub block_counts: Map<str, u64>,
@@ -404,6 +435,9 @@ pub fn inspect_blend_bytes(raw_input: [u8]) -> BlendReport fails { std.Malformed
     }
 
     let block_counts = Map.new<str, u64>()
+    let blocks = Vec.new<RawBlock>()
+    let codes = Vec.new<str>()
+    let id_by_ptr = Map.new<u64, u64>()
     let id_blocks = Vec.new<BlockRef>()
     let total_blocks: u64 = 0u64
     let sdna_opt: Option<SdnaInfo> = .None
@@ -414,26 +448,41 @@ pub fn inspect_blend_bytes(raw_input: [u8]) -> BlendReport fails { std.Malformed
         let code = trim_code(data[pos], data[pos + 1u64], data[pos + 2u64], data[pos + 3u64])
         let payload_len: u64 = 0u64
         let sdna_nr: i32 = 0i32
+        let old_ptr: u64 = 0u64
+        let nr: u64 = 1u64
         if is_large_bhead {
             sdna_nr = read_i32_e(data, pos + 4u64, be)
+            old_ptr = read_u64_e(data, pos + 8u64, be)
             let len64 = read_i64_e(data, pos + 16u64, be)
             if len64 < 0i64 { fail std.Malformed { at: pos } }
             payload_len = len64.to_u64()
+            nr = read_i64_e(data, pos + 24u64, be).to_u64()
         } else if ptr_size == 8u64 {
             let len32 = read_i32_e(data, pos + 4u64, be)
             if len32 < 0i32 { fail std.Malformed { at: pos } }
             payload_len = len32.to_u64()
+            old_ptr = read_u64_e(data, pos + 8u64, be)
             sdna_nr = read_i32_e(data, pos + 16u64, be)
+            nr = read_i32_e(data, pos + 20u64, be).to_u64()
         } else {
             let len32 = read_i32_e(data, pos + 4u64, be)
             if len32 < 0i32 { fail std.Malformed { at: pos } }
             payload_len = len32.to_u64()
+            old_ptr = read_u32_e(data, pos + 8u64, be).to_u64()
             sdna_nr = read_i32_e(data, pos + 12u64, be)
+            nr = read_i32_e(data, pos + 16u64, be).to_u64()
         }
 
         let payload_start = pos + bhead_size
         if payload_start + payload_len > data.len() {
             fail std.Malformed { at: pos }
+        }
+        let bidx = blocks.len()
+        let is_data = code == "DATA"
+        blocks.push(RawBlock { code_is_data: is_data, sdna_nr, old_ptr, payload_start, payload_len, nr })
+        codes.push(code.clone())
+        if !is_data && old_ptr != 0u64 {
+            id_by_ptr.insert(old_ptr, bidx)
         }
         total_blocks = total_blocks + 1u64
         let prev_cnt = block_counts.lookup(code) ?? 0u64
@@ -460,6 +509,19 @@ pub fn inspect_blend_bytes(raw_input: [u8]) -> BlendReport fails { std.Malformed
         pos = payload_start + payload_len
     }
 
+    let nblk = blocks.len()
+    let data_end = Vec.filled<u64>(nblk, nblk)
+    let bi = nblk
+    let next_non_data = nblk
+    while bi > 0u64 {
+        bi = bi - 1u64
+        data_end[bi] = next_non_data
+        if !blocks[bi].code_is_data {
+            next_non_data = bi
+        }
+    }
+    let bt = BlockTable { blocks, codes, data_end, id_by_ptr }
+
     // Resolve ID.name and Mesh vert/face field offsets dynamically from SDNA (falling back safely if absent)
     let id_name_off: u64 = ptr_size * 2u64 + 8u64 // standard ID { next*, prev*, newid*, lib*, ... } fallback
     let mesh_verts_off: Option<u64> = .None
@@ -467,6 +529,11 @@ pub fn inspect_blend_bytes(raw_input: [u8]) -> BlendReport fails { std.Malformed
     let sdna_names_cnt: u64 = 0u64
     let sdna_types_cnt: u64 = 0u64
     let sdna_structs_cnt: u64 = 0u64
+
+    let collections = Vec.new<BlendCollectionSummary>()
+    let shape_keys = Vec.new<BlendShapeKeySummary>()
+    let image_details = Vec.new<BlendImageSummary>()
+    let packed_images: u64 = 0u64
 
     if sdna_opt is .Some(sdna) {
         sdna_names_cnt = sdna.names.len()
@@ -483,6 +550,67 @@ pub fn inspect_blend_bytes(raw_input: [u8]) -> BlendReport fails { std.Malformed
         mesh_faces_off = find_sdna_field_offset(sdna, "Mesh", "faces_num")
         if mesh_faces_off.is_none() {
             mesh_faces_off = find_sdna_field_offset(sdna, "Mesh", "totpoly")
+        }
+
+        let is_compact = find_sdna_field_offset(sdna, "Mesh", "positions") is .Some(_)
+            && find_sdna_field_offset(sdna, "Mesh", "mat_indices") is .Some(_)
+        if !is_compact {
+            let cols = extract_collections(data, bt, sdna, id_name_off, ptr_size, be)
+            for col in cols {
+                let objs_copy = Vec.with_capacity<str>(col.objects.len())
+                for o in col.objects { objs_copy.push(o.clone()) }
+                let ch_copy = Vec.with_capacity<str>(col.children.len())
+                for c in col.children { ch_copy.push(c.clone()) }
+                collections.push(BlendCollectionSummary {
+                    name: col.name.clone(),
+                    hide_viewport: col.hide_viewport,
+                    hide_render: col.hide_render,
+                    objects: objs_copy,
+                    children: ch_copy,
+                })
+            }
+            let me_key_off = find_sdna_field_offset(sdna, "Mesh", "key")
+            let bi2: u64 = 0u64
+            while bi2 < bt.blocks.len() {
+                if bt.codes[bi2] == "ME" {
+                    let me_blk = bt.blocks[bi2]
+                    let mname = read_block_id_name(data, me_blk, id_name_off)
+                    if me_key_off is .Some(ko) && ko + ptr_size <= me_blk.payload_len {
+                        let kptr = read_ptr_e(data, me_blk.payload_start + ko, ptr_size, be)
+                        if lookup_id(bt, kptr) is .Some(kidx) && bt.codes[kidx] == "KE" {
+                            let (sks, is_rel) = extract_shape_keys(data, bt, kidx, sdna, ptr_size, be, false)
+                            for sk in sks {
+                                shape_keys.push(BlendShapeKeySummary {
+                                    mesh: mname.clone(),
+                                    name: sk.name.clone(),
+                                    value: sk.value,
+                                    slider_min: sk.slider_min,
+                                    slider_max: sk.slider_max,
+                                    relative: is_rel,
+                                    vertex_count: sk.vertex_count,
+                                })
+                            }
+                        }
+                    }
+                }
+                bi2 = bi2 + 1u64
+            }
+        }
+        let pf_off = find_sdna_field_offset(sdna, "Image", "packedfile")
+        let pfs_off = find_sdna_field_offset(sdna, "Image", "packedfiles")
+        let pf_size_off = find_sdna_field_offset(sdna, "PackedFile", "size") ?? 0u64
+        let pf_data_off = find_sdna_field_offset(sdna, "PackedFile", "data") ?? 8u64
+        let ipf_pf_off = find_sdna_field_offset(sdna, "ImagePackedFile", "packedfile") ?? 16u64
+        let im_i: u64 = 0u64
+        while im_i < bt.blocks.len() {
+            if bt.codes[im_i] == "IM" {
+                let im_name = read_block_id_name(data, bt.blocks[im_i], id_name_off)
+                let pbytes = probe_packed_image_size(data, bt, im_i, pf_off, pfs_off, pf_size_off, pf_data_off, ipf_pf_off, ptr_size, be)
+                let is_packed = pbytes > 0u64
+                if is_packed { packed_images = packed_images + 1u64 }
+                image_details.push(BlendImageSummary { name: im_name, packed: is_packed, packed_bytes: pbytes })
+            }
+            im_i = im_i + 1u64
         }
     }
 
@@ -552,9 +680,13 @@ pub fn inspect_blend_bytes(raw_input: [u8]) -> BlendReport fails { std.Malformed
         armatures,
         materials,
         images,
+        image_details,
+        packed_images,
         cameras,
         lights,
         actions,
+        collections,
+        shape_keys,
         render_frame_start: render_sfra,
         render_frame_end: render_efra,
         block_counts,
@@ -612,15 +744,60 @@ pub fn format_blend_report_json(r: BlendReport) -> str {
     out.push_str("    \"armatures\": "); out.push_u64(r.armatures.len()); out.push_str(",\n")
     out.push_str("    \"materials\": "); out.push_u64(r.materials.len()); out.push_str(",\n")
     out.push_str("    \"images\": "); out.push_u64(r.images.len()); out.push_str(",\n")
+    out.push_str("    \"packed_images\": "); out.push_u64(r.packed_images); out.push_str(",\n")
     out.push_str("    \"cameras\": "); out.push_u64(r.cameras.len()); out.push_str(",\n")
     out.push_str("    \"lights\": "); out.push_u64(r.lights.len()); out.push_str(",\n")
-    out.push_str("    \"actions\": "); out.push_u64(r.actions.len()); out.push_str("\n")
+    out.push_str("    \"actions\": "); out.push_u64(r.actions.len()); out.push_str(",\n")
+    out.push_str("    \"collections\": "); out.push_u64(r.collections.len()); out.push_str(",\n")
+    out.push_str("    \"shape_keys\": "); out.push_u64(r.shape_keys.len()); out.push_str("\n")
     out.push_str("  },\n")
     out.push_str("  \"scenes\": "); push_str_array(mut out, r.scenes); out.push_str(",\n")
     out.push_str("  \"objects\": "); push_str_array(mut out, r.objects); out.push_str(",\n")
     out.push_str("  \"armatures\": "); push_str_array(mut out, r.armatures); out.push_str(",\n")
     out.push_str("  \"materials\": "); push_str_array(mut out, r.materials); out.push_str(",\n")
     out.push_str("  \"images\": "); push_str_array(mut out, r.images); out.push_str(",\n")
+    out.push_str("  \"packed_images\": "); out.push_u64(r.packed_images); out.push_str(",\n")
+    out.push_str("  \"image_details\": [")
+    let imi: u64 = 0u64
+    while imi < r.image_details.len() {
+        if imi > 0u64 { out.push_str(", ") }
+        out.push_str("{\"name\": "); push_json_str(mut out, r.image_details[imi].name)
+        out.push_str(", \"packed\": "); out.push_str(if r.image_details[imi].packed { "true" } else { "false" })
+        out.push_str(", \"packed_bytes\": "); out.push_u64(r.image_details[imi].packed_bytes)
+        out.push_str("}")
+        imi = imi + 1u64
+    }
+    out.push_str("],\n")
+    out.push_str("  \"collections\": [")
+    let ci: u64 = 0u64
+    while ci < r.collections.len() {
+        if ci > 0u64 { out.push_str(", ") }
+        let col = r.collections[ci]
+        out.push_str("{\"name\": "); push_json_str(mut out, col.name)
+        out.push_str(", \"hide_viewport\": "); out.push_str(if col.hide_viewport { "true" } else { "false" })
+        out.push_str(", \"hide_render\": "); out.push_str(if col.hide_render { "true" } else { "false" })
+        out.push_str(", \"objects\": "); push_str_array(mut out, col.objects)
+        out.push_str(", \"children\": "); push_str_array(mut out, col.children)
+        out.push_str("}")
+        ci = ci + 1u64
+    }
+    out.push_str("],\n")
+    out.push_str("  \"shape_keys\": [")
+    let ski: u64 = 0u64
+    while ski < r.shape_keys.len() {
+        if ski > 0u64 { out.push_str(", ") }
+        let sk = r.shape_keys[ski]
+        out.push_str("{\"mesh\": "); push_json_str(mut out, sk.mesh)
+        out.push_str(", \"name\": "); push_json_str(mut out, sk.name)
+        out.push_str(", \"value\": "); blender_blood.math3d.push_f64_fixed(mut out, sk.value, 4u64)
+        out.push_str(", \"slider_min\": "); blender_blood.math3d.push_f64_fixed(mut out, sk.slider_min, 4u64)
+        out.push_str(", \"slider_max\": "); blender_blood.math3d.push_f64_fixed(mut out, sk.slider_max, 4u64)
+        out.push_str(", \"relative\": "); out.push_str(if sk.relative { "true" } else { "false" })
+        out.push_str(", \"vertex_count\": "); out.push_u64(sk.vertex_count)
+        out.push_str("}")
+        ski = ski + 1u64
+    }
+    out.push_str("],\n")
     out.push_str("  \"meshes\": [")
     let mi: u64 = 0u64
     while mi < r.meshes.len() {
@@ -663,6 +840,27 @@ pub struct BlendMaterial {
 }
 
 @derive(Show)
+pub struct BlendShapeKey {
+    pub name: str,
+    pub value: f64,
+    pub slider_min: f64,
+    pub slider_max: f64,
+    pub relative: bool,
+    pub relative_index: i32,
+    pub vertex_count: u64,
+    pub positions: Vec<blender_blood.math3d.Vec3>,
+}
+
+@derive(Show)
+pub struct BlendCollection {
+    pub name: str,
+    pub hide_viewport: bool,
+    pub hide_render: bool,
+    pub objects: Vec<str>,
+    pub children: Vec<str>,
+}
+
+@derive(Show)
 pub struct BlendMesh {
     pub name: str,
     pub positions: Vec<blender_blood.math3d.Vec3>,
@@ -681,6 +879,8 @@ pub struct BlendMesh {
     pub nonfinite_vertices: u64,
     pub nan_vertices: u64,
     pub tri_sharp_face: Vec<bool>,
+    pub shape_keys: Vec<BlendShapeKey>,
+    pub shape_key_is_relative: bool,
 }
 
 @derive(Show)
@@ -696,7 +896,9 @@ pub struct BlendObject {
     pub scale: blender_blood.math3d.Vec3,
     pub local_mat: blender_blood.math3d.Mat4,
     pub world_mat: blender_blood.math3d.Mat4,
+    pub hide_viewport: bool,
     pub hide_render: bool,
+    pub collections: Vec<str>,
     pub material_slots: Vec<str>,
     pub props: Map<str, str>,
 }
@@ -735,6 +937,7 @@ pub struct BlendScene {
     pub images: Vec<BlendImage>,
     pub cameras: Vec<BlendCamera>,
     pub lights: Vec<BlendLight>,
+    pub collections: Vec<BlendCollection>,
     pub mesh_index: Map<str, u64>,
     pub material_index: Map<str, u64>,
     pub image_index: Map<str, u64>,
@@ -918,6 +1121,346 @@ priv fn read_object_props(
         guard = guard + 1u64
     }
     props
+}
+
+priv fn probe_packed_image_size(
+    data: [u8],
+    bt: BlockTable,
+    im_idx: u64,
+    pf_off: Option<u64>,
+    pfs_off: Option<u64>,
+    pf_size_off: u64,
+    pf_data_off: u64,
+    ipf_pf_off: u64,
+    ptr_size: u64,
+    be: bool,
+) -> u64 {
+    let im_blk = bt.blocks[im_idx]
+    let local_map = build_local_map(bt, im_idx)
+    if pf_off is .Some(off) && off + ptr_size <= im_blk.payload_len {
+        let pptr = read_ptr_e(data, im_blk.payload_start + off, ptr_size, be)
+        if lookup_local(local_map, pptr) is .Some(pidx) {
+            let pblk = bt.blocks[pidx]
+            if pf_data_off + ptr_size <= pblk.payload_len {
+                let sz = read_i32_e(data, pblk.payload_start + pf_size_off, be)
+                if sz > 0i32 { return sz.to_u64() }
+            }
+        }
+    }
+    if pfs_off is .Some(off) && off + ptr_size <= im_blk.payload_len {
+        let ipf_ptr = read_ptr_e(data, im_blk.payload_start + off, ptr_size, be)
+        if lookup_local(local_map, ipf_ptr) is .Some(iidx) {
+            let iblk = bt.blocks[iidx]
+            if ipf_pf_off + ptr_size <= iblk.payload_len {
+                let pptr = read_ptr_e(data, iblk.payload_start + ipf_pf_off, ptr_size, be)
+                if lookup_local(local_map, pptr) is .Some(pidx) {
+                    let pblk = bt.blocks[pidx]
+                    if pf_data_off + ptr_size <= pblk.payload_len {
+                        let sz = read_i32_e(data, pblk.payload_start + pf_size_off, be)
+                        if sz > 0i32 { return sz.to_u64() }
+                    }
+                }
+            }
+        }
+    }
+    0u64
+}
+
+priv fn parse_collection_block(
+    data: [u8],
+    bt: BlockTable,
+    local_map: Map<u64, u64>,
+    col_blk: RawBlock,
+    col_name: str,
+    sdna: SdnaInfo,
+    id_name_off: u64,
+    ptr_size: u64,
+    be: bool,
+) -> BlendCollection {
+    let gobj_off = find_sdna_field_offset(sdna, "Collection", "gobject")
+    let ch_off = find_sdna_field_offset(sdna, "Collection", "children")
+    let flag_off = find_sdna_field_offset(sdna, "Collection", "flag")
+    let co_ob_off = find_sdna_field_offset(sdna, "CollectionObject", "ob") ?? (ptr_size * 2u64)
+    let cc_col_off = find_sdna_field_offset(sdna, "CollectionChild", "collection") ?? (ptr_size * 2u64)
+
+    let hide_viewport = false
+    let hide_render = false
+    if flag_off is .Some(fo) && fo + 2u64 <= col_blk.payload_len {
+        let fl = read_i16_e(data, col_blk.payload_start + fo, be)
+        hide_viewport = (fl & 1i16) != 0i16
+        hide_render = (fl & 4i16) != 0i16
+    }
+
+    let objects = Vec.new<str>()
+    if gobj_off is .Some(go) && go + ptr_size <= col_blk.payload_len {
+        let cur = read_ptr_e(data, col_blk.payload_start + go, ptr_size, be)
+        let guard: u64 = 0u64
+        while cur != 0u64 && guard < 4096u64 {
+            let .Some(ci) = lookup_local(local_map, cur) else { break }
+            let cblk = bt.blocks[ci]
+            if co_ob_off + ptr_size <= cblk.payload_len {
+                let ob_ptr = read_ptr_e(data, cblk.payload_start + co_ob_off, ptr_size, be)
+                if lookup_id(bt, ob_ptr) is .Some(obi) && bt.codes[obi] == "OB" {
+                    let oname = read_block_id_name(data, bt.blocks[obi], id_name_off)
+                    if !oname.is_empty() { objects.push(oname) }
+                }
+            }
+            if cblk.payload_len < ptr_size { break }
+            cur = read_ptr_e(data, cblk.payload_start, ptr_size, be)
+            guard = guard + 1u64
+        }
+    }
+
+    let children = Vec.new<str>()
+    if ch_off is .Some(co) && co + ptr_size <= col_blk.payload_len {
+        let cur = read_ptr_e(data, col_blk.payload_start + co, ptr_size, be)
+        let guard: u64 = 0u64
+        while cur != 0u64 && guard < 1024u64 {
+            let .Some(ci) = lookup_local(local_map, cur) else { break }
+            let cblk = bt.blocks[ci]
+            if cc_col_off + ptr_size <= cblk.payload_len {
+                let cp = read_ptr_e(data, cblk.payload_start + cc_col_off, ptr_size, be)
+                if lookup_id(bt, cp) is .Some(gi) && bt.codes[gi] == "GR" {
+                    let cname = read_block_id_name(data, bt.blocks[gi], id_name_off)
+                    if !cname.is_empty() { children.push(cname) }
+                }
+            }
+            if cblk.payload_len < ptr_size { break }
+            cur = read_ptr_e(data, cblk.payload_start, ptr_size, be)
+            guard = guard + 1u64
+        }
+    }
+
+    BlendCollection { name: col_name.clone(), hide_viewport, hide_render, objects, children }
+}
+
+priv fn extract_collections(
+    data: [u8],
+    bt: BlockTable,
+    sdna: SdnaInfo,
+    id_name_off: u64,
+    ptr_size: u64,
+    be: bool,
+) -> Vec<BlendCollection> {
+    let out = Vec.new<BlendCollection>()
+    let sc_mc_off = find_sdna_field_offset(sdna, "Scene", "master_collection")
+    let i: u64 = 0u64
+    while i < bt.blocks.len() {
+        let code = bt.codes[i]
+        if code == "GR" {
+            let blk = bt.blocks[i]
+            let local_map = build_local_map(bt, i)
+            let cname = read_block_id_name(data, blk, id_name_off)
+            out.push(parse_collection_block(data, bt, local_map, blk, cname, sdna, id_name_off, ptr_size, be))
+        } else if code == "SC" && sc_mc_off is .Some(mo) {
+            let sblk = bt.blocks[i]
+            if mo + ptr_size <= sblk.payload_len {
+                let mc_ptr = read_ptr_e(data, sblk.payload_start + mo, ptr_size, be)
+                let local_map = build_local_map(bt, i)
+                if lookup_local(local_map, mc_ptr) is .Some(mci) {
+                    let mc_blk = bt.blocks[mci]
+                    let mc_name = read_block_id_name(data, mc_blk, id_name_off)
+                    let name = if mc_name.is_empty() { "Scene Collection" } else { mc_name }
+                    let col = parse_collection_block(data, bt, local_map, mc_blk, name, sdna, id_name_off, ptr_size, be)
+                    if !col.objects.is_empty() || !col.children.is_empty() {
+                        out.push(col)
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn extract_shape_keys(
+    data: [u8],
+    bt: BlockTable,
+    key_idx: u64,
+    sdna: SdnaInfo,
+    ptr_size: u64,
+    be: bool,
+    load_positions: bool,
+) -> (Vec<BlendShapeKey>, bool) {
+    let out = Vec.new<BlendShapeKey>()
+    let kblk = bt.blocks[key_idx]
+    let local_map = build_local_map(bt, key_idx)
+    let key_type_off = find_sdna_field_offset(sdna, "Key", "type")
+    let key_ref_off = find_sdna_field_offset(sdna, "Key", "refkey")
+    let key_blk_off = find_sdna_field_offset(sdna, "Key", "block")
+    let kb_curval_off = find_sdna_field_offset(sdna, "KeyBlock", "curval")
+    let kb_name_off = find_sdna_field_offset(sdna, "KeyBlock", "name")
+    let kb_data_off = find_sdna_field_offset(sdna, "KeyBlock", "data")
+    let kb_totelem_off = find_sdna_field_offset(sdna, "KeyBlock", "totelem")
+    let kb_smin_off = find_sdna_field_offset(sdna, "KeyBlock", "slidermin")
+    let kb_smax_off = find_sdna_field_offset(sdna, "KeyBlock", "slidermax")
+    let kb_rel_off = find_sdna_field_offset(sdna, "KeyBlock", "relative")
+
+    let is_rel = true
+    if key_type_off is .Some(to) && to + 2u64 <= kblk.payload_len {
+        is_rel = read_i16_e(data, kblk.payload_start + to, be) == 1i16
+    }
+    let ref_ptr: u64 = 0u64
+    if key_ref_off is .Some(ro) && ro + ptr_size <= kblk.payload_len {
+        ref_ptr = read_ptr_e(data, kblk.payload_start + ro, ptr_size, be)
+    }
+
+    let .Some(bo) = key_blk_off else { return (out, is_rel) }
+    if bo + ptr_size > kblk.payload_len { return (out, is_rel) }
+    let cur = read_ptr_e(data, kblk.payload_start + bo, ptr_size, be)
+    let ref_idx: i32 = -1i32
+    let guard: u64 = 0u64
+    while cur != 0u64 && guard < 1024u64 {
+        let .Some(bi) = lookup_local(local_map, cur) else { break }
+        let bblk = bt.blocks[bi]
+        if cur == ref_ptr { ref_idx = out.len().to_i32() }
+        let kb_name = if kb_name_off is .Some(no) && no < bblk.payload_len {
+            let max_l = if bblk.payload_len - no < 64u64 { bblk.payload_len - no } else { 64u64 }
+            read_cstr_at(data, bblk.payload_start + no, max_l)
+        } else { "" }
+        let curval = if kb_curval_off is .Some(co) && co + 4u64 <= bblk.payload_len {
+            read_f32_e(data, bblk.payload_start + co, be)
+        } else { 0.0 }
+        let smin = if kb_smin_off is .Some(so) && so + 4u64 <= bblk.payload_len {
+            read_f32_e(data, bblk.payload_start + so, be)
+        } else { 0.0 }
+        let smax = if kb_smax_off is .Some(so) && so + 4u64 <= bblk.payload_len {
+            read_f32_e(data, bblk.payload_start + so, be)
+        } else { 1.0 }
+        let rel_idx: i32 = if kb_rel_off is .Some(rlo) && rlo + 2u64 <= bblk.payload_len {
+            read_i16_e(data, bblk.payload_start + rlo, be).to_i32()
+        } else { -1i32 }
+        let totelem: u64 = if kb_totelem_off is .Some(eo) && eo + 4u64 <= bblk.payload_len {
+            let tv = read_i32_e(data, bblk.payload_start + eo, be)
+            if tv > 0i32 { tv.to_u64() } else { 0u64 }
+        } else { 0u64 }
+        let positions = Vec.new<blender_blood.math3d.Vec3>()
+        if load_positions && totelem > 0u64 && kb_data_off is .Some(doff) && doff + ptr_size <= bblk.payload_len {
+            let dptr = read_ptr_e(data, bblk.payload_start + doff, ptr_size, be)
+            if lookup_local(local_map, dptr) is .Some(didx) {
+                let dblk = bt.blocks[didx]
+                if totelem * 12u64 <= dblk.payload_len {
+                    positions.reserve(totelem)
+                    let vi: u64 = 0u64
+                    while vi < totelem {
+                        let at = dblk.payload_start + vi * 12u64
+                        positions.push(blender_blood.math3d.Vec3.new(
+                            read_f32_e(data, at, be),
+                            read_f32_e(data, at + 4u64, be),
+                            read_f32_e(data, at + 8u64, be),
+                        ))
+                        vi = vi + 1u64
+                    }
+                }
+            }
+        }
+        out.push(BlendShapeKey {
+            name: kb_name,
+            value: curval,
+            slider_min: smin,
+            slider_max: smax,
+            relative: is_rel,
+            relative_index: rel_idx,
+            vertex_count: totelem,
+            positions,
+        })
+        if bblk.payload_len < ptr_size { break }
+        cur = read_ptr_e(data, bblk.payload_start, ptr_size, be)
+        guard = guard + 1u64
+    }
+
+    // If any block didn't specify a valid relative_index, default to ref_idx (or 0).
+    let fallback_ref = if ref_idx >= 0i32 { ref_idx } else { 0i32 }
+    let ki: u64 = 0u64
+    while ki < out.len() {
+        if out[ki].relative_index < 0i32 || out[ki].relative_index.to_u64() >= out.len() {
+            out[ki].relative_index = fallback_ref
+        }
+        ki = ki + 1u64
+    }
+    (out, is_rel)
+}
+
+pub fn evaluate_shape_keys(
+    bm: BlendMesh,
+    overrides: Map<str, f64>,
+    zero_unlisted: bool,
+) -> Vec<blender_blood.math3d.Vec3> {
+    let n = bm.positions.len()
+    let out = Vec.with_capacity<blender_blood.math3d.Vec3>(n)
+    for p in bm.positions { out.push(p) }
+    if bm.shape_keys.is_empty() || !bm.shape_key_is_relative {
+        return out
+    }
+    let sk_count = bm.shape_keys.len()
+    let ki: u64 = 0u64
+    while ki < sk_count {
+        let kb = bm.shape_keys[ki]
+        let rel_i = if kb.relative_index >= 0i32 && kb.relative_index.to_u64() < sk_count {
+            kb.relative_index.to_u64()
+        } else {
+            0u64
+        }
+        if ki == rel_i {
+            ki = ki + 1u64
+            continue
+        }
+        let w = if overrides.lookup(kb.name) is .Some(ow) {
+            ow
+        } else if zero_unlisted {
+            0.0
+        } else {
+            kb.value
+        }
+        if std.f64.abs(w) > 1.0e-12 {
+            let rel_kb = bm.shape_keys[rel_i]
+            let count = n
+            if kb.positions.len() < count { count = kb.positions.len() }
+            if rel_kb.positions.len() < count { count = rel_kb.positions.len() }
+            let vi: u64 = 0u64
+            while vi < count {
+                let delta = kb.positions[vi].sub(rel_kb.positions[vi])
+                out[vi] = out[vi].add(delta.scale(w))
+                vi = vi + 1u64
+            }
+        }
+        ki = ki + 1u64
+    }
+    out
+}
+
+pub fn expand_collection_objects(
+    bscene: BlendScene,
+    collection_names: Vec<str>,
+) -> Map<str, bool> {
+    let out = Map.new<str, bool>()
+    let visited = Map.new<str, bool>()
+    let queue = Vec.new<str>()
+    for name in collection_names {
+        if !(visited.lookup(name) ?? false) {
+            visited.insert(name.clone(), true)
+            queue.push(name.clone())
+        }
+    }
+    let qh: u64 = 0u64
+    while qh < queue.len() {
+        let cname = queue[qh].clone()
+        qh = qh + 1u64
+        for col in bscene.collections {
+            if col.name == cname {
+                for oname in col.objects {
+                    out.insert(oname.clone(), true)
+                }
+                for ch in col.children {
+                    if !(visited.lookup(ch) ?? false) {
+                        visited.insert(ch.clone(), true)
+                        queue.push(ch.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 priv fn extract_packed_image(
@@ -1740,6 +2283,18 @@ priv fn extract_mesh(
         }
     }
 
+    // Shape keys (Mesh.key -> KE datablock)
+    let shape_keys = Vec.new<BlendShapeKey>()
+    let sk_relative = false
+    if find_sdna_field_offset(sdna, "Mesh", "key") is .Some(ko) && ko + ptr_size <= me_blk.payload_len {
+        let kptr = read_ptr_e(data, me_blk.payload_start + ko, ptr_size, be)
+        if lookup_id(bt, kptr) is .Some(kidx) && bt.codes[kidx] == "KE" {
+            let (sks, is_rel) = extract_shape_keys(data, bt, kidx, sdna, ptr_size, be, true)
+            shape_keys = sks
+            sk_relative = is_rel
+        }
+    }
+
     BlendMesh {
         name,
         positions,
@@ -1758,6 +2313,8 @@ priv fn extract_mesh(
         nonfinite_vertices: nonfinite_verts,
         nan_vertices: nan_verts,
         tri_sharp_face,
+        shape_keys,
+        shape_key_is_relative: sk_relative,
     }
 }
 
@@ -1869,23 +2426,35 @@ priv fn name_in_filter_list(list: Vec<str>, name: str) -> bool {
 // When `include_objects` is non-empty only matching object names are emitted; when
 // `exclude_objects` is non-empty matching object names are skipped. When both are empty,
 // default backdrop objects (Cyc/Stage/Backdrop/StudioFloor) are auto-skipped if other meshes exist.
-pub fn blend_scene_to_mesh_filtered(
+pub fn blend_scene_to_mesh_ex(
     bscene: BlendScene,
     convert_yup: bool,
     flip_v: bool,
     include_objects: Vec<str>,
     exclude_objects: Vec<str>,
+    include_collections: Vec<str>,
+    shape_key_weights: Map<str, f64>,
+    zero_unlisted_sk: bool,
+    include_hidden: bool,
 ) -> (blender_blood.mesh.Mesh, Vec<blender_blood.fmt_gltf.GlbMaterialExt>) {
     let out = blender_blood.mesh.Mesh.new("blend")
     let mat_exts = Vec.new<blender_blood.fmt_gltf.GlbMaterialExt>()
     let mat_cache = Map.new<str, i32>()
     let use_include = !include_objects.is_empty()
     let use_exclude = !exclude_objects.is_empty()
+    let use_cols = !include_collections.is_empty()
+    let col_obj_set = if use_cols { expand_collection_objects(bscene, include_collections) } else { Map.new<str, bool>() }
+
+    // Map collection hide_render flags so objects living solely in hidden collections are skipped by default.
+    let col_hide_render = Map.new<str, bool>()
+    for col in bscene.collections {
+        col_hide_render.insert(col.name.clone(), col.hide_render)
+    }
 
     let has_non_backdrop = false
-    if !use_include {
+    if !use_include && !use_cols {
         for obj in bscene.objects {
-            if obj.obj_type == 1i32 && !obj.hide_render && !obj.mesh_name.is_empty() && !is_default_backdrop_name(obj.name) {
+            if obj.obj_type == 1i32 && (include_hidden || !obj.hide_render) && !obj.mesh_name.is_empty() && !is_default_backdrop_name(obj.name) {
                 has_non_backdrop = true
                 break
             }
@@ -1893,14 +2462,33 @@ pub fn blend_scene_to_mesh_filtered(
     }
 
     for obj in bscene.objects {
-        if obj.obj_type != 1i32 || obj.hide_render || obj.mesh_name.is_empty() {
+        if obj.obj_type != 1i32 || obj.mesh_name.is_empty() {
+            continue
+        }
+        if !include_hidden && !use_cols && obj.hide_render {
+            continue
+        }
+        if !include_hidden && !use_cols && !obj.collections.is_empty() {
+            let any_visible_col = false
+            for cn in obj.collections {
+                if !(col_hide_render.lookup(cn) ?? false) {
+                    any_visible_col = true
+                    break
+                }
+            }
+            if !any_visible_col { continue }
+        }
+        if !include_hidden && use_cols && obj.hide_render {
+            continue
+        }
+        if use_cols && !(col_obj_set.lookup(obj.name) ?? false) {
             continue
         }
         if use_include {
             if !name_in_filter_list(include_objects, obj.name) {
                 continue
             }
-        } else if !use_exclude && has_non_backdrop && is_default_backdrop_name(obj.name) {
+        } else if !use_exclude && !use_cols && has_non_backdrop && is_default_backdrop_name(obj.name) {
             continue
         }
         if use_exclude && name_in_filter_list(exclude_objects, obj.name) {
@@ -1911,6 +2499,7 @@ pub fn blend_scene_to_mesh_filtered(
         let bm = bscene.meshes[mi]
         let tris = bm.indices.len() / 3u64
         if tris == 0u64 || bm.positions.is_empty() { continue }
+        let eval_pos = evaluate_shape_keys(bm, shape_key_weights, zero_unlisted_sk)
 
         // Resolve material slots (object override slots take priority over mesh slots)
         let slot_count = std.f64.max(obj.material_slots.len().to_f64(), bm.material_names.len().to_f64()).to_u64()
@@ -1979,7 +2568,7 @@ pub fn blend_scene_to_mesh_filtered(
         let c: u64 = 0u64
         while c < corners {
             let vi = bm.indices[c].to_u64()
-            let p_local = if vi < bm.positions.len() { bm.positions[vi] } else { blender_blood.math3d.VEC3_ZERO }
+            let p_local = if vi < eval_pos.len() { eval_pos[vi] } else { blender_blood.math3d.VEC3_ZERO }
             let p_w = wm.transform_point(p_local)
             out.positions.push(if convert_yup { zup_to_yup(p_w) } else { p_w })
             let n_local = if has_cn { bm.corner_normals[c] } else { blender_blood.math3d.VEC3_Y }
@@ -2016,6 +2605,19 @@ pub fn blend_scene_to_mesh_filtered(
         })
     }
     (out, mat_exts)
+}
+
+pub fn blend_scene_to_mesh_filtered(
+    bscene: BlendScene,
+    convert_yup: bool,
+    flip_v: bool,
+    include_objects: Vec<str>,
+    exclude_objects: Vec<str>,
+) -> (blender_blood.mesh.Mesh, Vec<blender_blood.fmt_gltf.GlbMaterialExt>) {
+    blend_scene_to_mesh_ex(
+        bscene, convert_yup, flip_v, include_objects, exclude_objects,
+        Vec.new<str>(), Map.new<str, f64>(), false, false,
+    )
 }
 
 pub fn blend_scene_to_mesh_with_exts(
@@ -2275,6 +2877,8 @@ priv fn load_compact_blend_scene(
                 nonfinite_vertices: 0u64,
                 nan_vertices: 0u64,
                 tri_sharp_face: Vec.filled<bool>(tris, false),
+                shape_keys: Vec.new<BlendShapeKey>(),
+                shape_key_is_relative: false,
             })
         } else if code == "OB" && blk.payload_len >= 168u64 {
             let name = read_block_id_name(data, blk, 16u64)
@@ -2304,7 +2908,9 @@ priv fn load_compact_blend_scene(
                 scale: blender_blood.math3d.VEC3_ONE,
                 local_mat,
                 world_mat: world_copy,
+                hide_viewport: false,
                 hide_render: false,
+                collections: Vec.new<str>(),
                 material_slots: Vec.new<str>(),
                 props: Map.new<str, str>(),
             })
@@ -2328,6 +2934,7 @@ priv fn load_compact_blend_scene(
         images,
         cameras: Vec.new<BlendCamera>(),
         lights: Vec.new<BlendLight>(),
+        collections: Vec.new<BlendCollection>(),
         mesh_index,
         material_index,
         image_index,
@@ -2563,6 +3170,9 @@ pub fn load_blend_scene_bytes(raw_input: [u8]) -> BlendScene fails { std.Malform
             let pinv = if ob_pinv_off is .Some(po) && po + 64u64 <= ob_blk.payload_len {
                 read_mat4_f32_colmajor(data, ob_blk.payload_start + po, be)
             } else { blender_blood.math3d.Mat4.identity() }
+            let hide_viewport = if ob_vis_off is .Some(vo) && vo < ob_blk.payload_len {
+                (data[ob_blk.payload_start + vo] & 1u8) != 0u8
+            } else { false }
             let hide_render = if ob_vis_off is .Some(vo) && vo < ob_blk.payload_len {
                 (data[ob_blk.payload_start + vo] & 4u8) != 0u8
             } else { false }
@@ -2582,7 +3192,9 @@ pub fn load_blend_scene_bytes(raw_input: [u8]) -> BlendScene fails { std.Malform
                 scale,
                 local_mat: clone_mat4(local_mat),
                 world_mat: clone_mat4(local_mat),
+                hide_viewport,
                 hide_render,
+                collections: Vec.new<str>(),
                 material_slots: Vec.new<str>(),
                 props,
             })
@@ -2639,6 +3251,16 @@ pub fn load_blend_scene_bytes(raw_input: [u8]) -> BlendScene fails { std.Malform
         li2 = li2 + 1u64
     }
 
+    // Extract collections & link objects to their owning collection names
+    let collections = extract_collections(data, bt, sdna, id_name_off, ptr_size, be)
+    for col in collections {
+        for oname in col.objects {
+            if object_index.lookup(oname) is .Some(obi) {
+                objects[obi].collections.push(col.name.clone())
+            }
+        }
+    }
+
     BlendScene {
         blender_version: version_str.clone(),
         compression: compression.clone(),
@@ -2648,6 +3270,7 @@ pub fn load_blend_scene_bytes(raw_input: [u8]) -> BlendScene fails { std.Malform
         images,
         cameras,
         lights,
+        collections,
         mesh_index,
         material_index,
         image_index,
