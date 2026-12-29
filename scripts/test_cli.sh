@@ -883,4 +883,45 @@ BLENDER_BLOOD_FALLBACK_LOG="$HELP_LEDGER" "$BIN" render -h > "$TMP/help_short.tx
 [ ! -s "$HELP_LEDGER" ] || fail "subcommand --help polluted fallback ledger: $(cat "$HELP_LEDGER")"
 pass "subcommand --help/-h exits 0 without polluting fallback ledger"
 
+# 23. Distributed multi-worker film sharding (--cluster local:2 --cluster-chunk 2)
+"$BIN" film "$TMP/demo_film.json" "$TMP/cluster_ref_frames" --engine raster --width 96 --height 72 --start-frame 0 --end-frame 12 --quiet
+"$BIN" film "$TMP/demo_film.json" "$TMP/cluster_frames" --engine raster --width 96 --height 72 --cluster local:2 --cluster-chunk 2 > "$TMP/cluster_frames_report.json"
+grep -q '"frames":12' "$TMP/cluster_frames_report.json" || fail "cluster frames count mismatch: $(cat "$TMP/cluster_frames_report.json")"
+grep -q '"skipped_frames":0' "$TMP/cluster_frames_report.json" || fail "cluster skipped_frames mismatch: $(cat "$TMP/cluster_frames_report.json")"
+grep -q '"speedup":' "$TMP/cluster_frames_report.json" || fail "cluster report missing speedup: $(cat "$TMP/cluster_frames_report.json")"
+grep -q '"local#0"' "$TMP/cluster_frames_report.json" || fail "cluster report missing local#0: $(cat "$TMP/cluster_frames_report.json")"
+grep -q '"local#1"' "$TMP/cluster_frames_report.json" || fail "cluster report missing local#1: $(cat "$TMP/cluster_frames_report.json")"
+for idx in 000000 000001 000002 000003 000004 000005 000006 000007 000008 000009 000010 000011; do
+    [ -s "$TMP/cluster_frames/frame_${idx}.png" ] || fail "missing cluster frame_${idx}.png"
+    cmp -s "$TMP/cluster_ref_frames/frame_${idx}.png" "$TMP/cluster_frames/frame_${idx}.png" || fail "cluster frame_${idx}.png differs from single-worker render"
+done
+
+# --cluster + --resume skips all completed frames
+"$BIN" film "$TMP/demo_film.json" "$TMP/cluster_frames" --engine raster --width 96 --height 72 --cluster local:2 --cluster-chunk 2 --resume > "$TMP/cluster_resume_report.json"
+grep -q '"frames":0' "$TMP/cluster_resume_report.json" || fail "cluster resume frames mismatch: $(cat "$TMP/cluster_resume_report.json")"
+grep -q '"skipped_frames":12' "$TMP/cluster_resume_report.json" || fail "cluster resume skipped_frames mismatch: $(cat "$TMP/cluster_resume_report.json")"
+
+# --workers alias works cleanly
+"$BIN" film "$TMP/demo_film.json" "$TMP/workers_frames" --engine raster --width 96 --height 72 --start-frame 0 --end-frame 4 --workers 2 --cluster-chunk 2 > "$TMP/workers_report.json"
+grep -q '"frames":4' "$TMP/workers_report.json" || fail "workers alias frames mismatch: $(cat "$TMP/workers_report.json")"
+
+# MP4 assembly parity vs single-worker render
+if command -v ffmpeg >/dev/null 2>&1; then
+    "$BIN" film "$TMP/demo_film.json" "$TMP/cluster_single.mp4" --engine raster --width 96 --height 72 --fast-mobile --quiet
+    "$BIN" film "$TMP/demo_film.json" "$TMP/cluster_out.mp4" --engine raster --width 96 --height 72 --fast-mobile --cluster local:2 --cluster-chunk 2 > "$TMP/cluster_mp4_report.json"
+    [ -s "$TMP/cluster_out.mp4" ] || fail "cluster_out.mp4 empty"
+    grep -q '"frames":12' "$TMP/cluster_mp4_report.json" || fail "cluster mp4 frames mismatch: $(cat "$TMP/cluster_mp4_report.json")"
+    if command -v ffprobe >/dev/null 2>&1; then
+        ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,nb_frames -of default=nw=1 "$TMP/cluster_single.mp4" > "$TMP/cluster_single_probe.txt"
+        ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,nb_frames -of default=nw=1 "$TMP/cluster_out.mp4" > "$TMP/cluster_out_probe.txt"
+        diff -u "$TMP/cluster_single_probe.txt" "$TMP/cluster_out_probe.txt" || fail "cluster MP4 probe mismatch vs single-worker"
+    fi
+fi
+
+# Negative checks for --cluster flags
+if "$BIN" film "$TMP/demo_film.json" "$TMP/bad_cluster" --cluster "local:0" >/dev/null 2>&1; then fail "film accepted --cluster local:0"; fi
+if "$BIN" film "$TMP/demo_film.json" "$TMP/bad_cluster" --cluster "local:2" --cluster-chunk 0 >/dev/null 2>&1; then fail "film accepted --cluster-chunk 0"; fi
+if "$BIN" film "$TMP/demo_film.json" "$TMP/bad_cluster" --cluster "ssh://bad host" >/dev/null 2>&1; then fail "film accepted unsafe ssh host"; fi
+pass "film --cluster local:2 sharding, resume, --workers alias, and MP4 parity"
+
 echo "==> ALL $PASS CLI E2E TESTS PASSED!"

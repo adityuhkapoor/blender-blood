@@ -1,0 +1,1241 @@
+namespace blender_blood.film_cluster
+
+// Pure-Blood distributed multi-host frame-range sharding coordinator for `blender-blood film`.
+// Supports local multi-worker shards and remote SSH workers with dynamic work-stealing,
+// resume skipping, asset staging, and graceful local failover.
+
+@derive(Copy, Eq, Show)
+pub enum WorkerKind {
+    Local,
+    Ssh,
+}
+
+pub struct ClusterWorker {
+    pub id: u64,
+    pub label: str,
+    pub kind: WorkerKind,
+    pub target: str,
+    pub port: u32,
+    pub weight: f64,
+    pub remote_bin: str,
+    pub remote_dir: str,
+    pub staged: bool,
+    pub healthy: bool,
+    pub is_fallback: bool,
+    pub frames_done: u64,
+    pub chunks_done: u64,
+    pub failures: u32,
+    pub work_ms: u64,
+}
+
+@derive(Copy, Show)
+pub struct ClusterChunk {
+    pub start_frame: u64,
+    pub end_frame: u64,
+    pub attempts: u32,
+}
+
+pub struct ClusterOptions {
+    pub film_path: str,
+    pub out_path: str,
+    pub is_video: bool,
+    pub engine: str,
+    pub gpu_raw: str,
+    pub req_threads: u32,
+    pub ov_samples: Option<u32>,
+    pub ov_bounces: Option<u32>,
+    pub ov_width: Option<u32>,
+    pub ov_height: Option<u32>,
+    pub ov_fps: Option<u32>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub audio_path: str,
+    pub shot_id: str,
+    pub resume: bool,
+    pub fast_png: bool,
+    pub run_mobile: bool,
+    pub fast_mobile: bool,
+    pub quiet: bool,
+    pub ov_crf: Option<u32>,
+    pub audio_br: str,
+    pub cluster_spec: str,
+    pub cluster_chunk: u64,
+    pub remote_bin: str,
+    pub remote_dir: str,
+}
+
+priv struct ActiveSlot {
+    pub worker_idx: u64,
+    pub chunk: ClusterChunk,
+    pub proc_handle: u64,
+    pub started_ns: u64,
+    pub tmp_tar: str,
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_safe_ident_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || is_ascii_digit(b)
+        || b == 46u8 // .
+        || b == 45u8 // -
+        || b == 95u8 // _
+}
+
+priv fn is_safe_token(s: str) -> bool {
+    if s.is_empty() || s.starts_with("-") {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_safe_ident_char(s.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn has_control_chars(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_ascii_digit(s.byte(i)) {
+            return .None
+        }
+        i = i + 1u64
+    }
+    try { Option.Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+}
+
+priv fn parse_pos_f64_strict(s: str) -> Option<f64> {
+    if s.is_empty() || s.starts_with("-") || s.starts_with("+") { return .None }
+    let v_opt: Option<f64> = try { Option.Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => Option.None }
+    if v_opt is .Some(v) && v > 0.0 && v < 1000000.0 && !std.f64.is_nan(v) && !std.f64.is_infinite(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+pub fn sh_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte(39u8) // '
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 39u8 {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.push_byte(39u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "''" }
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b >= 32u8 { out.push_byte(b) }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn fmt_f64_2(v: f64) -> str {
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    let scaled = (a * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let frac_s = if frac < 10u64 { "0$frac" } else { "$frac" }
+    if neg { "-$whole.$frac_s" } else { "$whole.$frac_s" }
+}
+
+priv fn split_parts(raw: str, sep: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in raw.split(sep) {
+        out.push(p.clone())
+    }
+    out
+}
+
+priv fn make_local_worker(id: u64, label: str, weight: f64, is_fallback: bool) -> ClusterWorker {
+    ClusterWorker {
+        id,
+        label: label.clone(),
+        kind: WorkerKind.Local,
+        target: "local",
+        port: 0u32,
+        weight,
+        remote_bin: "",
+        remote_dir: "",
+        staged: true,
+        healthy: true,
+        is_fallback,
+        frames_done: 0u64,
+        chunks_done: 0u64,
+        failures: 0u32,
+        work_ms: 0u64,
+    }
+}
+
+priv fn validate_ssh_target(target: str) -> bool {
+    if target.is_empty() { return false }
+    let at_parts = split_parts(target, "@")
+    if at_parts.len() == 1u64 {
+        return is_safe_token(at_parts[0u64])
+    }
+    if at_parts.len() == 2u64 {
+        return is_safe_token(at_parts[0u64]) && is_safe_token(at_parts[1u64])
+    }
+    false
+}
+
+// Parse `--cluster` specifications:
+//   local
+//   local:2                 (integer >= 1 -> N local worker shards, each weight 1.0)
+//   local:1.5               (float > 0 -> 1 local worker with weight 1.5)
+//   ssh://host
+//   ssh://user@host:1.0     (float weight > 0, or integer 1..99 weight)
+//   ssh://user@host:2222    (integer port == 22 or 100..65535)
+//   ssh://user@host:2222:1.5
+// Entries are comma-separated.
+priv fn err_workers(msg: str) -> (Vec<ClusterWorker>, str) {
+    (Vec.new<ClusterWorker>(), msg.clone())
+}
+
+// Parse `--cluster` specifications, returning `(workers, err_msg)`.
+// Empty `err_msg` indicates success.
+pub fn parse_cluster_spec_checked(
+    raw: str,
+    default_remote_bin: str,
+    default_remote_dir: str,
+) -> (Vec<ClusterWorker>, str) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return err_workers("empty --cluster specification")
+    }
+    let rbin = if default_remote_bin.trim().is_empty() { "blender-blood" } else { default_remote_bin.trim() }
+    if has_control_chars(rbin) || has_control_chars(default_remote_dir) {
+        return err_workers("invalid control character in remote path")
+    }
+
+    let workers = Vec.new<ClusterWorker>()
+    let next_id: u64 = 0u64
+    let entries = split_parts(trimmed, ",")
+    for entry_raw in entries {
+        let entry = entry_raw.trim()
+        if entry.is_empty() {
+            return err_workers("empty entry in --cluster specification")
+        }
+        if entry == "local" {
+            workers.push(make_local_worker(next_id, "local", 1.0, false))
+            next_id = next_id + 1u64
+            continue
+        }
+        if entry.starts_with("local:") {
+            let parts = split_parts(entry, ":")
+            if parts.len() != 2u64 {
+                return err_workers("invalid local worker spec: $entry")
+            }
+            let arg = parts[1u64].trim()
+            if arg.contains(".") {
+                let .Some(w) = parse_pos_f64_strict(arg) else {
+                    return err_workers("invalid local worker weight: $entry")
+                }
+                workers.push(make_local_worker(next_id, "local", w, false))
+                next_id = next_id + 1u64
+            } else {
+                let .Some(cnt) = parse_u64_strict(arg) else {
+                    return err_workers("invalid local worker count: $entry")
+                }
+                if cnt == 0u64 || cnt > 256u64 {
+                    return err_workers("local worker count must be in 1..256: $entry")
+                }
+                let k: u64 = 0u64
+                while k < cnt {
+                    let lbl = if cnt == 1u64 { "local" } else { "local#$k" }
+                    workers.push(make_local_worker(next_id, lbl, 1.0, false))
+                    next_id = next_id + 1u64
+                    k = k + 1u64
+                }
+            }
+            continue
+        }
+        if entry.starts_with("ssh://") {
+            let rest = slice_str_from(entry, 6u64)
+            if rest.is_empty() || rest.contains("/") || rest.contains(" ") || rest.contains("\t") {
+                return err_workers("invalid ssh worker spec: $entry")
+            }
+            let parts = split_parts(rest, ":")
+            if parts.len() > 3u64 {
+                return err_workers("too many colon segments in ssh worker spec: $entry")
+            }
+            let target = parts[0u64].trim()
+            if !validate_ssh_target(target) {
+                return err_workers("invalid ssh host in spec: $entry")
+            }
+            let port: u32 = 0u32
+            let weight: f64 = 1.0
+            if parts.len() == 2u64 {
+                let seg = parts[1u64].trim()
+                if seg.contains(".") {
+                    let .Some(w) = parse_pos_f64_strict(seg) else {
+                        return err_workers("invalid ssh worker weight: $entry")
+                    }
+                    weight = w
+                } else {
+                    let .Some(n) = parse_u64_strict(seg) else {
+                        return err_workers("invalid ssh port or weight: $entry")
+                    }
+                    if n == 22u64 || (n >= 100u64 && n <= 65535u64) {
+                        port = n.to_u32()
+                    } else if n >= 1u64 && n < 100u64 {
+                        weight = n.to_f64()
+                    } else {
+                        return err_workers("invalid ssh port or weight: $entry")
+                    }
+                }
+            } else if parts.len() == 3u64 {
+                let p_seg = parts[1u64].trim()
+                let w_seg = parts[2u64].trim()
+                let .Some(pn) = parse_u64_strict(p_seg) else {
+                    return err_workers("invalid ssh port: $entry")
+                }
+                if pn == 0u64 || pn > 65535u64 {
+                    return err_workers("ssh port must be in 1..65535: $entry")
+                }
+                let .Some(w) = parse_pos_f64_strict(w_seg) else {
+                    return err_workers("invalid ssh weight: $entry")
+                }
+                port = pn.to_u32()
+                weight = w
+            }
+            let lbl = if port > 0u32 { "ssh://$target:$port" } else { "ssh://$target" }
+            workers.push(ClusterWorker {
+                id: next_id,
+                label: lbl,
+                kind: WorkerKind.Ssh,
+                target,
+                port,
+                weight,
+                remote_bin: rbin.clone(),
+                remote_dir: default_remote_dir.trim().clone(),
+                staged: false,
+                healthy: true,
+                is_fallback: false,
+                frames_done: 0u64,
+                chunks_done: 0u64,
+                failures: 0u32,
+                work_ms: 0u64,
+            })
+            next_id = next_id + 1u64
+            continue
+        }
+        return err_workers("unknown cluster worker spec (expected local or ssh://host): $entry")
+    }
+
+    if workers.is_empty() {
+        return err_workers("no workers parsed from --cluster")
+    }
+    (workers, "")
+}
+
+pub fn parse_cluster_spec(
+    raw: str,
+    default_remote_bin: str,
+    default_remote_dir: str,
+) -> Vec<ClusterWorker> fails { std.Malformed } {
+    let (workers, err_msg) = parse_cluster_spec_checked(raw, default_remote_bin, default_remote_dir)
+    if !err_msg.is_empty() {
+        fail std.Malformed { at: 0u64 }
+    }
+    workers
+}
+
+priv fn slice_str_from(s: str, start: u64) -> str {
+    if start >= s.len() { return "" }
+    let out = std.bytes.Bytes.with_capacity(s.len() - start)
+    let i = start
+    while i < s.len() {
+        out.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn basename_of(p: str) -> str {
+    let last_sep: i64 = -1i64
+    let i: u64 = 0u64
+    while i < p.len() {
+        let b = p.byte(i)
+        if b == 47u8 || b == 92u8 { last_sep = i.to_i64() }
+        i = i + 1u64
+    }
+    if last_sep < 0i64 { return p.clone() }
+    slice_str_from(p, (last_sep + 1i64).to_u64())
+}
+
+priv fn strip_ext(p: str) -> str {
+    let last_dot: i64 = -1i64
+    let last_sep: i64 = -1i64
+    let i: u64 = 0u64
+    while i < p.len() {
+        let b = p.byte(i)
+        if b == 47u8 || b == 92u8 { last_sep = i.to_i64() }
+        if b == 46u8 { last_dot = i.to_i64() }
+        i = i + 1u64
+    }
+    if last_dot <= last_sep || last_dot < 0i64 {
+        return p.clone()
+    }
+    let end = last_dot.to_u64()
+    let out = std.bytes.Bytes.with_capacity(end)
+    let j: u64 = 0u64
+    while j < end {
+        out.push_byte(p.byte(j))
+        j = j + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => p.clone() }
+}
+
+priv fn replace_all_str(haystack: str, needle: str, repl: str) -> str {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return haystack.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(haystack.len())
+    let nlen = needle.len()
+    let hlen = haystack.len()
+    let i: u64 = 0u64
+    while i < hlen {
+        let matched = false
+        if i + nlen <= hlen {
+            let m = true
+            let j: u64 = 0u64
+            while j < nlen {
+                if haystack.byte(i + j) != needle.byte(j) {
+                    m = false
+                    break
+                }
+                j = j + 1u64
+            }
+            matched = m
+        }
+        if matched {
+            out.push_str(repl)
+            i = i + nlen
+        } else {
+            out.push_byte(haystack.byte(i))
+            i = i + 1u64
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => haystack.clone() }
+}
+
+pub fn resolve_default_chunk_size(total_remaining: u64, num_workers: u64, requested_chunk: u64) -> u64 {
+    if requested_chunk > 0u64 {
+        return requested_chunk
+    }
+    if total_remaining <= 1u64 {
+        return 1u64
+    }
+    let nw = if num_workers > 0u64 { num_workers } else { 1u64 }
+    let denom = nw * 2u64
+    let target = (total_remaining + denom - 1u64) / denom
+    if target < 1u64 { return 1u64 }
+    if target > 24u64 { return 24u64 }
+    target
+}
+
+// Group unrendered frames in [start_f, end_f) into contiguous chunks of at most chunk_size.
+// `done_mask` is indexed relative to `start_f`. Returns `(chunks, skipped_count)`.
+pub fn plan_frame_chunks(
+    start_f: u64,
+    end_f: u64,
+    chunk_size: u64,
+    done_mask: Vec<bool>,
+) -> (Vec<ClusterChunk>, u64) {
+    let chunks = Vec.new<ClusterChunk>()
+    if end_f <= start_f {
+        return (chunks, 0u64)
+    }
+    let cs = if chunk_size > 0u64 { chunk_size } else { 1u64 }
+    let skipped: u64 = 0u64
+    let total = end_f - start_f
+    let i: u64 = 0u64
+    while i < total {
+        let done = if i < done_mask.len() { done_mask[i] } else { false }
+        if done {
+            skipped = skipped + 1u64
+            i = i + 1u64
+            continue
+        }
+        let run_start = i
+        let run_end = i
+        while run_end < total && (run_end - run_start) < cs {
+            let d2 = if run_end < done_mask.len() { done_mask[run_end] } else { false }
+            if d2 { break }
+            run_end = run_end + 1u64
+        }
+        chunks.push(ClusterChunk {
+            start_frame: start_f + run_start,
+            end_frame: start_f + run_end,
+            attempts: 0u32,
+        })
+        i = run_end
+    }
+    (chunks, skipped)
+}
+
+// Pick the highest-weight healthy idle worker (ties broken by fewer frames_done, then lower id).
+pub fn pick_next_worker_idx(workers: Vec<ClusterWorker>, busy: Vec<bool>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < workers.len() {
+        let is_busy = if i < busy.len() { busy[i] } else { false }
+        if !workers[i].healthy || is_busy {
+            i = i + 1u64
+            continue
+        }
+        if best is .Some(bi) {
+            let cur = workers[i]
+            let prev = workers[bi]
+            let better_weight = cur.weight > prev.weight + 1.0e-9
+            let tied_weight = std.f64.abs(cur.weight - prev.weight) <= 1.0e-9
+            if better_weight || (tied_weight && cur.frames_done < prev.frames_done) {
+                best = .Some(i)
+            }
+        } else {
+            best = .Some(i)
+        }
+        i = i + 1u64
+    }
+    best
+}
+
+pub fn count_healthy_workers(workers: Vec<ClusterWorker>) -> u64 {
+    let n: u64 = 0u64
+    for w in workers {
+        if w.healthy { n = n + 1u64 }
+    }
+    n
+}
+
+// Mark a failed worker unhealthy, optionally requeue its chunk, and add a local fallback
+// worker if all remote workers have failed. Returns `(requeued, added_fallback)`.
+pub fn handle_worker_failure(
+    mut workers: Vec<ClusterWorker>,
+    worker_idx: u64,
+    failed_chunk: ClusterChunk,
+    mut queue: Vec<ClusterChunk>,
+    max_retries: u32,
+) -> (bool, bool) {
+    if worker_idx >= workers.len() {
+        return (false, false)
+    }
+    let was_ssh = workers[worker_idx].kind == WorkerKind.Ssh
+    workers[worker_idx].failures = workers[worker_idx].failures + 1u32
+    workers[worker_idx].healthy = false
+
+    let requeued = false
+    if failed_chunk.attempts < max_retries {
+        // Insert near the front of the queue so stalled chunks are recovered promptly.
+        queue.push(ClusterChunk {
+            start_frame: failed_chunk.start_frame,
+            end_frame: failed_chunk.end_frame,
+            attempts: failed_chunk.attempts + 1u32,
+        })
+        requeued = true
+    }
+
+    let added_fallback = false
+    if requeued && count_healthy_workers(workers) == 0u64 && was_ssh {
+        let fb_id = workers.len()
+        workers.push(make_local_worker(fb_id, "local-fallback", 1.0, true))
+        added_fallback = true
+    }
+    (requeued, added_fallback)
+}
+
+pub fn collect_spec_asset_paths(spec: blender_blood.film.FilmSpec) -> Vec<str> {
+    let out = Vec.new<str>()
+    let seen = Map.new<str, bool>()
+    if !spec.hdri.is_empty() && !(seen.lookup(spec.hdri) ?? false) {
+        seen.insert(spec.hdri.clone(), true)
+        out.push(spec.hdri.clone())
+    }
+    for a in spec.assets {
+        if !a.path.is_empty() && !(seen.lookup(a.path) ?? false) {
+            seen.insert(a.path.clone(), true)
+            out.push(a.path.clone())
+        }
+    }
+    for ov in spec.overlays {
+        if !ov.path.is_empty() && !(seen.lookup(ov.path) ?? false) {
+            seen.insert(ov.path.clone(), true)
+            out.push(ov.path.clone())
+        }
+    }
+    for sh in spec.shots {
+        for ov in sh.overlays {
+            if !ov.path.is_empty() && !(seen.lookup(ov.path) ?? false) {
+                seen.insert(ov.path.clone(), true)
+                out.push(ov.path.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn format_cluster_summary_json(
+    film_name: str,
+    engine: str,
+    cluster_spec: str,
+    rendered_frames: u64,
+    skipped_frames: u64,
+    width: u32,
+    height: u32,
+    fps: u32,
+    elapsed_ms: u64,
+    render_elapsed_ms: u64,
+    worker_cpu_ms: u64,
+    failovers: u32,
+    workers: Vec<ClusterWorker>,
+) -> str {
+    let ms_per_frame = if rendered_frames > 0u64 { elapsed_ms / rendered_frames } else { 0u64 }
+    let speedup = if render_elapsed_ms > 0u64 && worker_cpu_ms > 0u64 {
+        worker_cpu_ms.to_f64() / render_elapsed_ms.to_f64()
+    } else {
+        1.0
+    }
+    let s = "{\"film\":\""
+    s.push(json_escape(film_name))
+    s.push("\",\"engine\":\"")
+    s.push(json_escape(engine))
+    s.push("\",\"cluster\":\"")
+    s.push(json_escape(cluster_spec))
+    s.push("\",\"frames\":$rendered_frames,\"skipped_frames\":$skipped_frames")
+    s.push(",\"width\":$width,\"height\":$height,\"fps\":$fps")
+    s.push(",\"elapsed_ms\":$elapsed_ms,\"render_elapsed_ms\":$render_elapsed_ms")
+    s.push(",\"worker_cpu_ms\":$worker_cpu_ms,\"speedup\":")
+    s.push(fmt_f64_2(speedup))
+    s.push(",\"ms_per_frame\":$ms_per_frame,\"failovers\":$failovers,\"workers\":[")
+    let i: u64 = 0u64
+    while i < workers.len() {
+        let w = workers[i]
+        if i > 0u64 { s.push(",") }
+        let kind_s = match w.kind {
+            WorkerKind.Local => "local",
+            WorkerKind.Ssh => "ssh",
+        }
+        let fb_s = if w.is_fallback { "true" } else { "false" }
+        s.push("{\"label\":\"")
+        s.push(json_escape(w.label))
+        s.push("\",\"kind\":\"$kind_s\",\"weight\":")
+        s.push(fmt_f64_2(w.weight))
+        s.push(",\"frames\":${w.frames_done},\"chunks\":${w.chunks_done}")
+        s.push(",\"work_ms\":${w.work_ms},\"failures\":${w.failures},\"fallback\":$fb_s}")
+        i = i + 1u64
+    }
+    s.push("]}\n")
+    s
+}
+
+priv fn append_common_worker_flags(mut out: Vec<str>, opts: ClusterOptions) {
+    out.push("--engine"); out.push(opts.engine.clone())
+    out.push("--gpu"); out.push(opts.gpu_raw.clone())
+    if opts.req_threads > 0u32 {
+        out.push("--threads"); out.push("${opts.req_threads}")
+    }
+    if opts.ov_samples is .Some(v) {
+        out.push("--samples"); out.push("$v")
+    }
+    if opts.ov_bounces is .Some(v) {
+        out.push("--bounces"); out.push("$v")
+    }
+    out.push("--width"); out.push("${opts.width}")
+    out.push("--height"); out.push("${opts.height}")
+    out.push("--fps"); out.push("${opts.fps}")
+    if !opts.shot_id.is_empty() {
+        out.push("--shot"); out.push(opts.shot_id.clone())
+    }
+    out.push("--fast-png")
+    out.push("--quiet")
+}
+
+priv fn chunk_files_complete(frames_dir: str, chunk: ClusterChunk) -> bool needs { std.sys.Fs } {
+    let gf = chunk.start_frame
+    while gf < chunk.end_frame {
+        let fp = std.path.join(frames_dir, "frame_${blender_blood.film.pad6(gf)}.png")
+        if !blender_blood.film.file_non_empty(fp) {
+            return false
+        }
+        gf = gf + 1u64
+    }
+    true
+}
+
+priv fn copy_file_bytes(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    let data_opt: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Fs.read(src)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(data) = data_opt else { return false }
+    let parent = blender_blood.film.dir_from_path(dst)
+    if !parent.is_empty() && parent != "." {
+        let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    try {
+        std.sys.Fs.write(dst, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn remove_tree_best_effort(dir: str) needs { blender_blood.sys_native.NativeSys } {
+    if dir.is_empty() || dir == "/" || dir == "." || dir == ".." {
+        return
+    }
+    if blender_blood.sys_native.platform() == blender_blood.sys_native.Platform.Windows {
+        let _ = blender_blood.sys_native.run_program("cmd", ["/c", "rmdir", "/s", "/q", dir.clone()])
+    } else {
+        let _ = blender_blood.sys_native.run_program("/bin/rm", ["-rf", "--", dir.clone()])
+    }
+}
+
+// Stage film.json and referenced assets into a local tarball once for all SSH workers.
+priv fn build_remote_stage_tar(
+    opts: ClusterOptions,
+    spec: blender_blood.film.FilmSpec,
+    stage_dir: str,
+    stage_tar: str,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, blender_blood.sys_native.NativeSys } {
+    let mk_ok = try {
+        std.sys.Fs.make_dir_all(stage_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !mk_ok {
+        return false
+    }
+
+    let raw_opt: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Fs.read(opts.film_path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(raw_bytes) = raw_opt else { return false }
+    let json_str = try {
+        std.text.from_utf8(raw_bytes)?
+    } catch {
+        std.Malformed { .. } => return false
+    }
+
+    let base_dir = blender_blood.film.dir_from_path(opts.film_path)
+    let asset_paths = collect_spec_asset_paths(spec)
+    let idx: u64 = 0u64
+    for raw in asset_paths {
+        let is_abs = raw.starts_with("/")
+        let src = blender_blood.film.resolve_rel_path(base_dir, raw)
+        if !blender_blood.film.file_non_empty(src) {
+            std.sys.Stdio.eprintln("blender-blood film --cluster: warning: asset not found for remote stage: $src")
+            continue
+        }
+        let rel_dst = if is_abs || raw.contains("..") {
+            "staged_${idx}_${basename_of(raw)}"
+        } else {
+            raw.clone()
+        }
+        let dst = std.path.join(stage_dir, rel_dst)
+        if !copy_file_bytes(src, dst) {
+            std.sys.Stdio.eprintln("blender-blood film --cluster: failed to stage asset: $src")
+            return false
+        }
+        if is_abs || raw.contains("..") {
+            json_str = replace_all_str(json_str, "\"$raw\"", "\"$rel_dst\"")
+        }
+        // Best-effort copy sibling .mtl for .obj or .bin for .gltf
+        let low = blender_blood.cli.to_ascii_lower(src)
+        if low.ends_with(".obj") {
+            let mtl_src = "${strip_ext(src)}.mtl"
+            if blender_blood.film.file_non_empty(mtl_src) {
+                let mtl_dst = "${strip_ext(dst)}.mtl"
+                let _ = copy_file_bytes(mtl_src, mtl_dst)
+            }
+        } else if low.ends_with(".gltf") {
+            let bin_src = "${strip_ext(src)}.bin"
+            if blender_blood.film.file_non_empty(bin_src) {
+                let bin_dst = "${strip_ext(dst)}.bin"
+                let _ = copy_file_bytes(bin_src, bin_dst)
+            }
+        }
+        idx = idx + 1u64
+    }
+
+    let staged_json = std.path.join(stage_dir, "film.json")
+    let jb = std.bytes.Bytes.with_capacity(json_str.len())
+    jb.push_str(json_str)
+    let w_ok = try {
+        std.sys.Fs.write(staged_json, jb.into_vec())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !w_ok { return false }
+
+    let rc = blender_blood.sys_native.run_program("tar", ["-chf", stage_tar.clone(), "-C", stage_dir.clone(), "."])
+    rc == 0i32
+}
+
+priv fn build_ssh_base_cmd(w: ClusterWorker) -> str {
+    let cmd = "ssh -o BatchMode=yes -o ConnectTimeout=10"
+    if w.port > 0u32 {
+        cmd.push(" -p ${w.port}")
+    }
+    cmd.push(" ")
+    cmd.push(sh_quote(w.target))
+    cmd
+}
+
+priv fn stage_remote_worker(w: ClusterWorker, stage_tar: str) -> bool needs { std.sys.Stdio, blender_blood.sys_native.NativeSys } {
+    let rdir_q = sh_quote(w.remote_dir)
+    let frames_q = sh_quote("${w.remote_dir}/frames")
+    let remote_cmd = "mkdir -p $frames_q && tar -xf - -C $rdir_q"
+    let sh_cmd = "${build_ssh_base_cmd(w)} ${sh_quote(remote_cmd)} < ${sh_quote(stage_tar)}"
+    let rc = blender_blood.sys_native.run_program("/bin/sh", ["-c", sh_cmd])
+    if rc != 0i32 {
+        std.sys.Stdio.eprintln("blender-blood film --cluster: failed to stage ${w.label} (exit $rc)")
+        return false
+    }
+    true
+}
+
+priv fn cleanup_remote_dir_best_effort(w: ClusterWorker) needs { blender_blood.sys_native.NativeSys } {
+    if w.remote_dir.is_empty() || w.remote_dir == "/" || w.remote_dir == "." {
+        return
+    }
+    let remote_cmd = "rm -rf -- ${sh_quote(w.remote_dir)}"
+    let sh_cmd = "ssh -o BatchMode=yes -o ConnectTimeout=5"
+    if w.port > 0u32 {
+        sh_cmd.push(" -p ${w.port}")
+    }
+    sh_cmd.push(" ")
+    sh_cmd.push(sh_quote(w.target))
+    sh_cmd.push(" ")
+    sh_cmd.push(sh_quote(remote_cmd))
+    let _ = blender_blood.sys_native.run_program("/bin/sh", ["-c", sh_cmd])
+}
+
+priv fn spawn_chunk_worker(
+    self_bin: str,
+    w: ClusterWorker,
+    opts: ClusterOptions,
+    frames_dir: str,
+    chunk: ClusterChunk,
+) -> (u64, str) needs { blender_blood.sys_native.NativeSys } {
+    match w.kind {
+        WorkerKind.Local => {
+            let argv = Vec.new<str>()
+            argv.push("film")
+            argv.push(opts.film_path.clone())
+            argv.push(frames_dir.clone())
+            append_common_worker_flags(mut argv, opts)
+            argv.push("--start-frame"); argv.push("${chunk.start_frame}")
+            argv.push("--end-frame"); argv.push("${chunk.end_frame}")
+            let h = blender_blood.sys_native.spawn_async(self_bin, argv)
+            (h, "")
+        }
+        WorkerKind.Ssh => {
+            let r_json = "${w.remote_dir}/film.json"
+            let r_frames = "${w.remote_dir}/frames"
+            let rcmd = sh_quote(w.remote_bin)
+            rcmd.push(" film ")
+            rcmd.push(sh_quote(r_json))
+            rcmd.push(" ")
+            rcmd.push(sh_quote(r_frames))
+            let flags = Vec.new<str>()
+            append_common_worker_flags(mut flags, opts)
+            for fl in flags {
+                rcmd.push(" ")
+                rcmd.push(sh_quote(fl))
+            }
+            rcmd.push(" --start-frame ${chunk.start_frame} --end-frame ${chunk.end_frame}")
+            rcmd.push(" && tar -cf - -C ")
+            rcmd.push(sh_quote(r_frames))
+            let gf = chunk.start_frame
+            while gf < chunk.end_frame {
+                rcmd.push(" frame_${blender_blood.film.pad6(gf)}.png")
+                gf = gf + 1u64
+            }
+            let tmp_tar = std.path.join(frames_dir, ".cluster_w${w.id}_${chunk.start_frame}_${chunk.end_frame}.tar")
+            let sh_cmd = "${build_ssh_base_cmd(w)} ${sh_quote(rcmd)} > ${sh_quote(tmp_tar)} && tar -xf ${sh_quote(tmp_tar)} -C ${sh_quote(frames_dir)} && rm -f ${sh_quote(tmp_tar)}"
+            let h = blender_blood.sys_native.spawn_async("/bin/sh", ["-c", sh_cmd])
+            (h, tmp_tar)
+        }
+    }
+}
+
+priv fn reap_all_slots(mut active: Vec<ActiveSlot>) needs { std.sys.Fs, blender_blood.sys_native.NativeSys } {
+    for sl in active {
+        if sl.proc_handle != 0u64 {
+            let _ = blender_blood.sys_native.wait_process(sl.proc_handle)
+        }
+        if !sl.tmp_tar.is_empty() {
+            remove_file_quiet(sl.tmp_tar)
+        }
+    }
+    active.clear()
+}
+
+priv fn encode_frames_dir_to_video(
+    opts: ClusterOptions,
+    frames_dir: str,
+    start_f: u64,
+    end_f: u64,
+) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, blender_blood.sys_native.NativeSys } {
+    let .Some(ffmpeg_bin) = blender_blood.sys_native.discover_binary(
+        "ffmpeg",
+        ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"],
+    ) else {
+        std.sys.Stdio.eprintln("blender-blood film --cluster: ffmpeg not found on PATH")
+        return 127i32
+    }
+
+    let ff_args = blender_blood.film.build_film_ffmpeg_args(
+        opts.width, opts.height, opts.fps,
+        opts.audio_path, opts.fast_mobile, opts.ov_crf, opts.audio_br, opts.out_path,
+    )
+    let pipe = blender_blood.sys_native.open_stdin_pipe(ffmpeg_bin, ff_args)
+    if pipe == 0u64 {
+        std.sys.Stdio.eprintln("blender-blood film --cluster: failed to open ffmpeg raw-RGBA pipe")
+        return 1i32
+    }
+
+    let gf = start_f
+    while gf < end_f {
+        let fp = std.path.join(frames_dir, "frame_${blender_blood.film.pad6(gf)}.png")
+        let raw_opt: Option<Vec<u8>> = try {
+            Option.Some(std.sys.Fs.read(fp)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let .Some(png_bytes) = raw_opt else {
+            let _ = blender_blood.sys_native.close_stdin_pipe(pipe)
+            std.sys.Stdio.eprintln("blender-blood film --cluster: missing rendered frame: $fp")
+            return 1i32
+        }
+        let img_opt: Option<blender_blood.png_decode.RgbaImage> = try {
+            Option.Some(blender_blood.png_decode.decode_png(png_bytes.view_of())?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        let .Some(img) = img_opt else {
+            let _ = blender_blood.sys_native.close_stdin_pipe(pipe)
+            std.sys.Stdio.eprintln("blender-blood film --cluster: failed to decode rendered frame: $fp")
+            return 1i32
+        }
+        if img.width != opts.width || img.height != opts.height {
+            let _ = blender_blood.sys_native.close_stdin_pipe(pipe)
+            std.sys.Stdio.eprintln("blender-blood film --cluster: frame size mismatch on $fp (${img.width}x${img.height} != ${opts.width}x${opts.height})")
+            return 1i32
+        }
+        if !blender_blood.sys_native.write_stdin_pipe(pipe, img.pixels.view_of()) {
+            let _ = blender_blood.sys_native.close_stdin_pipe(pipe)
+            std.sys.Stdio.eprintln("blender-blood film --cluster: ffmpeg pipe write failed on frame $gf")
+            return 1i32
+        }
+        gf = gf + 1u64
+    }
+
+    let rc = blender_blood.sys_native.close_stdin_pipe(pipe)
+    if rc != 0i32 {
+        std.sys.Stdio.eprintln("blender-blood film --cluster: ffmpeg exited with code $rc")
+        return rc
+    }
+    blender_blood.film.run_film_mobile_post(
+        opts.fast_mobile, opts.run_mobile, opts.width, opts.height, opts.fps, opts.out_path,
+    )
+}
+
+pub fn run_film_cluster(
+    opts: ClusterOptions,
+    spec: blender_blood.film.FilmSpec,
+    start_f: u64,
+    end_f: u64,
+) -> i32
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, blender_blood.sys_native.NativeSys }
+{
+    let (workers, spec_err) = parse_cluster_spec_checked(opts.cluster_spec, opts.remote_bin, opts.remote_dir)
+    if !spec_err.is_empty() {
+        std.sys.Stdio.eprintln("blender-blood film --cluster: $spec_err")
+        return 2i32
+    }
+
+    let self_bin = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blender-blood film --cluster: failed to resolve self executable path")
+            return 1i32
+        }
+    }
+
+    let t_total_0 = std.sys.Clock.now()
+    let frames_dir = if opts.is_video { "${opts.out_path}.cluster_frames" } else { opts.out_path.clone() }
+    let mk_ok = try {
+        std.sys.Fs.make_dir_all(frames_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !mk_ok {
+        std.sys.Stdio.eprintln("blender-blood film --cluster: failed to create frames directory: $frames_dir")
+        return 1i32
+    }
+
+    // Build done mask for --resume
+    let total_span = end_f - start_f
+    let done_mask = Vec.with_capacity<bool>(total_span)
+    let rem_count: u64 = 0u64
+    let gi: u64 = 0u64
+    while gi < total_span {
+        let already = if opts.resume {
+            let fp = std.path.join(frames_dir, "frame_${blender_blood.film.pad6(start_f + gi)}.png")
+            blender_blood.film.file_non_empty(fp)
+        } else {
+            false
+        }
+        done_mask.push(already)
+        if !already { rem_count = rem_count + 1u64 }
+        gi = gi + 1u64
+    }
+
+    let chunk_size = resolve_default_chunk_size(rem_count, workers.len(), opts.cluster_chunk)
+    let (queue, skipped_frames) = plan_frame_chunks(start_f, end_f, chunk_size, done_mask)
+
+    // Stage film + assets once if any SSH worker is configured.
+    let has_ssh = false
+    for w in workers {
+        if w.kind == WorkerKind.Ssh { has_ssh = true; break }
+    }
+    let job_id = "${t_total_0 / 1000u64}"
+    let stage_dir = std.path.join(frames_dir, ".cluster_stage_$job_id")
+    let stage_tar = std.path.join(frames_dir, ".cluster_stage_$job_id.tar")
+    let created_stage = false
+    let auto_remote_dir = opts.remote_dir.trim().is_empty()
+    let failovers: u32 = 0u32
+
+    if has_ssh && !queue.is_empty() {
+        let staged_ok = build_remote_stage_tar(opts, spec, stage_dir, stage_tar)
+        created_stage = true
+        if !staged_ok {
+            std.sys.Stdio.eprintln("blender-blood film --cluster: local staging failed; disabling remote workers and falling back to local")
+            let wi: u64 = 0u64
+            while wi < workers.len() {
+                if workers[wi].kind == WorkerKind.Ssh {
+                    workers[wi].healthy = false
+                    workers[wi].failures = workers[wi].failures + 1u32
+                    failovers = failovers + 1u32
+                }
+                wi = wi + 1u64
+            }
+            if count_healthy_workers(workers) == 0u64 {
+                workers.push(make_local_worker(workers.len(), "local-fallback", 1.0, true))
+            }
+        } else {
+            let wi: u64 = 0u64
+            while wi < workers.len() {
+                if workers[wi].kind == WorkerKind.Ssh {
+                    if workers[wi].remote_dir.is_empty() {
+                        workers[wi].remote_dir = "/tmp/blender-blood-cluster/job_${job_id}_w${workers[wi].id}"
+                    }
+                    if stage_remote_worker(workers[wi], stage_tar) {
+                        workers[wi].staged = true
+                    } else {
+                        workers[wi].healthy = false
+                        workers[wi].failures = workers[wi].failures + 1u32
+                        failovers = failovers + 1u32
+                    }
+                }
+                wi = wi + 1u64
+            }
+            if count_healthy_workers(workers) == 0u64 {
+                std.sys.Stdio.eprintln("blender-blood film --cluster: all remote workers unreachable; falling back to local")
+                workers.push(make_local_worker(workers.len(), "local-fallback", 1.0, true))
+            }
+        }
+    }
+
+    // Dynamic work-stealing dispatch loop.
+    let t_render_0 = std.sys.Clock.now()
+    let active = Vec.new<ActiveSlot>()
+    let busy = Vec.filled<bool>(workers.len(), false)
+    let rendered_frames: u64 = 0u64
+    let worker_cpu_ms: u64 = 0u64
+    let max_retries: u32 = 3u32
+    let fatal_err = false
+
+    while !queue.is_empty() || !active.is_empty() {
+        // Keep busy array sized in case a fallback worker was appended.
+        while busy.len() < workers.len() {
+            busy.push(false)
+        }
+
+        // Dispatch pending chunks to idle healthy workers (highest weight first).
+        while !queue.is_empty() {
+            let .Some(widx) = pick_next_worker_idx(workers, busy) else { break }
+            let ch = queue[0u64]
+            try { let _ = queue.remove(0u64)? } catch { std.NotFound => break }
+            let now_ns = std.sys.Clock.now()
+            let (ph, tmp_tar) = spawn_chunk_worker(self_bin, workers[widx], opts, frames_dir, ch)
+            if ph == 0u64 {
+                std.sys.Stdio.eprintln("blender-blood film --cluster: failed to spawn worker ${workers[widx].label} for [${ch.start_frame}, ${ch.end_frame})")
+                let (req, _) = handle_worker_failure(mut workers, widx, ch, mut queue, max_retries)
+                failovers = failovers + 1u32
+                if !req { fatal_err = true; break }
+                while busy.len() < workers.len() { busy.push(false) }
+                continue
+            }
+            busy[widx] = true
+            active.push(ActiveSlot {
+                worker_idx: widx,
+                chunk: ch,
+                proc_handle: ph,
+                started_ns: now_ns,
+                tmp_tar,
+            })
+        }
+        if fatal_err { break }
+
+        if active.is_empty() && !queue.is_empty() {
+            std.sys.Stdio.eprintln("blender-blood film --cluster: no healthy workers left for remaining chunks")
+            fatal_err = true
+            break
+        }
+
+        // Poll active workers.
+        let completed_any = false
+        let si: u64 = 0u64
+        while si < active.len() {
+            let ph = active[si].proc_handle
+            let rc = blender_blood.sys_native.poll_process(ph)
+            if rc < 0i32 {
+                si = si + 1u64
+                continue
+            }
+            completed_any = true
+            let widx = active[si].worker_idx
+            let ch = active[si].chunk
+            let started_ns = active[si].started_ns
+            let tmp_tar = active[si].tmp_tar.clone()
+            try { let _ = active.remove(si)? } catch { std.NotFound => break }
+            if !tmp_tar.is_empty() {
+                remove_file_quiet(tmp_tar)
+            }
+            busy[widx] = false
+            let end_ns = std.sys.Clock.now()
+            let dur_ms = if end_ns >= started_ns { (end_ns - started_ns) / 1000000u64 } else { 0u64 }
+
+            if rc == 0i32 && chunk_files_complete(frames_dir, ch) {
+                let cnt = ch.end_frame - ch.start_frame
+                workers[widx].frames_done = workers[widx].frames_done + cnt
+                workers[widx].chunks_done = workers[widx].chunks_done + 1u64
+                workers[widx].work_ms = workers[widx].work_ms + dur_ms
+                rendered_frames = rendered_frames + cnt
+                worker_cpu_ms = worker_cpu_ms + dur_ms
+            } else {
+                std.sys.Stdio.eprintln("blender-blood film --cluster: worker ${workers[widx].label} failed on [${ch.start_frame}, ${ch.end_frame}) (exit $rc)")
+                let (req, added_fb) = handle_worker_failure(mut workers, widx, ch, mut queue, max_retries)
+                failovers = failovers + 1u32
+                if added_fb {
+                    std.sys.Stdio.eprintln("blender-blood film --cluster: failing over remaining work to local worker")
+                    while busy.len() < workers.len() { busy.push(false) }
+                }
+                if !req {
+                    fatal_err = true
+                    break
+                }
+            }
+        }
+        if fatal_err { break }
+        if !completed_any && !active.is_empty() {
+            blender_blood.sys_native.sleep_ms(10u32)
+        }
+    }
+
+    reap_all_slots(mut active)
+    if created_stage {
+        remove_tree_best_effort(stage_dir)
+        remove_file_quiet(stage_tar)
+    }
+    if auto_remote_dir {
+        for w in workers {
+            if w.kind == WorkerKind.Ssh && w.staged {
+                cleanup_remote_dir_best_effort(w)
+            }
+        }
+    }
+
+    if fatal_err {
+        return 1i32
+    }
+
+    let t_render_1 = std.sys.Clock.now()
+    let render_elapsed_ms = if t_render_1 >= t_render_0 { (t_render_1 - t_render_0) / 1000000u64 } else { 0u64 }
+
+    if opts.is_video {
+        let enc_rc = encode_frames_dir_to_video(opts, frames_dir, start_f, end_f)
+        if enc_rc != 0i32 {
+            return enc_rc
+        }
+        if !opts.resume {
+            remove_tree_best_effort(frames_dir)
+        }
+    }
+
+    let t_total_1 = std.sys.Clock.now()
+    let elapsed_ms = if t_total_1 >= t_total_0 { (t_total_1 - t_total_0) / 1000000u64 } else { 0u64 }
+    if !opts.quiet {
+        let json = format_cluster_summary_json(
+            spec.name, opts.engine, opts.cluster_spec,
+            rendered_frames, skipped_frames,
+            opts.width, opts.height, opts.fps,
+            elapsed_ms, render_elapsed_ms, worker_cpu_ms,
+            failovers, workers,
+        )
+        let _ = blender_blood.film.write_stdout(json)
+    }
+    0i32
+}

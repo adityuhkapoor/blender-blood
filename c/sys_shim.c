@@ -16,6 +16,7 @@
 #else
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -465,5 +466,145 @@ int32_t bb_pipe_close(uint64_t handle) {
     }
     if (WIFEXITED(status)) return (int32_t)WEXITSTATUS(status);
     return 128;
+#endif
+}
+
+#if defined(_WIN32)
+typedef struct {
+    HANDLE process;
+} bb_async_proc;
+#else
+typedef struct {
+    pid_t pid;
+} bb_async_proc;
+#endif
+
+uint64_t bb_spawn_async(
+    const uint8_t *prog_ptr, size_t prog_len,
+    const uint8_t *argv_ptr, size_t argv_len,
+    uint64_t argc
+) {
+    char *prog = (char *)malloc(prog_len + 1);
+    if (!prog) return 0;
+    if (prog_len > 0) memcpy(prog, prog_ptr, prog_len);
+    prog[prog_len] = '\0';
+
+    char *copy = NULL;
+    char **argv = bb_unpack_argv(argv_ptr, argv_len, argc, &copy);
+    if (!argv) {
+        free(prog);
+        return 0;
+    }
+
+#if defined(_WIN32)
+    char *cmdline = bb_build_win_cmdline(argv, argc);
+    free(argv);
+    free(copy);
+    if (!cmdline) {
+        free(prog);
+        return 0;
+    }
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    ZeroMemory(&pi, sizeof(pi));
+    si.cb = sizeof(si);
+    const char *app = (strchr(prog, '\\') != NULL || strchr(prog, '/') != NULL) ? prog : NULL;
+    BOOL ok = CreateProcessA(app, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    free(cmdline);
+    free(prog);
+    if (!ok) return 0;
+    CloseHandle(pi.hThread);
+    bb_async_proc *p = (bb_async_proc *)malloc(sizeof(bb_async_proc));
+    if (!p) {
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        CloseHandle(pi.hProcess);
+        return 0;
+    }
+    p->process = pi.hProcess;
+    return (uint64_t)(uintptr_t)p;
+#else
+    pid_t pid = fork();
+    if (pid < 0) {
+        free(argv);
+        free(copy);
+        free(prog);
+        return 0;
+    }
+    if (pid == 0) {
+        execvp(prog, argv);
+        _exit(127);
+    }
+    free(argv);
+    free(copy);
+    free(prog);
+    bb_async_proc *p = (bb_async_proc *)malloc(sizeof(bb_async_proc));
+    if (!p) {
+        waitpid(pid, NULL, 0);
+        return 0;
+    }
+    p->pid = pid;
+    return (uint64_t)(uintptr_t)p;
+#endif
+}
+
+// Returns -1 if still running, or non-negative exit code (and frees handle) when finished.
+int32_t bb_poll_proc(uint64_t handle) {
+    if (handle == 0) return 1;
+    bb_async_proc *p = (bb_async_proc *)(uintptr_t)handle;
+#if defined(_WIN32)
+    DWORD rc = WaitForSingleObject(p->process, 0);
+    if (rc == WAIT_TIMEOUT) return -1;
+    DWORD exit_code = 1;
+    if (rc == WAIT_OBJECT_0) {
+        GetExitCodeProcess(p->process, &exit_code);
+    }
+    CloseHandle(p->process);
+    free(p);
+    return (int32_t)exit_code;
+#else
+    int status = 0;
+    pid_t rc = waitpid(p->pid, &status, WNOHANG);
+    if (rc == 0) return -1;
+    free(p);
+    if (rc < 0) return 1;
+    if (WIFEXITED(status)) return (int32_t)WEXITSTATUS(status);
+    return 128;
+#endif
+}
+
+int32_t bb_wait_proc(uint64_t handle) {
+    if (handle == 0) return 1;
+    bb_async_proc *p = (bb_async_proc *)(uintptr_t)handle;
+#if defined(_WIN32)
+    DWORD rc = WaitForSingleObject(p->process, INFINITE);
+    DWORD exit_code = 1;
+    if (rc == WAIT_OBJECT_0) {
+        GetExitCodeProcess(p->process, &exit_code);
+    }
+    CloseHandle(p->process);
+    free(p);
+    return (int32_t)exit_code;
+#else
+    pid_t pid = p->pid;
+    free(p);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return 1;
+    }
+    if (WIFEXITED(status)) return (int32_t)WEXITSTATUS(status);
+    return 128;
+#endif
+}
+
+void bb_sleep_ms(uint32_t ms) {
+    if (ms == 0) return;
+#if defined(_WIN32)
+    Sleep((DWORD)ms);
+#else
+    struct timespec req;
+    req.tv_sec = (time_t)(ms / 1000u);
+    req.tv_nsec = (long)((ms % 1000u) * 1000000u);
+    while (nanosleep(&req, &req) < 0 && errno == EINTR) {}
 #endif
 }
