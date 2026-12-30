@@ -25,10 +25,28 @@ namespace blender_blood.fmt_insomniac_model
 //     Rolling u16 accumulator with signed i16 deltas modulo 65536
 //   0xC61B1FF5  Model Skin Batch (16 B / batch):
 //     +0x00 u32 data_offset, +0x0C u16 vert_count, +0x0E u16 vert_start
-//   0xA98BE69B  Model Std Vert (16 B / vertex):
-//     Uncompressed layout supported directly when positions fit Model Built bounds;
-//     retail MSM1 I20 bit-packed vertex records are reported honestly with a warning
-//     until the exact per-subset bit-stream codec is verified.
+//   0xA98BE69B  Model Std Vert (16 B / vertex, paged planar XOR-prefix stream in retail MSM1 I20):
+//     Uncompressed 16B i16x3 records are supported directly when positions fit Model Built bounds.
+//     Retail MSM1 I20 streams are partitioned into 512 KiB pages of up to 32,768 vertices
+//     (final partial page uses pg_verts = remaining_bytes / 16). Within each page, 7 SoA planes
+//     are independently XOR-prefix-decoded starting from 0 at page start (continuous across subsets):
+//       +0 * pg_verts  u32 x pg_verts  plane 0: packed 10-10-10-2 normal (unorm10 -> [-1,1])
+//       +4 * pg_verts  u16 x pg_verts  plane X: signed i16 * scale + offset.x
+//       +6 * pg_verts  u16 x pg_verts  plane Y: signed i16 * scale + offset.y
+//       +8 * pg_verts  u16 x pg_verts  plane Z: signed i16 * scale + offset.z
+//      +10 * pg_verts  u16 x pg_verts  plane 5: aux/tangent word (bit 15 correlates with Z-sign
+//                                      on A3B37BB3 sub[0] & B0B55668 bk[0..10], not applied globally)
+//      +12 * pg_verts  u16 x pg_verts  plane U: signed i16 / 16384.0 (* subset uv_scale_u)
+//      +14 * pg_verts  u16 x pg_verts  plane V: signed i16 / 16384.0 (* subset uv_scale_v)
+
+pub const I20_PAGE_VERTS: u64 = 32768u64
+
+@derive(Show)
+pub struct I20DecodedVerts {
+    pub positions: Vec<blender_blood.math3d.Vec3>,
+    pub normals: Vec<blender_blood.math3d.Vec3>,
+    pub uvs: Vec<blender_blood.math3d.Vec2>,
+}
 
 @derive(Copy, Show)
 pub struct ModelBuilt {
@@ -389,10 +407,183 @@ pub fn parse_model_info(data: [u8]) -> InsomniacModelInfo fails { std.Malformed 
 }
 
 priv fn in_bounds(p: blender_blood.math3d.Vec3, b: ModelBuilt, tol: f64) -> bool {
+    if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) || !std.f64.is_finite(p.z) {
+        return false
+    }
     let dx = std.f64.abs(p.x - b.center.x)
     let dy = std.f64.abs(p.y - b.center.y)
     let dz = std.f64.abs(p.z - b.center.z)
     dx <= b.extent.x + tol && dy <= b.extent.y + tol && dz <= b.extent.z + tol
+}
+
+priv fn unpack_unorm10_normal(packed: u32) -> blender_blood.math3d.Vec3 {
+    let nx = ((packed & 0x3FFu32).to_f64() / 1023.0) * 2.0 - 1.0
+    let ny = (((packed >> 10u32) & 0x3FFu32).to_f64() / 1023.0) * 2.0 - 1.0
+    let nz = (((packed >> 20u32) & 0x3FFu32).to_f64() / 1023.0) * 2.0 - 1.0
+    let v = blender_blood.math3d.Vec3.new(nx, ny, nz)
+    let lsq = v.length_sq()
+    if std.f64.is_finite(lsq) && lsq > 1.0e-12 {
+        v.normalize()
+    } else {
+        blender_blood.math3d.VEC3_Y
+    }
+}
+
+priv fn pack_unorm10_normal(n: blender_blood.math3d.Vec3) -> u32 {
+    let v = if n.length_sq() > 1.0e-12 { n.normalize() } else { blender_blood.math3d.VEC3_Y }
+    let qx = blender_blood.math3d.clamp_f64((v.x * 0.5 + 0.5) * 1023.0 + 0.5, 0.0, 1023.0).to_u32() & 0x3FFu32
+    let qy = blender_blood.math3d.clamp_f64((v.y * 0.5 + 0.5) * 1023.0 + 0.5, 0.0, 1023.0).to_u32() & 0x3FFu32
+    let qz = blender_blood.math3d.clamp_f64((v.z * 0.5 + 0.5) * 1023.0 + 0.5, 0.0, 1023.0).to_u32() & 0x3FFu32
+    qx | (qy << 10u32) | (qz << 20u32)
+}
+
+// Decode a retail MSM1 I20 paged planar XOR-prefix-encoded 0xA98BE69B vertex buffer.
+pub fn decode_i20_packed_verts(
+    data: [u8],
+    vb_off: u64,
+    vb_sz: u64,
+    scale: f64,
+    offset: blender_blood.math3d.Vec3,
+) -> I20DecodedVerts fails { std.Malformed } {
+    if vb_sz % 16u64 != 0u64 || vb_off + vb_sz > data.len() {
+        fail std.Malformed { at: vb_off }
+    }
+    if !std.f64.is_finite(scale) || scale <= 0.0
+        || !std.f64.is_finite(offset.x)
+        || !std.f64.is_finite(offset.y)
+        || !std.f64.is_finite(offset.z)
+    {
+        fail std.Malformed { at: vb_off }
+    }
+
+    let total_verts = vb_sz / 16u64
+    let positions = Vec.with_capacity<blender_blood.math3d.Vec3>(total_verts)
+    let normals = Vec.with_capacity<blender_blood.math3d.Vec3>(total_verts)
+    let uvs = Vec.with_capacity<blender_blood.math3d.Vec2>(total_verts)
+
+    let pg_start: u64 = 0u64
+    while pg_start < total_verts {
+        let rem = total_verts - pg_start
+        let pg_verts = if rem < I20_PAGE_VERTS { rem } else { I20_PAGE_VERTS }
+        let base = vb_off + pg_start * 16u64
+        let o0 = base
+        let ox = base + pg_verts * 4u64
+        let oy = base + pg_verts * 6u64
+        let oz = base + pg_verts * 8u64
+        let ou = base + pg_verts * 12u64
+        let ov = base + pg_verts * 14u64
+
+        let a0: u32 = 0u32
+        let ax: u16 = 0u16
+        let ay: u16 = 0u16
+        let az: u16 = 0u16
+        let au: u16 = 0u16
+        let av: u16 = 0u16
+
+        let i: u64 = 0u64
+        while i < pg_verts {
+            a0 = a0 ^ blender_blood.math3d.read_u32_le(data, o0 + i * 4u64)
+            ax = ax ^ blender_blood.math3d.read_u16_le(data, ox + i * 2u64)
+            ay = ay ^ blender_blood.math3d.read_u16_le(data, oy + i * 2u64)
+            az = az ^ blender_blood.math3d.read_u16_le(data, oz + i * 2u64)
+            au = au ^ blender_blood.math3d.read_u16_le(data, ou + i * 2u64)
+            av = av ^ blender_blood.math3d.read_u16_le(data, ov + i * 2u64)
+
+            let px = ax.to_i16().to_f64() * scale + offset.x
+            let py = ay.to_i16().to_f64() * scale + offset.y
+            let pz = az.to_i16().to_f64() * scale + offset.z
+            if !std.f64.is_finite(px) || !std.f64.is_finite(py) || !std.f64.is_finite(pz) {
+                fail std.Malformed { at: ox + i * 2u64 }
+            }
+            positions.push(blender_blood.math3d.Vec3.new(px, py, pz))
+            normals.push(unpack_unorm10_normal(a0))
+            uvs.push(blender_blood.math3d.Vec2.new(au.to_i16().to_f64() / 16384.0, av.to_i16().to_f64() / 16384.0))
+            i = i + 1u64
+        }
+
+        pg_start = pg_start + pg_verts
+    }
+
+    I20DecodedVerts { positions, normals, uvs }
+}
+
+// Encode vertex arrays into the retail MSM1 I20 paged planar XOR-prefix format (for tests/round-trip checks).
+pub fn encode_i20_packed_verts(
+    positions: Vec<blender_blood.math3d.Vec3>,
+    normals: Vec<blender_blood.math3d.Vec3>,
+    uvs: Vec<blender_blood.math3d.Vec2>,
+    scale: f64,
+    offset: blender_blood.math3d.Vec3,
+) -> Vec<u8> {
+    let total_verts = positions.len()
+    let out = std.bytes.Bytes.with_capacity(total_verts * 16u64)
+    let pg_start: u64 = 0u64
+    while pg_start < total_verts {
+        let rem = total_verts - pg_start
+        let pg_verts = if rem < I20_PAGE_VERTS { rem } else { I20_PAGE_VERTS }
+
+        let p0 = std.bytes.Bytes.with_capacity(pg_verts * 4u64)
+        let px = std.bytes.Bytes.with_capacity(pg_verts * 2u64)
+        let py = std.bytes.Bytes.with_capacity(pg_verts * 2u64)
+        let pz = std.bytes.Bytes.with_capacity(pg_verts * 2u64)
+        let p5 = std.bytes.Bytes.with_capacity(pg_verts * 2u64)
+        let pu = std.bytes.Bytes.with_capacity(pg_verts * 2u64)
+        let pv = std.bytes.Bytes.with_capacity(pg_verts * 2u64)
+
+        let prev0: u32 = 0u32
+        let prevx: u16 = 0u16
+        let prevy: u16 = 0u16
+        let prevz: u16 = 0u16
+        let prevu: u16 = 0u16
+        let prevv: u16 = 0u16
+
+        let i: u64 = 0u64
+        while i < pg_verts {
+            let idx = pg_start + i
+            let pos = positions[idx]
+            let nrm = if idx < normals.len() { normals[idx] } else { blender_blood.math3d.VEC3_Y }
+            let uv = if idx < uvs.len() { uvs[idx] } else { blender_blood.math3d.VEC2_ZERO }
+
+            let cur0 = pack_unorm10_normal(nrm)
+            let qx_i = blender_blood.math3d.clamp_f64((pos.x - offset.x) / scale, -32768.0, 32767.0)
+            let qy_i = blender_blood.math3d.clamp_f64((pos.y - offset.y) / scale, -32768.0, 32767.0)
+            let qz_i = blender_blood.math3d.clamp_f64((pos.z - offset.z) / scale, -32768.0, 32767.0)
+            let curx = (if qx_i >= 0.0 { qx_i + 0.5 } else { qx_i - 0.5 }).to_i16().to_u16()
+            let cury = (if qy_i >= 0.0 { qy_i + 0.5 } else { qy_i - 0.5 }).to_i16().to_u16()
+            let curz = (if qz_i >= 0.0 { qz_i + 0.5 } else { qz_i - 0.5 }).to_i16().to_u16()
+
+            let qu_i = blender_blood.math3d.clamp_f64(uv.x * 16384.0, -32768.0, 32767.0)
+            let qv_i = blender_blood.math3d.clamp_f64(uv.y * 16384.0, -32768.0, 32767.0)
+            let curu = (if qu_i >= 0.0 { qu_i + 0.5 } else { qu_i - 0.5 }).to_i16().to_u16()
+            let curv = (if qv_i >= 0.0 { qv_i + 0.5 } else { qv_i - 0.5 }).to_i16().to_u16()
+
+            p0.push_u32_le(cur0 ^ prev0)
+            px.push_u16_le(curx ^ prevx)
+            py.push_u16_le(cury ^ prevy)
+            pz.push_u16_le(curz ^ prevz)
+            p5.push_u16_le(0u16)
+            pu.push_u16_le(curu ^ prevu)
+            pv.push_u16_le(curv ^ prevv)
+
+            prev0 = cur0
+            prevx = curx
+            prevy = cury
+            prevz = curz
+            prevu = curu
+            prevv = curv
+            i = i + 1u64
+        }
+
+        out.push_bytes(p0.view_of())
+        out.push_bytes(px.view_of())
+        out.push_bytes(py.view_of())
+        out.push_bytes(pz.view_of())
+        out.push_bytes(p5.view_of())
+        out.push_bytes(pu.view_of())
+        out.push_bytes(pv.view_of())
+        pg_start = pg_start + pg_verts
+    }
+    out.into_vec()
 }
 
 // Decode a `.model` into blender-blood's canonical Mesh + optional GlbSkinData.
@@ -466,6 +657,56 @@ pub fn parse_model_to_mesh_and_skin(
                 sk_sz_val = ss
             }
 
+            let total_vb_verts = vb_sz / 16u64
+            let has_flat_skin = sk_sz_val == total_vb_verts && total_vb_verts > 0u64
+
+            // Determine vertex buffer encoding ONCE for the whole 0xA98BE69B section:
+            // check all vertices against Model Built bounds for plain 16B i16x3 records first;
+            // otherwise decode the whole buffer as retail MSM1 I20 paged planar XOR-prefix records.
+            let buffer_is_plain_i16 = vb_sz % 16u64 == 0u64
+            if buffer_is_plain_i16 && info.has_built && total_vb_verts > 0u64 {
+                let pi: u64 = 0u64
+                while pi < total_vb_verts {
+                    let vo = vb_off + pi * 16u64
+                    let p = blender_blood.math3d.Vec3.new(
+                        blender_blood.math3d.read_i16_le(data, vo).to_f64() * scale + offset.x,
+                        blender_blood.math3d.read_i16_le(data, vo + 2u64).to_f64() * scale + offset.y,
+                        blender_blood.math3d.read_i16_le(data, vo + 4u64).to_f64() * scale + offset.z,
+                    )
+                    if !in_bounds(p, info.built, 0.25) {
+                        buffer_is_plain_i16 = false
+                        break
+                    }
+                    pi = pi + 1u64
+                }
+            }
+
+            let i20_opt: Option<I20DecodedVerts> = Option.None
+            if !buffer_is_plain_i16 && vb_sz % 16u64 == 0u64 && total_vb_verts > 0u64 {
+                let dec_try: Option<I20DecodedVerts> = try {
+                    Option.Some(decode_i20_packed_verts(data, vb_off, vb_sz, scale, offset)?)
+                } catch {
+                    std.Malformed { .. } => Option.None
+                }
+                if dec_try is .Some(dec) {
+                    let all_ok = true
+                    if info.has_built {
+                        let bi: u64 = 0u64
+                        let bn = dec.positions.len()
+                        while bi < bn {
+                            if !in_bounds(dec.positions[bi], info.built, 0.05) {
+                                all_ok = false
+                                break
+                            }
+                            bi = bi + 1u64
+                        }
+                    }
+                    if all_ok {
+                        i20_opt = Option.Some(dec)
+                    }
+                }
+            }
+
             let packed_warned = false
             let si = sub_start
             while si < sub_end {
@@ -475,27 +716,7 @@ pub fn parse_model_to_mesh_and_skin(
                 let base_v = mesh.positions.len().to_u32()
                 let tri_start = mesh.indices.len() / 3u64
 
-                // Probe whether 16-byte vertex records are uncompressed i16x3 positions within bounds.
-                let use_plain_i16 = true
-                if info.has_built && vcnt > 0u64 && (voff + vcnt) * 16u64 <= vb_sz {
-                    let probe_n = if vcnt < 8u64 { vcnt } else { 8u64 }
-                    let pi: u64 = 0u64
-                    while pi < probe_n {
-                        let vo = vb_off + (voff + pi) * 16u64
-                        let p = blender_blood.math3d.Vec3.new(
-                            blender_blood.math3d.read_i16_le(data, vo).to_f64() * scale + offset.x,
-                            blender_blood.math3d.read_i16_le(data, vo + 2u64).to_f64() * scale + offset.y,
-                            blender_blood.math3d.read_i16_le(data, vo + 4u64).to_f64() * scale + offset.z,
-                        )
-                        if !in_bounds(p, info.built, 0.25) {
-                            use_plain_i16 = false
-                            break
-                        }
-                        pi = pi + 1u64
-                    }
-                }
-
-                if use_plain_i16 && (voff + vcnt) * 16u64 <= vb_sz {
+                if buffer_is_plain_i16 && (voff + vcnt) * 16u64 <= vb_sz {
                     let vi: u64 = 0u64
                     while vi < vcnt {
                         let vo = vb_off + (voff + vi) * 16u64
@@ -517,7 +738,7 @@ pub fn parse_model_to_mesh_and_skin(
                         mesh.uvs.push(blender_blood.math3d.Vec2.new(uu, vv))
 
                         // Optional simple 1-bone skin data (single joint index per vertex)
-                        if sk_sz_val >= voff + vi + 1u64 {
+                        if has_flat_skin {
                             let jid = data[sk_off_val + voff + vi].to_u16()
                             joint_indices.push([jid, 0u16, 0u16, 0u16])
                             joint_weights.push([1.0, 0.0, 0.0, 0.0])
@@ -547,8 +768,48 @@ pub fn parse_model_to_mesh_and_skin(
                         tri_start,
                         tri_count,
                     })
+                } else if i20_opt is .Some(dec) && voff + vcnt <= total_vb_verts {
+                    let uv_su = if std.f64.is_finite(sm.uv_scale_u) && sm.uv_scale_u > 0.0 { sm.uv_scale_u } else { 1.0 }
+                    let uv_sv = if std.f64.is_finite(sm.uv_scale_v) && sm.uv_scale_v > 0.0 { sm.uv_scale_v } else { 1.0 }
+                    let vi: u64 = 0u64
+                    while vi < vcnt {
+                        let gv = voff + vi
+                        mesh.positions.push(dec.positions[gv])
+                        mesh.normals.push(dec.normals[gv])
+                        let u0 = dec.uvs[gv]
+                        mesh.uvs.push(blender_blood.math3d.Vec2.new(u0.x * uv_su, u0.y * uv_sv))
+                        if has_flat_skin {
+                            let jid = data[sk_off_val + gv].to_u16()
+                            joint_indices.push([jid, 0u16, 0u16, 0u16])
+                            joint_weights.push([1.0, 0.0, 0.0, 0.0])
+                        }
+                        vi = vi + 1u64
+                    }
+
+                    let idxs = sub_indices[si]
+                    let k: u64 = 0u64
+                    while k + 2u64 < idxs.len() {
+                        let i0 = idxs[k]
+                        let i1 = idxs[k + 1u64]
+                        let i2 = idxs[k + 2u64]
+                        if i0.to_u64() < vcnt && i1.to_u64() < vcnt && i2.to_u64() < vcnt {
+                            mesh.indices.push(base_v + i0)
+                            mesh.indices.push(base_v + i1)
+                            mesh.indices.push(base_v + i2)
+                            mesh.tri_materials.push(sm.material_idx.to_i32())
+                        }
+                        k = k + 3u64
+                    }
+
+                    let tri_count = (mesh.indices.len() / 3u64) - tri_start
+                    mesh.submeshes.push(blender_blood.mesh.SubMesh {
+                        name: "sm$si",
+                        material_idx: sm.material_idx.to_i64(),
+                        tri_start,
+                        tri_count,
+                    })
                 } else if !packed_warned {
-                    mesh.warnings.push("retail I20 packed vertex stream in 0xA98BE69B detected; bones, bounds, materials, looks, and delta indices decoded, vertex positions skipped pending bit-stream codec")
+                    mesh.warnings.push("unrecognized vertex stream in 0xA98BE69B failed both uncompressed i16 and I20 paged XOR bounds checks")
                     packed_warned = true
                 }
 

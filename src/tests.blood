@@ -2746,3 +2746,134 @@ test "insomniac anim srt2 mat3 quat parity and native json" {
     let nj = blender_blood.fmt_insomniac_anim.encode_native_json("SRT2_TEST", Option.Some(lc), Option.None)
     assert nj.contains("\"frameCount\":1") && nj.contains("\"Root\"")
 }
+
+test "insomniac model i20 paged xor vertex codec roundtrip and multipage" {
+    let scale = 1.0 / 4096.0
+    let offset = blender_blood.math3d.Vec3.new(0.25, -0.5, 1.0)
+    let total = blender_blood.fmt_insomniac_model.I20_PAGE_VERTS + 4u64
+    let pos = Vec.with_capacity<blender_blood.math3d.Vec3>(total)
+    let nrm = Vec.with_capacity<blender_blood.math3d.Vec3>(total)
+    let uvs = Vec.with_capacity<blender_blood.math3d.Vec2>(total)
+    let i: u64 = 0u64
+    while i < total {
+        let fi = i.to_f64()
+        let x = offset.x + ((i % 257u64).to_f64() - 128.0) * 0.01
+        let y = offset.y + ((i % 131u64).to_f64() - 65.0) * 0.02
+        let z = offset.z + ((i % 89u64).to_f64() - 44.0) * 0.015
+        pos.push(blender_blood.math3d.Vec3.new(x, y, z))
+        let n = blender_blood.math3d.Vec3.new(
+            std.f64.sin(fi * 0.01),
+            std.f64.cos(fi * 0.01),
+            0.25,
+        ).normalize()
+        nrm.push(n)
+        uvs.push(blender_blood.math3d.Vec2.new((i % 100u64).to_f64() / 100.0, (i % 64u64).to_f64() / 64.0))
+        i = i + 1u64
+    }
+
+    let enc = blender_blood.fmt_insomniac_model.encode_i20_packed_verts(pos, nrm, uvs, scale, offset)
+    assert enc.len() == total * 16u64
+    let dec = try {
+        blender_blood.fmt_insomniac_model.decode_i20_packed_verts(enc.view_of(), 0u64, enc.len(), scale, offset)?
+    } catch {
+        std.Malformed { .. } => { assert false; return }
+    }
+    assert dec.positions.len() == total
+    assert dec.normals.len() == total
+    assert dec.uvs.len() == total
+
+    // Verify page 0 start, page 0 end, page 1 start (accumulator reset), and page 1 end
+    let checks = [0u64, 17u64, blender_blood.fmt_insomniac_model.I20_PAGE_VERTS - 1u64, blender_blood.fmt_insomniac_model.I20_PAGE_VERTS, total - 1u64]
+    let ci: u64 = 0u64
+    while ci < checks.len() {
+        let idx = checks[ci]
+        let dp = dec.positions[idx]
+        let rp = pos[idx]
+        assert std.f64.is_finite(dp.x) && std.f64.is_finite(dp.y) && std.f64.is_finite(dp.z)
+        assert std.f64.abs(dp.x - rp.x) < 0.0005
+        assert std.f64.abs(dp.y - rp.y) < 0.0005
+        assert std.f64.abs(dp.z - rp.z) < 0.0005
+        assert blender_blood.math3d.Vec3.dot(dec.normals[idx], nrm[idx]) > 0.999
+        assert std.f64.abs(dec.uvs[idx].x - uvs[idx].x) < 0.0005
+        assert std.f64.abs(dec.uvs[idx].y - uvs[idx].y) < 0.0005
+        ci = ci + 1u64
+    }
+
+    // End-to-end synthetic I20 .model (3 verts crafted so raw bytes fail plain i16 probe) -> GLB
+    let s_scale = 1.0 / 4096.0
+    let s_off = blender_blood.math3d.VEC3_ZERO
+    let s_pos = Vec.new<blender_blood.math3d.Vec3>()
+    s_pos.push(blender_blood.math3d.Vec3.new(-0.25, 0.50, -0.10))
+    s_pos.push(blender_blood.math3d.Vec3.new(0.25, 0.50, -0.10))
+    s_pos.push(blender_blood.math3d.Vec3.new(0.0, 1.00, 0.15))
+    let s_nrm = Vec.new<blender_blood.math3d.Vec3>()
+    s_nrm.push(blender_blood.math3d.Vec3.new(0.0, 0.0, 1.0))
+    s_nrm.push(blender_blood.math3d.Vec3.new(0.0, 0.0, 1.0))
+    s_nrm.push(blender_blood.math3d.Vec3.new(0.0, 0.0, 1.0))
+    let s_uv = Vec.new<blender_blood.math3d.Vec2>()
+    s_uv.push(blender_blood.math3d.Vec2.new(0.0, 0.0))
+    s_uv.push(blender_blood.math3d.Vec2.new(0.5, 0.0))
+    s_uv.push(blender_blood.math3d.Vec2.new(0.25, 0.5))
+    let s_vb = blender_blood.fmt_insomniac_model.encode_i20_packed_verts(s_pos, s_nrm, s_uv, s_scale, s_off)
+
+    let mb = std.bytes.Bytes.new()
+    blender_blood.math3d.push_f32_le(mut mb, 0.0); blender_blood.math3d.push_f32_le(mut mb, 0.75); blender_blood.math3d.push_f32_le(mut mb, 0.025); blender_blood.math3d.push_f32_le(mut mb, 0.5)
+    blender_blood.math3d.push_f32_le(mut mb, 0.3); blender_blood.math3d.push_f32_le(mut mb, 0.3); blender_blood.math3d.push_f32_le(mut mb, 0.2); blender_blood.math3d.push_f32_le(mut mb, 0.0)
+    blender_blood.math3d.push_f32_le(mut mb, s_off.x); blender_blood.math3d.push_f32_le(mut mb, s_off.y); blender_blood.math3d.push_f32_le(mut mb, s_off.z)
+    mb.push_u32_le(0u32)
+    blender_blood.math3d.push_f32_le(mut mb, s_scale)
+    while mb.len() < 120u64 { mb.push_byte(0u8) }
+
+    let look = std.bytes.Bytes.new()
+    look.push_u16_le(0u16); look.push_u16_le(1u16)
+    while look.len() < 32u64 { look.push_byte(0u8) }
+
+    let sm = std.bytes.Bytes.new()
+    while sm.len() < 0x14u64 { sm.push_byte(0u8) }
+    sm.push_u32_le(0u32); sm.push_u32_le(0u32); sm.push_u32_le(3u32); sm.push_u32_le(3u32)
+    sm.push_u16_le(0x0011u16); sm.push_u16_le(0u16)
+    while sm.len() < 0x30u64 { sm.push_byte(0u8) }
+    blender_blood.math3d.push_f32_le(mut sm, 2.0); blender_blood.math3d.push_f32_le(mut sm, 3.0)
+    while sm.len() < 64u64 { sm.push_byte(0u8) }
+
+    let ib = std.bytes.Bytes.new()
+    ib.push_u16_le(0u16); ib.push_u16_le(1u16); ib.push_u16_le(1u16)
+
+    // Variable-length skin data (length != total_verts) must NOT emit bogus 1-bone skin arrays
+    let sk = std.bytes.Bytes.new(); sk.push_byte(99u8); sk.push_byte(88u8); sk.push_byte(77u8); sk.push_byte(66u8); sk.push_byte(55u8)
+
+    let model_bytes = blender_blood.insomniac_container.build_synthetic_dat1(0x98906B9Fu32, [
+        (blender_blood.insomniac_container.TAG_MODEL_BUILT, mb.into_vec()),
+        (blender_blood.insomniac_container.TAG_MODEL_LOOK, look.into_vec()),
+        (blender_blood.insomniac_container.TAG_MODEL_SUBSET, sm.into_vec()),
+        (blender_blood.insomniac_container.TAG_MODEL_STD_VERT, s_vb),
+        (blender_blood.insomniac_container.TAG_MODEL_INDEX, ib.into_vec()),
+        (blender_blood.insomniac_container.TAG_MODEL_SKIN_DATA, sk.into_vec()),
+    ], Vec.new<str>(), true)
+
+    let (mesh, skin_opt) = try {
+        blender_blood.fmt_insomniac_model.parse_model_to_mesh_and_skin(model_bytes.view_of(), 0u64, 0u64)?
+    } catch {
+        std.Malformed { .. } => { assert false; return }
+    }
+    assert mesh.warnings.is_empty()
+    assert mesh.positions.len() == 3u64
+    assert mesh.indices.len() == 3u64
+    assert skin_opt.is_none()
+    assert std.f64.abs(mesh.positions[0u64].x - (-0.25)) < 0.0005
+    assert std.f64.abs(mesh.positions[2u64].y - 1.00) < 0.0005
+    assert std.f64.abs(mesh.uvs[1u64].x - 1.0) < 0.001
+    assert std.f64.abs(mesh.uvs[2u64].y - 1.5) < 0.001
+    let glb = blender_blood.fmt_gltf.encode_glb_with_ext(mesh, Vec.new<blender_blood.fmt_gltf.GlbMaterialExt>(), skin_opt)
+    assert glb.len() > 100u64
+
+    // Truncated / non-multiple-of-16 buffer fails cleanly
+    let bad_vb = [0u8, 1u8, 2u8, 3u8, 4u8]
+    let bad_ok = try {
+        let _ = blender_blood.fmt_insomniac_model.decode_i20_packed_verts(bad_vb, 0u64, 5u64, s_scale, s_off)?
+        false
+    } catch {
+        std.Malformed { .. } => true
+    }
+    assert bad_ok
+}
