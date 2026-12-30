@@ -1,6 +1,6 @@
 # blender-blood
 
-Clean-room, hyper-optimized 3D asset pipeline, Metal/CPU path tracer, cinematic film engine, and headless Blender CLI accelerator written in **Blood v0.0.24** — compiling to a single ~2.5 MB native binary with zero Python and zero heavy C++ runtime dependencies.
+Clean-room, hyper-optimized 3D asset pipeline, Metal/CPU path tracer, cinematic film engine, and headless **Blender** CLI replacement written in **Blood v0.0.26** — compiling to a single ~2.5 MB native binary with zero Python and zero heavy C++ runtime dependencies.
 
 ## Features
 
