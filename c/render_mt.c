@@ -416,7 +416,13 @@ static inline void bb_unpack_mat_tex_indices(float raw, int32_t *out_albedo, int
     *out_rough  = (rp1 == 0u) ? -1 : (int32_t)(rp1 - 1u);
 }
 
-static inline bb_v3 bb_tex_fetch_rgb(
+typedef struct {
+    float x, y, z, w;
+} bb_v4;
+
+static inline bb_v4 v4(float x, float y, float z, float w) { bb_v4 r = {x, y, z, w}; return r; }
+
+static inline bb_v4 bb_tex_fetch_rgba(
     const uint8_t *tex_data,
     size_t byte_offset,
     uint32_t tw,
@@ -429,13 +435,14 @@ static inline bb_v3 bb_tex_fetch_rgb(
     float r = (float)tex_data[idx] * (1.0f / 255.0f);
     float g = (float)tex_data[idx + 1u] * (1.0f / 255.0f);
     float b = (float)tex_data[idx + 2u] * (1.0f / 255.0f);
+    float a = (bpp >= 4u) ? ((float)tex_data[idx + 3u] * (1.0f / 255.0f)) : 1.0f;
     if (is_linear) {
-        return v3(r, g, b);
+        return v4(r, g, b, a);
     }
-    return v3(bb_srgb_to_lin(r), bb_srgb_to_lin(g), bb_srgb_to_lin(b));
+    return v4(bb_srgb_to_lin(r), bb_srgb_to_lin(g), bb_srgb_to_lin(b), a);
 }
 
-static bb_v3 bb_sample_tex_bilinear(
+static bb_v4 bb_sample_tex_bilinear_rgba(
     const bb_pt_job *job,
     int32_t tex_idx,
     float u_in,
@@ -443,18 +450,18 @@ static bb_v3 bb_sample_tex_bilinear(
     int force_linear
 ) {
     if (!job->tex_data || !job->tex_meta || tex_idx < 0 || (uint32_t)tex_idx >= job->tex_count) {
-        return v3(1.0f, 1.0f, 1.0f);
+        return v4(1.0f, 1.0f, 1.0f, 1.0f);
     }
     size_t base_m = (size_t)tex_idx * BB_PT_TEX_META_INTS;
     size_t byte_offset = (size_t)job->tex_meta[base_m];
     uint32_t tw = job->tex_meta[base_m + 1u];
     uint32_t th = job->tex_meta[base_m + 2u];
     uint32_t flags = job->tex_meta[base_m + 3u];
-    if (tw == 0u || th == 0u) return v3(1.0f, 1.0f, 1.0f);
+    if (tw == 0u || th == 0u) return v4(1.0f, 1.0f, 1.0f, 1.0f);
     uint32_t bpp = ((flags & BB_TEX_FLAG_RGB8) != 0u) ? 3u : 4u;
     size_t tex_bytes = (size_t)tw * (size_t)th * (size_t)bpp;
     if (byte_offset > job->tex_data_bytes || tex_bytes > job->tex_data_bytes - byte_offset) {
-        return v3(1.0f, 1.0f, 1.0f);
+        return v4(1.0f, 1.0f, 1.0f, 1.0f);
     }
 
     float u = u_in - floorf(u_in);
@@ -475,13 +482,24 @@ static bb_v3 bb_sample_tex_bilinear(
     uint32_t iy1 = (iy0 + 1u < th) ? (iy0 + 1u) : 0u;
 
     int is_linear = force_linear || ((flags & BB_TEX_FLAG_LINEAR) != 0u);
-    bb_v3 c00 = bb_tex_fetch_rgb(job->tex_data, byte_offset, tw, bpp, ix0, iy0, is_linear);
-    bb_v3 c10 = bb_tex_fetch_rgb(job->tex_data, byte_offset, tw, bpp, ix1, iy0, is_linear);
-    bb_v3 c01 = bb_tex_fetch_rgb(job->tex_data, byte_offset, tw, bpp, ix0, iy1, is_linear);
-    bb_v3 c11 = bb_tex_fetch_rgb(job->tex_data, byte_offset, tw, bpp, ix1, iy1, is_linear);
-    bb_v3 cx0 = v3(lerpf(c00.x, c10.x, tx), lerpf(c00.y, c10.y, tx), lerpf(c00.z, c10.z, tx));
-    bb_v3 cx1 = v3(lerpf(c01.x, c11.x, tx), lerpf(c01.y, c11.y, tx), lerpf(c01.z, c11.z, tx));
-    return v3(lerpf(cx0.x, cx1.x, ty), lerpf(cx0.y, cx1.y, ty), lerpf(cx0.z, cx1.z, ty));
+    bb_v4 c00 = bb_tex_fetch_rgba(job->tex_data, byte_offset, tw, bpp, ix0, iy0, is_linear);
+    bb_v4 c10 = bb_tex_fetch_rgba(job->tex_data, byte_offset, tw, bpp, ix1, iy0, is_linear);
+    bb_v4 c01 = bb_tex_fetch_rgba(job->tex_data, byte_offset, tw, bpp, ix0, iy1, is_linear);
+    bb_v4 c11 = bb_tex_fetch_rgba(job->tex_data, byte_offset, tw, bpp, ix1, iy1, is_linear);
+    bb_v4 cx0 = v4(lerpf(c00.x, c10.x, tx), lerpf(c00.y, c10.y, tx), lerpf(c00.z, c10.z, tx), lerpf(c00.w, c10.w, tx));
+    bb_v4 cx1 = v4(lerpf(c01.x, c11.x, tx), lerpf(c01.y, c11.y, tx), lerpf(c01.z, c11.z, tx), lerpf(c01.w, c11.w, tx));
+    return v4(lerpf(cx0.x, cx1.x, ty), lerpf(cx0.y, cx1.y, ty), lerpf(cx0.z, cx1.z, ty), lerpf(cx0.w, cx1.w, ty));
+}
+
+static inline bb_v3 bb_sample_tex_bilinear(
+    const bb_pt_job *job,
+    int32_t tex_idx,
+    float u_in,
+    float v_in,
+    int force_linear
+) {
+    bb_v4 c = bb_sample_tex_bilinear_rgba(job, tex_idx, u_in, v_in, force_linear);
+    return v3(c.x, c.y, c.z);
 }
 
 // ---------------------------------------------------------------------------
@@ -736,6 +754,68 @@ static int bb_trace_occluded(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, float tma
     return 0;
 }
 
+static bb_v3 bb_trace_shadow_transmittance(const bb_pt_job *job, bb_v3 ro, bb_v3 rd, float tmax) {
+    if (job->node_count == 0 || job->tri_count == 0) return v3(1.0f, 1.0f, 1.0f);
+    bb_v3 trans = v3(1.0f, 1.0f, 1.0f);
+    bb_v3 cur_o = ro;
+    float rem_t = tmax;
+    const float eps = 1.0e-3f;
+    bb_pt_job no_floor_job = *job;
+    no_floor_job.flags &= ~BB_PT_FLAG_FLOOR;
+    for (uint32_t skip = 0u; skip < 16u && rem_t > 1.0e-4f; ++skip) {
+        bb_hit h;
+        memset(&h, 0, sizeof(h));
+        if (!bb_trace_closest(&no_floor_job, cur_o, rd, rem_t, &h) || h.tri_idx < 0) {
+            return trans;
+        }
+        int32_t mi = job->tri_mats ? job->tri_mats[h.tri_idx] : -1;
+        if (mi < 0 || (size_t)mi >= job->mat_count || !job->mats) {
+            return v3(0.0f, 0.0f, 0.0f);
+        }
+        const float *m = job->mats + (size_t)mi * BB_PT_MAT_FLOATS;
+        int alpha_mode = (int)(m[12] + 0.5f);
+        float alpha_cutoff = clampf(m[13], 0.0f, 1.0f);
+        float transmission = clampf(m[14], 0.0f, 1.0f);
+        if (alpha_mode == 0 && transmission <= 0.01f) {
+            return v3(0.0f, 0.0f, 0.0f);
+        }
+        bb_v3 base = v3(m[0], m[1], m[2]);
+        float base_alpha = clampf(m[3], 0.0f, 1.0f);
+        float tex_alpha = 1.0f;
+        int32_t albedo_tex = -1;
+        int32_t rough_tex = -1;
+        bb_unpack_mat_tex_indices(m[11], &albedo_tex, &rough_tex);
+        if (job->tex_count > 0u && albedo_tex >= 0) {
+            bb_v4 tcol = bb_sample_tex_bilinear_rgba(job, albedo_tex, h.uv_x, h.uv_y, 0);
+            base = v3_mul(base, v3(tcol.x, tcol.y, tcol.z));
+            tex_alpha = tcol.w;
+        }
+        float eff_alpha = clampf(base_alpha * tex_alpha, 0.0f, 1.0f);
+        if (alpha_mode == 1) {
+            if (eff_alpha >= alpha_cutoff) {
+                return v3(0.0f, 0.0f, 0.0f);
+            }
+        } else {
+            int is_tr = (transmission > 0.01f);
+            float eff_opacity = is_tr ? ((1.0f - transmission) * eff_alpha) : eff_alpha;
+            float pass = clampf(1.0f - eff_opacity, 0.0f, 1.0f);
+            if (pass <= 0.005f) {
+                return v3(0.0f, 0.0f, 0.0f);
+            }
+            float t_amt = is_tr ? (1.0f - transmission) : eff_alpha;
+            bb_v3 tint = v3(lerpf(1.0f, base.x, t_amt), lerpf(1.0f, base.y, t_amt), lerpf(1.0f, base.z, t_amt));
+            trans = v3_mul(trans, v3_scale(tint, pass));
+            if (fmaxf(trans.x, fmaxf(trans.y, trans.z)) < 0.01f) {
+                return v3(0.0f, 0.0f, 0.0f);
+            }
+        }
+        float adv = h.t + eps;
+        cur_o = v3_add(cur_o, v3_scale(rd, adv));
+        rem_t -= adv;
+    }
+    return trans;
+}
+
 typedef struct {
     bb_v3 albedo;
     bb_v3 normal;
@@ -768,13 +848,16 @@ static bb_v3 bb_trace_ray(
         out_aov->valid = 0.0f;
     }
 
-    for (uint32_t bounce = 0; bounce < max_bounces; ++bounce) {
+    uint32_t bounce = 0u;
+    uint32_t alpha_skips = 0u;
+    float glass_alpha_acc = 0.0f;
+    while (bounce < max_bounces) {
         bb_hit hit;
         memset(&hit, 0, sizeof(hit));
         int did_hit = bb_trace_closest(job, ro, rd, 1.0e20f, &hit);
 
         // Optional homogeneous volumetric spotlight cone/beam scattering on primary ray.
-        if (bounce == 0u) {
+        if (bounce == 0u && alpha_skips == 0u) {
             float vol_density = job->params[30];
             if (vol_density > 1.0e-5f && job->light_count > 0u && job->lights) {
                 float t_march_end = did_hit ? fminf(hit.t, 40.0f) : 40.0f;
@@ -806,12 +889,13 @@ static bb_v3 bb_trace_ray(
                         float span = fmaxf(spot_inner - spot_outer, 1.0e-4f);
                         float st = clampf((cos_theta - spot_outer) / span, 0.0f, 1.0f);
                         float cone = st * st * (3.0f - 2.0f * st);
-                        if (!bb_trace_occluded(job, vp, wi, dist - 0.004f)) {
+                        bb_v3 vsh = bb_trace_shadow_transmittance(job, vp, wi, dist - 0.004f);
+                        if (vsh.x > 0.005f || vsh.y > 0.005f || vsh.z > 0.005f) {
                             float cos_ph = v3_dot(rd, v3_scale(wi, -1.0f));
                             float denom = fmaxf(1.0f + g2 - 2.0f * g * cos_ph, 1.0e-3f);
                             float phase = (1.0f - g2) / (4.0f * BB_PI * denom * sqrtf(denom));
                             float w_s = (intensity * cone * phase * vol_density * trans * dt) / fmaxf(d2, 0.25f);
-                            radiance = v3_add(radiance, v3_scale(lcol, w_s));
+                            radiance = v3_add(radiance, v3_scale(v3_mul(lcol, vsh), w_s));
                         }
                     }
                 }
@@ -821,6 +905,11 @@ static bb_v3 bb_trace_ray(
 
         if (!did_hit) {
             if (bounce == 0 && transparent) {
+                if (glass_alpha_acc > 0.005f) {
+                    *out_alpha = clampf(glass_alpha_acc, 0.0f, 1.0f);
+                    radiance = v3_add(radiance, v3_mul(throughput, bb_eval_env(job, rd)));
+                    return v3_scale(radiance, exposure);
+                }
                 if (v3_dot(radiance, radiance) <= 1.0e-8f) {
                     *out_alpha = 0.0f;
                     return v3(0.0f, 0.0f, 0.0f);
@@ -832,11 +921,17 @@ static bb_v3 bb_trace_ray(
         }
 
         bb_v3 base = v3(0.76f, 0.78f, 0.82f);
+        float opacity = 1.0f;
+        float tex_alpha = 1.0f;
         float metallic = 0.08f;
         float roughness = 0.42f;
         float coat_weight = 0.0f;
         float coat_roughness = 0.08f;
         bb_v3 emissive = v3(0.0f, 0.0f, 0.0f);
+        int alpha_mode = 0;
+        float alpha_cutoff = 0.5f;
+        float transmission = 0.0f;
+        float ior = 1.5f;
 
         if (hit.is_floor) {
             base = v3(0.11f, 0.12f, 0.15f);
@@ -849,23 +944,86 @@ static bb_v3 bb_trace_ray(
             if (mi >= 0 && (size_t)mi < job->mat_count && job->mats) {
                 const float *m = job->mats + (size_t)mi * BB_PT_MAT_FLOATS;
                 base = v3(m[0], m[1], m[2]);
+                opacity = clampf(m[3], 0.0f, 1.0f);
                 metallic = clampf(m[4], 0.0f, 1.0f);
                 roughness = clampf(m[5], 0.04f, 1.0f);
                 coat_weight = clampf(m[6], 0.0f, 1.0f);
                 coat_roughness = clampf(m[7], 0.04f, 1.0f);
                 emissive = v3(m[8], m[9], m[10]);
+                alpha_mode = (int)(m[12] + 0.5f);
+                alpha_cutoff = clampf(m[13], 0.0f, 1.0f);
+                transmission = clampf(m[14], 0.0f, 1.0f);
+                ior = clampf(m[15] > 0.0f ? m[15] : 1.5f, 1.0f, 4.0f);
                 int32_t albedo_tex = -1;
                 int32_t rough_tex = -1;
                 bb_unpack_mat_tex_indices(m[11], &albedo_tex, &rough_tex);
                 if (job->tex_count > 0u) {
                     if (albedo_tex >= 0) {
-                        bb_v3 tcol = bb_sample_tex_bilinear(job, albedo_tex, hit.uv_x, hit.uv_y, 0);
-                        base = v3_mul(base, tcol);
+                        bb_v4 tcol = bb_sample_tex_bilinear_rgba(job, albedo_tex, hit.uv_x, hit.uv_y, 0);
+                        base = v3_mul(base, v3(tcol.x, tcol.y, tcol.z));
+                        tex_alpha = tcol.w;
                     }
                     if (rough_tex >= 0) {
                         bb_v3 rsamp = bb_sample_tex_bilinear(job, rough_tex, hit.uv_x, hit.uv_y, 1);
                         roughness = clampf(roughness * rsamp.y, 0.04f, 1.0f);
                     }
+                }
+            }
+        }
+
+        float eff_alpha = clampf(opacity * tex_alpha, 0.0f, 1.0f);
+        if (!hit.is_floor && alpha_mode == 1 && eff_alpha < alpha_cutoff && alpha_skips < 16u) {
+            ro = v3_add(hit.pos, v3_scale(rd, 0.002f));
+            alpha_skips++;
+            continue;
+        }
+
+        int is_transmissive = (!hit.is_floor && transmission > 0.01f);
+        int is_blend_partial = (!hit.is_floor && alpha_mode == 2 && eff_alpha < 0.99f);
+        if ((is_transmissive || is_blend_partial) && alpha_skips < 16u) {
+            if (!is_transmissive && eff_alpha < 0.02f) {
+                ro = v3_add(hit.pos, v3_scale(rd, 0.002f));
+                alpha_skips++;
+                continue;
+            }
+            int is_glass = is_transmissive || (roughness < 0.45f && metallic < 0.25f);
+            if (!is_glass) {
+                if (bb_rng_f32(rng) > eff_alpha) {
+                    ro = v3_add(hit.pos, v3_scale(rd, 0.002f));
+                    alpha_skips++;
+                    continue;
+                }
+            } else {
+                radiance = v3_add(radiance, v3_mul(throughput, emissive));
+                float f0_s = (ior - 1.0f) / (ior + 1.0f);
+                float f0_d = f0_s * f0_s;
+                float cos_t = clampf(fabsf(v3_dot(hit.nrm, rd)), 0.0f, 1.0f);
+                float fres = f0_d + (1.0f - f0_d) * powf(fmaxf(1.0f - cos_t, 0.0f), 5.0f);
+                if (!is_transmissive && eff_alpha < 0.06f) {
+                    fres *= clampf((eff_alpha - 0.02f) / 0.04f, 0.0f, 1.0f);
+                }
+                float trans_clear = is_transmissive ? transmission : clampf(1.0f - eff_alpha, 0.0f, 1.0f);
+                if (bounce == 0u) {
+                    glass_alpha_acc = fmaxf(glass_alpha_acc, fmaxf(fres, 1.0f - trans_clear));
+                }
+                if (bb_rng_f32(rng) < fres) {
+                    float r_eff = clampf(roughness, 0.02f, 0.65f);
+                    bb_v3 h = bb_sample_ggx_half(hit.nrm, r_eff * r_eff, bb_rng_f32(rng), bb_rng_f32(rng));
+                    bb_v3 refl = v3_sub(rd, v3_scale(h, 2.0f * v3_dot(rd, h)));
+                    if (v3_dot(refl, hit.nrm) <= 0.0f) {
+                        refl = v3_sub(rd, v3_scale(hit.nrm, 2.0f * v3_dot(rd, hit.nrm)));
+                    }
+                    ro = v3_add(hit.pos, v3_scale(hit.nrm, 0.002f));
+                    rd = v3_norm(refl);
+                    bounce++;
+                    continue;
+                } else {
+                    float tint_amt = 1.0f - trans_clear;
+                    bb_v3 tint = v3(lerpf(1.0f, base.x, tint_amt), lerpf(1.0f, base.y, tint_amt), lerpf(1.0f, base.z, tint_amt));
+                    throughput = v3_mul(throughput, tint);
+                    ro = v3_add(hit.pos, v3_scale(rd, 0.002f));
+                    alpha_skips++;
+                    continue;
                 }
             }
         }
@@ -951,7 +1109,8 @@ static bb_v3 bb_trace_ray(
                 }
 
                 bb_v3 shadow_o = v3_add(hit.pos, v3_scale(n, 0.002f));
-                if (!bb_trace_occluded(job, shadow_o, wi, dist - 0.004f)) {
+                bb_v3 sh_trans = bb_trace_shadow_transmittance(job, shadow_o, wi, dist - 0.004f);
+                if (sh_trans.x > 0.005f || sh_trans.y > 0.005f || sh_trans.z > 0.005f) {
                     float a = roughness * roughness;
                     float a2 = a * a;
                     bb_v3 h = v3_norm(v3_add(v, wi));
@@ -977,7 +1136,7 @@ static bb_v3 bb_trace_ray(
                         spec = v3_add(spec, v3(cs, cs, cs));
                     }
                     bb_v3 diff = v3_scale(base, (1.0f - metallic) / BB_PI);
-                    bb_v3 contrib = v3_mul(v3_scale(lcol, intensity * geom * light_weight), v3_add(diff, spec));
+                    bb_v3 contrib = v3_mul(v3_mul(v3_scale(lcol, intensity * geom * light_weight), sh_trans), v3_add(diff, spec));
                     radiance = v3_add(radiance, v3_mul(throughput, contrib));
                 }
             }
@@ -991,7 +1150,8 @@ static bb_v3 bb_trace_ray(
             float ndotl = v3_dot(n, kdir);
             if (ndotl > 0.0f) {
                 bb_v3 shadow_o = v3_add(hit.pos, v3_scale(n, 0.002f));
-                if (!bb_trace_occluded(job, shadow_o, kdir, 1.0e20f)) {
+                bb_v3 sh_trans = bb_trace_shadow_transmittance(job, shadow_o, kdir, 1.0e20f);
+                if (sh_trans.x > 0.005f || sh_trans.y > 0.005f || sh_trans.z > 0.005f) {
                     bb_v3 diff = v3_scale(base, (1.0f - metallic) / BB_PI);
                     float a = roughness * roughness;
                     float a2 = a * a;
@@ -1009,7 +1169,7 @@ static bb_v3 bb_trace_ray(
                         float cs = coat_weight * 0.04f * cD * 0.25f;
                         spec = v3_add(spec, v3(cs, cs, cs));
                     }
-                    bb_v3 kcol = v3(2.8f, 2.66f, 2.48f);
+                    bb_v3 kcol = v3_mul(v3(2.8f, 2.66f, 2.48f), sh_trans);
                     radiance = v3_add(radiance, v3_mul(throughput, v3_mul(kcol, v3_scale(v3_add(diff, spec), ndotl))));
                 }
             }
@@ -1045,6 +1205,7 @@ static bb_v3 bb_trace_ray(
 
         ro = v3_add(hit.pos, v3_scale(n, 0.002f));
         rd = v3_norm(next_rd);
+        bounce++;
     }
 
     return v3_scale(radiance, exposure);

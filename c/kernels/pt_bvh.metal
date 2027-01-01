@@ -2,7 +2,8 @@
 // Matches the exact flat buffer ABI defined in c/render_mt.h:
 //   node   = 8  x float (32 bytes): min.xyz, left_or_first(i32), max.xyz, right_or_count(i32)
 //   tri    = 24 x float (96 bytes): p0.xyz, e1.xyz, e2.xyz, n0.xyz, n1.xyz, n2.xyz, uv0.xy, uv1.xy, uv2.xy
-//   mat    = 12 x float (48 bytes): base_color.rgba, metallic, roughness, coat_weight, coat_roughness, emissive.rgb, tex_idx
+//   mat    = 16 x float (64 bytes): base_color.rgba, metallic, roughness, coat_weight, coat_roughness,
+//                                    emissive.rgb, tex_idx, alpha_mode, alpha_cutoff, transmission, ior
 //   light  = 20 x float (80 bytes): pos.xyz, half_w, dir.xyz, half_h, u.xyz, intensity, v.xyz, color.rgb, spot_outer_cos, spot_inner_cos
 //   params = 32 x float (128 bytes): eye, fov, target, exposure, up, env_strength, env_rot, floor_y,
 //                                    floor_rough, floor_refl, w, h, samples, bounces, seed, flags, env_w, env_h,
@@ -21,7 +22,7 @@ using namespace metal::raytracing;
 
 constant uint BB_PT_NODE_FLOATS  = 8u;
 constant uint BB_PT_TRI_FLOATS   = 24u;
-constant uint BB_PT_MAT_FLOATS   = 12u;
+constant uint BB_PT_MAT_FLOATS   = 16u;
 constant uint BB_PT_LIGHT_FLOATS = 20u;
 constant uint BB_PT_TEX_META_INTS = 4u; // byte_offset, width, height, flags
 
@@ -183,7 +184,7 @@ static inline void bb_unpack_mat_tex_indices(float raw, thread int &out_albedo, 
     out_rough  = (rp1 == 0u) ? -1 : int(rp1 - 1u);
 }
 
-static inline float3 bb_tex_fetch_rgb(
+static inline float4 bb_tex_fetch_rgba(
     device const uchar *tex_data,
     uint byte_offset,
     uint tw,
@@ -196,13 +197,14 @@ static inline float3 bb_tex_fetch_rgb(
     float r = float(tex_data[idx]) * (1.0f / 255.0f);
     float g = float(tex_data[idx + 1u]) * (1.0f / 255.0f);
     float b = float(tex_data[idx + 2u]) * (1.0f / 255.0f);
+    float a = (bpp >= 4u) ? (float(tex_data[idx + 3u]) * (1.0f / 255.0f)) : 1.0f;
     if (is_linear) {
-        return float3(r, g, b);
+        return float4(r, g, b, a);
     }
-    return float3(bb_srgb_to_lin(r), bb_srgb_to_lin(g), bb_srgb_to_lin(b));
+    return float4(bb_srgb_to_lin(r), bb_srgb_to_lin(g), bb_srgb_to_lin(b), a);
 }
 
-static inline float3 bb_sample_tex_bilinear(
+static inline float4 bb_sample_tex_bilinear_rgba(
     device const uchar *tex_data,
     uint tex_data_bytes,
     device const uint *tex_meta,
@@ -212,18 +214,18 @@ static inline float3 bb_sample_tex_bilinear(
     bool force_linear
 ) {
     if (tex_idx < 0 || uint(tex_idx) >= tex_count) {
-        return float3(1.0f);
+        return float4(1.0f);
     }
     uint base_m = uint(tex_idx) * BB_PT_TEX_META_INTS;
     uint byte_offset = tex_meta[base_m];
     uint tw = tex_meta[base_m + 1u];
     uint th = tex_meta[base_m + 2u];
     uint flags = tex_meta[base_m + 3u];
-    if (tw == 0u || th == 0u) return float3(1.0f);
+    if (tw == 0u || th == 0u) return float4(1.0f);
     uint bpp = ((flags & BB_TEX_FLAG_RGB8) != 0u) ? 3u : 4u;
     uint tex_bytes = tw * th * bpp;
     if (byte_offset > tex_data_bytes || tex_bytes > tex_data_bytes - byte_offset) {
-        return float3(1.0f);
+        return float4(1.0f);
     }
 
     float u = uv.x - floor(uv.x);
@@ -244,13 +246,25 @@ static inline float3 bb_sample_tex_bilinear(
     uint iy1 = (iy0 + 1u < th) ? (iy0 + 1u) : 0u;
 
     bool is_linear = force_linear || ((flags & BB_TEX_FLAG_LINEAR) != 0u);
-    float3 c00 = bb_tex_fetch_rgb(tex_data, byte_offset, tw, bpp, ix0, iy0, is_linear);
-    float3 c10 = bb_tex_fetch_rgb(tex_data, byte_offset, tw, bpp, ix1, iy0, is_linear);
-    float3 c01 = bb_tex_fetch_rgb(tex_data, byte_offset, tw, bpp, ix0, iy1, is_linear);
-    float3 c11 = bb_tex_fetch_rgb(tex_data, byte_offset, tw, bpp, ix1, iy1, is_linear);
-    float3 cx0 = mix(c00, c10, tx);
-    float3 cx1 = mix(c01, c11, tx);
+    float4 c00 = bb_tex_fetch_rgba(tex_data, byte_offset, tw, bpp, ix0, iy0, is_linear);
+    float4 c10 = bb_tex_fetch_rgba(tex_data, byte_offset, tw, bpp, ix1, iy0, is_linear);
+    float4 c01 = bb_tex_fetch_rgba(tex_data, byte_offset, tw, bpp, ix0, iy1, is_linear);
+    float4 c11 = bb_tex_fetch_rgba(tex_data, byte_offset, tw, bpp, ix1, iy1, is_linear);
+    float4 cx0 = mix(c00, c10, tx);
+    float4 cx1 = mix(c01, c11, tx);
     return mix(cx0, cx1, ty);
+}
+
+static inline float3 bb_sample_tex_bilinear(
+    device const uchar *tex_data,
+    uint tex_data_bytes,
+    device const uint *tex_meta,
+    uint tex_count,
+    int tex_idx,
+    float2 uv,
+    bool force_linear
+) {
+    return bb_sample_tex_bilinear_rgba(tex_data, tex_data_bytes, tex_meta, tex_count, tex_idx, uv, force_linear).xyz;
 }
 
 static inline float3 bb_eval_env(
@@ -357,9 +371,10 @@ static inline bool bb_finalize_hit(
     constant bb_pt_uniforms &u,
     float3 ro,
     float3 rd,
-    thread bb_hit &hit
+    thread bb_hit &hit,
+    bool allow_floor = true
 ) {
-    if ((u.flags & BB_PT_FLAG_FLOOR) != 0u) {
+    if (allow_floor && (u.flags & BB_PT_FLAG_FLOOR) != 0u) {
         float floor_y = params[13];
         if (fabs(rd.y) > 1.0e-6f) {
             float tf = (floor_y - ro.y) / rd.y;
@@ -408,7 +423,8 @@ static inline bool bb_trace_closest(
     float3 ro,
     float3 rd,
     float tmax,
-    thread bb_hit &hit
+    thread bb_hit &hit,
+    bool allow_floor = true
 ) {
     hit.t = tmax;
     hit.u = 0.0f;
@@ -473,7 +489,7 @@ static inline bool bb_trace_closest(
         }
     }
 
-    return bb_finalize_hit(tris, params, u, ro, rd, hit);
+    return bb_finalize_hit(tris, params, u, ro, rd, hit, allow_floor);
 }
 
 static inline bool bb_trace_occluded(
@@ -529,7 +545,8 @@ static inline bool bb_trace_closest_hw(
     float3 ro,
     float3 rd,
     float tmax,
-    thread bb_hit &hit
+    thread bb_hit &hit,
+    bool allow_floor = true
 ) {
     hit.t = tmax;
     hit.u = 0.0f;
@@ -556,7 +573,7 @@ static inline bool bb_trace_closest_hw(
         }
     }
 
-    return bb_finalize_hit(tris, params, u, ro, rd, hit);
+    return bb_finalize_hit(tris, params, u, ro, rd, hit, allow_floor);
 }
 
 static inline bool bb_trace_occluded_hw(
@@ -635,18 +652,30 @@ static inline void bb_eval_hit_material(
     device const uint *tex_meta,
     constant bb_pt_uniforms &u,
     thread float3 &base,
+    thread float &opacity,
+    thread float &tex_alpha,
     thread float &metallic,
     thread float &roughness,
     thread float &coat_weight,
     thread float &coat_roughness,
-    thread float3 &emissive
+    thread float3 &emissive,
+    thread int &alpha_mode,
+    thread float &alpha_cutoff,
+    thread float &transmission,
+    thread float &ior
 ) {
     base = float3(0.76f, 0.78f, 0.82f);
+    opacity = 1.0f;
+    tex_alpha = 1.0f;
     metallic = 0.08f;
     roughness = 0.42f;
     coat_weight = 0.0f;
     coat_roughness = 0.08f;
     emissive = float3(0.0f);
+    alpha_mode = 0;
+    alpha_cutoff = 0.5f;
+    transmission = 0.0f;
+    ior = 1.5f;
 
     if (hit.is_floor != 0) {
         base = float3(0.11f, 0.12f, 0.15f);
@@ -659,17 +688,24 @@ static inline void bb_eval_hit_material(
         if (mi >= 0 && uint(mi) < u.mat_count) {
             device const float *m = mats + uint(mi) * BB_PT_MAT_FLOATS;
             base = float3(m[0], m[1], m[2]);
+            opacity = clamp(m[3], 0.0f, 1.0f);
             metallic = clamp(m[4], 0.0f, 1.0f);
             roughness = clamp(m[5], 0.04f, 1.0f);
             coat_weight = clamp(m[6], 0.0f, 1.0f);
             coat_roughness = clamp(m[7], 0.04f, 1.0f);
             emissive = float3(m[8], m[9], m[10]);
+            alpha_mode = int(m[12] + 0.5f);
+            alpha_cutoff = clamp(m[13], 0.0f, 1.0f);
+            transmission = clamp(m[14], 0.0f, 1.0f);
+            ior = clamp(m[15] > 0.0f ? m[15] : 1.5f, 1.0f, 4.0f);
             int albedo_tex = -1;
             int rough_tex = -1;
             bb_unpack_mat_tex_indices(m[11], albedo_tex, rough_tex);
             if (u.tex_count > 0u) {
                 if (albedo_tex >= 0) {
-                    base *= bb_sample_tex_bilinear(tex_data, u.tex_data_bytes, tex_meta, u.tex_count, albedo_tex, hit.uv, false);
+                    float4 tc = bb_sample_tex_bilinear_rgba(tex_data, u.tex_data_bytes, tex_meta, u.tex_count, albedo_tex, hit.uv, false);
+                    base *= tc.xyz;
+                    tex_alpha = tc.w;
                 }
                 if (rough_tex >= 0) {
                     float3 rsample = bb_sample_tex_bilinear(tex_data, u.tex_data_bytes, tex_meta, u.tex_count, rough_tex, hit.uv, true);
@@ -679,6 +715,152 @@ static inline void bb_eval_hit_material(
         }
     }
 }
+
+static inline bool bb_shadow_step_transmittance(
+    thread const bb_hit &hit,
+    device const int *tri_mats,
+    device const float *mats,
+    device const uchar *tex_data,
+    device const uint *tex_meta,
+    constant bb_pt_uniforms &u,
+    thread float3 &trans
+) {
+    int mi = (u.mat_count > 0u) ? tri_mats[hit.tri_idx] : -1;
+    if (mi < 0 || uint(mi) >= u.mat_count) {
+        trans = float3(0.0f);
+        return false;
+    }
+    device const float *m = mats + uint(mi) * BB_PT_MAT_FLOATS;
+    int alpha_mode = int(m[12] + 0.5f);
+    float alpha_cutoff = clamp(m[13], 0.0f, 1.0f);
+    float transmission = clamp(m[14], 0.0f, 1.0f);
+    if (alpha_mode == 0 && transmission <= 0.01f) {
+        trans = float3(0.0f);
+        return false;
+    }
+    float3 base = float3(m[0], m[1], m[2]);
+    float opacity = clamp(m[3], 0.0f, 1.0f);
+    float tex_alpha = 1.0f;
+    int albedo_tex = -1;
+    int rough_tex = -1;
+    bb_unpack_mat_tex_indices(m[11], albedo_tex, rough_tex);
+    if (u.tex_count > 0u && albedo_tex >= 0) {
+        float4 tc = bb_sample_tex_bilinear_rgba(tex_data, u.tex_data_bytes, tex_meta, u.tex_count, albedo_tex, hit.uv, false);
+        base *= tc.xyz;
+        tex_alpha = tc.w;
+    }
+    float eff_alpha = clamp(opacity * tex_alpha, 0.0f, 1.0f);
+    if (alpha_mode == 1) {
+        if (eff_alpha >= alpha_cutoff) {
+            trans = float3(0.0f);
+            return false;
+        }
+        return true;
+    }
+    bool is_tr = (transmission > 0.01f);
+    float eff_opacity = is_tr ? ((1.0f - transmission) * eff_alpha) : eff_alpha;
+    float pass = clamp(1.0f - eff_opacity, 0.0f, 1.0f);
+    if (pass <= 0.005f) {
+        trans = float3(0.0f);
+        return false;
+    }
+    float t_amt = is_tr ? (1.0f - transmission) : eff_alpha;
+    float3 tint = mix(float3(1.0f), base, t_amt);
+    trans *= tint * pass;
+    if (max(trans.x, max(trans.y, trans.z)) < 0.01f) {
+        trans = float3(0.0f);
+        return false;
+    }
+    return true;
+}
+
+static inline float3 bb_trace_shadow_transmittance_sw(
+    device const float *nodes,
+    device const float *tris,
+    device const int *tri_mats,
+    device const float *mats,
+    device const float *params,
+    device const uchar *tex_data,
+    device const uint *tex_meta,
+    constant bb_pt_uniforms &u,
+    float3 ro,
+    float3 rd,
+    float tmax
+) {
+    if (u.node_count == 0u || u.tri_count == 0u) return float3(1.0f);
+    float3 trans = float3(1.0f);
+    float3 cur_o = ro;
+    float rem_t = tmax;
+    const float eps = 1.0e-3f;
+    for (uint skip = 0u; skip < 16u && rem_t > 1.0e-4f; ++skip) {
+        bb_hit hit;
+        if (!bb_trace_closest(nodes, tris, params, u, cur_o, rd, rem_t, hit, false) || hit.tri_idx < 0) {
+            return trans;
+        }
+        if (!bb_shadow_step_transmittance(hit, tri_mats, mats, tex_data, tex_meta, u, trans)) {
+            return float3(0.0f);
+        }
+        float adv = hit.t + eps;
+        cur_o += rd * adv;
+        rem_t -= adv;
+    }
+    return trans;
+}
+
+#ifdef BB_ENABLE_HWRT
+static inline float3 bb_trace_shadow_transmittance_hw(
+    instance_acceleration_structure tlas,
+    device const float *tris,
+    device const int *tri_mats,
+    device const float *mats,
+    device const float *params,
+    device const uchar *tex_data,
+    device const uint *tex_meta,
+    constant bb_pt_uniforms &u,
+    float3 ro,
+    float3 rd,
+    float tmax
+) {
+    if (u.tri_count == 0u || tmax <= 1.0e-4f) return float3(1.0f);
+    float3 trans = float3(1.0f);
+    float3 cur_o = ro;
+    float rem_t = tmax;
+    const float eps = 1.0e-3f;
+    for (uint skip = 0u; skip < 16u && rem_t > 1.0e-4f; ++skip) {
+        ray r;
+        r.origin = cur_o;
+        r.direction = rd;
+        r.min_distance = 1.0e-4f;
+        r.max_distance = rem_t;
+        intersector<triangle_data, instancing> inter;
+        inter.assume_geometry_type(geometry_type::triangle);
+        inter.force_opacity(forced_opacity::opaque);
+        auto res = inter.intersect(r, tlas, 0xFFu);
+        if (res.type != intersection_type::triangle) {
+            return trans;
+        }
+        bb_hit hit;
+        hit.t = res.distance;
+        hit.u = res.triangle_barycentric_coord.x;
+        hit.v = res.triangle_barycentric_coord.y;
+        hit.tri_idx = int(res.primitive_id);
+        hit.is_floor = 0;
+        device const float *tri = tris + uint(hit.tri_idx) * BB_PT_TRI_FLOATS;
+        float w = 1.0f - hit.u - hit.v;
+        hit.uv = float2(
+            tri[18] * w + tri[20] * hit.u + tri[22] * hit.v,
+            tri[19] * w + tri[21] * hit.u + tri[23] * hit.v
+        );
+        if (!bb_shadow_step_transmittance(hit, tri_mats, mats, tex_data, tex_meta, u, trans)) {
+            return float3(0.0f);
+        }
+        float adv = hit.t + eps;
+        cur_o += rd * adv;
+        rem_t -= adv;
+    }
+    return trans;
+}
+#endif
 
 static inline bool bb_sample_nee_light(
     device const float *l,
@@ -840,11 +1022,14 @@ static inline float3 bb_trace_ray_sw(
     out_aov.depth = 1.0e20f;
     out_aov.valid = 0.0f;
 
-    for (uint bounce = 0u; bounce < max_bounces; ++bounce) {
+    uint bounce = 0u;
+    uint alpha_skips = 0u;
+    float glass_alpha_acc = 0.0f;
+    while (bounce < max_bounces) {
         bb_hit hit;
         bool did_hit = bb_trace_closest(nodes, tris, params, u, ro, rd, 1.0e20f, hit);
 
-        if (bounce == 0u) {
+        if (bounce == 0u && alpha_skips == 0u) {
             float vol_density = params[30];
             if (vol_density > 1.0e-5f && u.light_count > 0u) {
                 float t_march_end = did_hit ? min(hit.t, 40.0f) : 40.0f;
@@ -876,11 +1061,12 @@ static inline float3 bb_trace_ray_sw(
                         float span = max(spot_inner - spot_outer, 1.0e-4f);
                         float st = clamp((cos_theta - spot_outer) / span, 0.0f, 1.0f);
                         float cone = st * st * (3.0f - 2.0f * st);
-                        if (!bb_trace_occluded(nodes, tris, u, vp, wi, dist - 0.004f)) {
+                        float3 vsh = bb_trace_shadow_transmittance_sw(nodes, tris, tri_mats, mats, params, tex_data, tex_meta, u, vp, wi, dist - 0.004f);
+                        if (vsh.x > 0.005f || vsh.y > 0.005f || vsh.z > 0.005f) {
                             float cos_ph = dot(rd, -wi);
                             float denom = max(1.0f + g2 - 2.0f * g * cos_ph, 1.0e-3f);
                             float phase = (1.0f - g2) / (4.0f * BB_PI * denom * sqrt(denom));
-                            radiance += lcol * (intensity * cone * phase * vol_density * trans * dt / max(d2, 0.25f));
+                            radiance += (lcol * vsh) * (intensity * cone * phase * vol_density * trans * dt / max(d2, 0.25f));
                         }
                     }
                 }
@@ -890,6 +1076,11 @@ static inline float3 bb_trace_ray_sw(
 
         if (!did_hit) {
             if (bounce == 0u && transparent) {
+                if (glass_alpha_acc > 0.005f) {
+                    out_alpha = clamp(glass_alpha_acc, 0.0f, 1.0f);
+                    radiance += throughput * bb_eval_env(env_rgb, params, u.env_w, u.env_h, rd);
+                    return radiance * exposure;
+                }
                 if (dot(radiance, radiance) <= 1.0e-8f) {
                     out_alpha = 0.0f;
                     return float3(0.0f);
@@ -901,9 +1092,67 @@ static inline float3 bb_trace_ray_sw(
         }
 
         float3 base, emissive;
-        float metallic, roughness, coat_weight, coat_roughness;
+        float opacity, tex_alpha, metallic, roughness, coat_weight, coat_roughness;
+        int alpha_mode;
+        float alpha_cutoff, transmission, ior;
         bb_eval_hit_material(hit, tri_mats, mats, params, tex_data, tex_meta, u,
-                             base, metallic, roughness, coat_weight, coat_roughness, emissive);
+                             base, opacity, tex_alpha, metallic, roughness, coat_weight, coat_roughness, emissive,
+                             alpha_mode, alpha_cutoff, transmission, ior);
+
+        float eff_alpha = clamp(opacity * tex_alpha, 0.0f, 1.0f);
+        if (hit.is_floor == 0 && alpha_mode == 1 && eff_alpha < alpha_cutoff && alpha_skips < 16u) {
+            ro = hit.pos + rd * 0.002f;
+            alpha_skips++;
+            continue;
+        }
+        bool is_transmissive = (hit.is_floor == 0 && transmission > 0.01f);
+        bool is_blend_partial = (hit.is_floor == 0 && alpha_mode == 2 && eff_alpha < 0.99f);
+        if ((is_transmissive || is_blend_partial) && alpha_skips < 16u) {
+            if (!is_transmissive && eff_alpha < 0.02f) {
+                ro = hit.pos + rd * 0.002f;
+                alpha_skips++;
+                continue;
+            }
+            bool is_glass = is_transmissive || (roughness < 0.45f && metallic < 0.25f);
+            if (!is_glass) {
+                if (bb_rng_f32(rng) > eff_alpha) {
+                    ro = hit.pos + rd * 0.002f;
+                    alpha_skips++;
+                    continue;
+                }
+            } else {
+                radiance += throughput * emissive;
+                float f0_s = (ior - 1.0f) / (ior + 1.0f);
+                float f0_d = f0_s * f0_s;
+                float cos_t = clamp(fabs(dot(hit.nrm, rd)), 0.0f, 1.0f);
+                float fres = f0_d + (1.0f - f0_d) * pow(max(1.0f - cos_t, 0.0f), 5.0f);
+                if (!is_transmissive && eff_alpha < 0.06f) {
+                    fres *= clamp((eff_alpha - 0.02f) / 0.04f, 0.0f, 1.0f);
+                }
+                float trans_clear = is_transmissive ? transmission : clamp(1.0f - eff_alpha, 0.0f, 1.0f);
+                if (bounce == 0u) {
+                    glass_alpha_acc = max(glass_alpha_acc, max(fres, 1.0f - trans_clear));
+                }
+                if (bb_rng_f32(rng) < fres) {
+                    float r_eff = clamp(roughness, 0.02f, 0.65f);
+                    float3 h = bb_sample_ggx_half(hit.nrm, r_eff * r_eff, bb_rng_f32(rng), bb_rng_f32(rng));
+                    float3 refl = rd - h * (2.0f * dot(rd, h));
+                    if (dot(refl, hit.nrm) <= 0.0f) {
+                        refl = rd - hit.nrm * (2.0f * dot(rd, hit.nrm));
+                    }
+                    ro = hit.pos + hit.nrm * 0.002f;
+                    rd = bb_norm(refl);
+                    bounce++;
+                    continue;
+                } else {
+                    float3 tint = mix(float3(1.0f), base, 1.0f - trans_clear);
+                    throughput *= tint;
+                    ro = hit.pos + rd * 0.002f;
+                    alpha_skips++;
+                    continue;
+                }
+            }
+        }
 
         if (bounce == 0u) {
             out_aov.albedo = base;
@@ -937,9 +1186,10 @@ static inline float3 bb_trace_ray_sw(
                 if (!bb_sample_nee_light(lights + li * BB_PT_LIGHT_FLOATS, hit.pos, n, rng, wi, dist, geom, intensity, lcol)) {
                     continue;
                 }
-                if (!bb_trace_occluded(nodes, tris, u, hit.pos + n * 0.002f, wi, dist - 0.004f)) {
+                float3 sh_trans = bb_trace_shadow_transmittance_sw(nodes, tris, tri_mats, mats, params, tex_data, tex_meta, u, hit.pos + n * 0.002f, wi, dist - 0.004f);
+                if (sh_trans.x > 0.005f || sh_trans.y > 0.005f || sh_trans.z > 0.005f) {
                     float3 brdf = bb_eval_brdf_ggx(n, v, wi, base, metallic, roughness, f0, coat_weight, coat_roughness);
-                    radiance += throughput * (lcol * (intensity * geom * light_weight)) * brdf;
+                    radiance += throughput * (lcol * sh_trans * (intensity * geom * light_weight)) * brdf;
                 }
             }
         } else {
@@ -948,8 +1198,11 @@ static inline float3 bb_trace_ray_sw(
                 0.78f + (bb_rng_f32(rng) - 0.5f) * 0.16f,
                 0.42f + (bb_rng_f32(rng) - 0.5f) * 0.16f
             ));
-            if (dot(n, kdir) > 0.0f && !bb_trace_occluded(nodes, tris, u, hit.pos + n * 0.002f, kdir, 1.0e20f)) {
-                radiance += throughput * bb_eval_fallback_key(n, v, kdir, base, metallic, roughness, f0, coat_weight, coat_roughness);
+            if (dot(n, kdir) > 0.0f) {
+                float3 sh_trans = bb_trace_shadow_transmittance_sw(nodes, tris, tri_mats, mats, params, tex_data, tex_meta, u, hit.pos + n * 0.002f, kdir, 1.0e20f);
+                if (sh_trans.x > 0.005f || sh_trans.y > 0.005f || sh_trans.z > 0.005f) {
+                    radiance += throughput * sh_trans * bb_eval_fallback_key(n, v, kdir, base, metallic, roughness, f0, coat_weight, coat_roughness);
+                }
             }
         }
 
@@ -957,6 +1210,7 @@ static inline float3 bb_trace_ray_sw(
         if (!bb_sample_next_bounce(rd, n, v, base, metallic, roughness, f0, bounce, rng, throughput, next_rd)) break;
         ro = hit.pos + n * 0.002f;
         rd = bb_norm(next_rd);
+        bounce++;
     }
 
     return radiance * exposure;
@@ -993,11 +1247,14 @@ static inline float3 bb_trace_ray_hw(
     out_aov.depth = 1.0e20f;
     out_aov.valid = 0.0f;
 
-    for (uint bounce = 0u; bounce < max_bounces; ++bounce) {
+    uint bounce = 0u;
+    uint alpha_skips = 0u;
+    float glass_alpha_acc = 0.0f;
+    while (bounce < max_bounces) {
         bb_hit hit;
         bool did_hit = bb_trace_closest_hw(tlas, tris, params, u, ro, rd, 1.0e20f, hit);
 
-        if (bounce == 0u) {
+        if (bounce == 0u && alpha_skips == 0u) {
             float vol_density = params[30];
             if (vol_density > 1.0e-5f && u.light_count > 0u) {
                 float t_march_end = did_hit ? min(hit.t, 40.0f) : 40.0f;
@@ -1029,11 +1286,12 @@ static inline float3 bb_trace_ray_hw(
                         float span = max(spot_inner - spot_outer, 1.0e-4f);
                         float st = clamp((cos_theta - spot_outer) / span, 0.0f, 1.0f);
                         float cone = st * st * (3.0f - 2.0f * st);
-                        if (!bb_trace_occluded_hw(tlas, u, vp, wi, dist - 0.004f)) {
+                        float3 vsh = bb_trace_shadow_transmittance_hw(tlas, tris, tri_mats, mats, params, tex_data, tex_meta, u, vp, wi, dist - 0.004f);
+                        if (vsh.x > 0.005f || vsh.y > 0.005f || vsh.z > 0.005f) {
                             float cos_ph = dot(rd, -wi);
                             float denom = max(1.0f + g2 - 2.0f * g * cos_ph, 1.0e-3f);
                             float phase = (1.0f - g2) / (4.0f * BB_PI * denom * sqrt(denom));
-                            radiance += lcol * (intensity * cone * phase * vol_density * trans * dt / max(d2, 0.25f));
+                            radiance += (lcol * vsh) * (intensity * cone * phase * vol_density * trans * dt / max(d2, 0.25f));
                         }
                     }
                 }
@@ -1043,6 +1301,11 @@ static inline float3 bb_trace_ray_hw(
 
         if (!did_hit) {
             if (bounce == 0u && transparent) {
+                if (glass_alpha_acc > 0.005f) {
+                    out_alpha = clamp(glass_alpha_acc, 0.0f, 1.0f);
+                    radiance += throughput * bb_eval_env(env_rgb, params, u.env_w, u.env_h, rd);
+                    return radiance * exposure;
+                }
                 if (dot(radiance, radiance) <= 1.0e-8f) {
                     out_alpha = 0.0f;
                     return float3(0.0f);
@@ -1054,9 +1317,67 @@ static inline float3 bb_trace_ray_hw(
         }
 
         float3 base, emissive;
-        float metallic, roughness, coat_weight, coat_roughness;
+        float opacity, tex_alpha, metallic, roughness, coat_weight, coat_roughness;
+        int alpha_mode;
+        float alpha_cutoff, transmission, ior;
         bb_eval_hit_material(hit, tri_mats, mats, params, tex_data, tex_meta, u,
-                             base, metallic, roughness, coat_weight, coat_roughness, emissive);
+                             base, opacity, tex_alpha, metallic, roughness, coat_weight, coat_roughness, emissive,
+                             alpha_mode, alpha_cutoff, transmission, ior);
+
+        float eff_alpha = clamp(opacity * tex_alpha, 0.0f, 1.0f);
+        if (hit.is_floor == 0 && alpha_mode == 1 && eff_alpha < alpha_cutoff && alpha_skips < 16u) {
+            ro = hit.pos + rd * 0.002f;
+            alpha_skips++;
+            continue;
+        }
+        bool is_transmissive = (hit.is_floor == 0 && transmission > 0.01f);
+        bool is_blend_partial = (hit.is_floor == 0 && alpha_mode == 2 && eff_alpha < 0.99f);
+        if ((is_transmissive || is_blend_partial) && alpha_skips < 16u) {
+            if (!is_transmissive && eff_alpha < 0.02f) {
+                ro = hit.pos + rd * 0.002f;
+                alpha_skips++;
+                continue;
+            }
+            bool is_glass = is_transmissive || (roughness < 0.45f && metallic < 0.25f);
+            if (!is_glass) {
+                if (bb_rng_f32(rng) > eff_alpha) {
+                    ro = hit.pos + rd * 0.002f;
+                    alpha_skips++;
+                    continue;
+                }
+            } else {
+                radiance += throughput * emissive;
+                float f0_s = (ior - 1.0f) / (ior + 1.0f);
+                float f0_d = f0_s * f0_s;
+                float cos_t = clamp(fabs(dot(hit.nrm, rd)), 0.0f, 1.0f);
+                float fres = f0_d + (1.0f - f0_d) * pow(max(1.0f - cos_t, 0.0f), 5.0f);
+                if (!is_transmissive && eff_alpha < 0.06f) {
+                    fres *= clamp((eff_alpha - 0.02f) / 0.04f, 0.0f, 1.0f);
+                }
+                float trans_clear = is_transmissive ? transmission : clamp(1.0f - eff_alpha, 0.0f, 1.0f);
+                if (bounce == 0u) {
+                    glass_alpha_acc = max(glass_alpha_acc, max(fres, 1.0f - trans_clear));
+                }
+                if (bb_rng_f32(rng) < fres) {
+                    float r_eff = clamp(roughness, 0.02f, 0.65f);
+                    float3 h = bb_sample_ggx_half(hit.nrm, r_eff * r_eff, bb_rng_f32(rng), bb_rng_f32(rng));
+                    float3 refl = rd - h * (2.0f * dot(rd, h));
+                    if (dot(refl, hit.nrm) <= 0.0f) {
+                        refl = rd - hit.nrm * (2.0f * dot(rd, hit.nrm));
+                    }
+                    ro = hit.pos + hit.nrm * 0.002f;
+                    rd = bb_norm(refl);
+                    bounce++;
+                    continue;
+                } else {
+                    float3 tint = mix(float3(1.0f), base, 1.0f - trans_clear);
+                    throughput *= tint;
+                    ro = hit.pos + rd * 0.002f;
+                    alpha_skips++;
+                    continue;
+                }
+            }
+        }
 
         if (bounce == 0u) {
             out_aov.albedo = base;
@@ -1090,9 +1411,10 @@ static inline float3 bb_trace_ray_hw(
                 if (!bb_sample_nee_light(lights + li * BB_PT_LIGHT_FLOATS, hit.pos, n, rng, wi, dist, geom, intensity, lcol)) {
                     continue;
                 }
-                if (!bb_trace_occluded_hw(tlas, u, hit.pos + n * 0.002f, wi, dist - 0.004f)) {
+                float3 sh_trans = bb_trace_shadow_transmittance_hw(tlas, tris, tri_mats, mats, params, tex_data, tex_meta, u, hit.pos + n * 0.002f, wi, dist - 0.004f);
+                if (sh_trans.x > 0.005f || sh_trans.y > 0.005f || sh_trans.z > 0.005f) {
                     float3 brdf = bb_eval_brdf_ggx(n, v, wi, base, metallic, roughness, f0, coat_weight, coat_roughness);
-                    radiance += throughput * (lcol * (intensity * geom * light_weight)) * brdf;
+                    radiance += throughput * (lcol * sh_trans * (intensity * geom * light_weight)) * brdf;
                 }
             }
         } else {
@@ -1101,8 +1423,11 @@ static inline float3 bb_trace_ray_hw(
                 0.78f + (bb_rng_f32(rng) - 0.5f) * 0.16f,
                 0.42f + (bb_rng_f32(rng) - 0.5f) * 0.16f
             ));
-            if (dot(n, kdir) > 0.0f && !bb_trace_occluded_hw(tlas, u, hit.pos + n * 0.002f, kdir, 1.0e20f)) {
-                radiance += throughput * bb_eval_fallback_key(n, v, kdir, base, metallic, roughness, f0, coat_weight, coat_roughness);
+            if (dot(n, kdir) > 0.0f) {
+                float3 sh_trans = bb_trace_shadow_transmittance_hw(tlas, tris, tri_mats, mats, params, tex_data, tex_meta, u, hit.pos + n * 0.002f, kdir, 1.0e20f);
+                if (sh_trans.x > 0.005f || sh_trans.y > 0.005f || sh_trans.z > 0.005f) {
+                    radiance += throughput * sh_trans * bb_eval_fallback_key(n, v, kdir, base, metallic, roughness, f0, coat_weight, coat_roughness);
+                }
             }
         }
 
@@ -1110,6 +1435,7 @@ static inline float3 bb_trace_ray_hw(
         if (!bb_sample_next_bounce(rd, n, v, base, metallic, roughness, f0, bounce, rng, throughput, next_rd)) break;
         ro = hit.pos + n * 0.002f;
         rd = bb_norm(next_rd);
+        bounce++;
     }
 
     return radiance * exposure;

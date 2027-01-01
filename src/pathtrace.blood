@@ -71,6 +71,11 @@ pub struct PtMatExt {
     pub packed_mr: bool,        // true if glTF packed metallicRoughness (G=rough, B=metal)
     pub coat_weight: f64,
     pub coat_roughness: f64,
+    pub alpha_mode: u32,        // 0 = OPAQUE, 1 = MASK, 2 = BLEND
+    pub alpha_cutoff: f64,      // default 0.5
+    pub double_sided: bool,
+    pub transmission: f64,      // 0..1
+    pub ior: f64,               // default 1.5
 }
 
 pub fn PtMatExt.default() -> PtMatExt {
@@ -81,6 +86,11 @@ pub fn PtMatExt.default() -> PtMatExt {
         packed_mr: false,
         coat_weight: 0.0,
         coat_roughness: 0.08,
+        alpha_mode: 0u32,
+        alpha_cutoff: 0.5,
+        double_sided: false,
+        transmission: 0.0,
+        ior: 1.5,
     }
 }
 
@@ -880,18 +890,31 @@ pub fn pack_bvh_tris_f32(bvh: PtBvh) -> (Vec<f32>, Vec<i32>) {
     (tf, tm)
 }
 
-// Pack materials as 12 f32/mat: base.rgba, metallic, roughness, coat_w, coat_r, emissive.rgb, tex_idx.
+// Pack materials as 16 f32/mat:
+//   base.rgba, metallic, roughness, coat_w, coat_r, emissive.rgb, tex_idx,
+//   alpha_mode, alpha_cutoff, transmission, ior.
 pub fn pack_materials_f32(sc: blender_blood.render.RenderScene, extras: PtSceneExtras) -> Vec<f32> {
-    let out = Vec.with_capacity<f32>(sc.materials.len() * 12u64)
+    let out = Vec.with_capacity<f32>(sc.materials.len() * 16u64)
     let i: u64 = 0u64
     while i < sc.materials.len() {
         let m = sc.materials[i]
-        let cw = if i < extras.mat_exts.len() { extras.mat_exts[i].coat_weight } else { 0.0 }
-        let cr = if i < extras.mat_exts.len() { extras.mat_exts[i].coat_roughness } else { 0.08 }
+        let has_ext = i < extras.mat_exts.len()
+        let cw = if has_ext { extras.mat_exts[i].coat_weight } else { m.coat_weight }
+        let cr = if has_ext { extras.mat_exts[i].coat_roughness } else { m.coat_roughness }
+        let opacity = if std.f64.abs(m.alpha - 1.0) > 1.0e-5 && std.f64.abs(m.base_color[3u64] - 1.0) <= 1.0e-5 {
+            blender_blood.math3d.clamp_f64(m.alpha, 0.0, 1.0)
+        } else {
+            blender_blood.math3d.clamp_f64(m.base_color[3u64], 0.0, 1.0)
+        }
+        let amode = if has_ext && extras.mat_exts[i].alpha_mode > 0u32 { extras.mat_exts[i].alpha_mode } else { m.alpha_mode }
+        let acut = if has_ext && std.f64.abs(extras.mat_exts[i].alpha_cutoff - 0.5) > 1.0e-5 { extras.mat_exts[i].alpha_cutoff } else { m.alpha_cutoff }
+        let trans = if has_ext && extras.mat_exts[i].transmission > 0.0 { extras.mat_exts[i].transmission } else { m.transmission }
+        let ior_v = if has_ext && std.f64.abs(extras.mat_exts[i].ior - 1.5) > 1.0e-5 { extras.mat_exts[i].ior } else { m.ior }
+        let safe_ior = blender_blood.math3d.clamp_f64(if ior_v <= 0.0 { 1.5 } else { ior_v }, 1.0, 4.0)
         out.push(m.base_color[0u64].to_f32())
         out.push(m.base_color[1u64].to_f32())
         out.push(m.base_color[2u64].to_f32())
-        out.push(m.base_color[3u64].to_f32())
+        out.push(opacity.to_f32())
         out.push(m.metallic.to_f32())
         out.push(m.roughness.to_f32())
         out.push(cw.to_f32())
@@ -900,6 +923,10 @@ pub fn pack_materials_f32(sc: blender_blood.render.RenderScene, extras: PtSceneE
         out.push(m.emissive[1u64].to_f32())
         out.push(m.emissive[2u64].to_f32())
         out.push(m.tex_idx.to_f32())
+        out.push(amode.to_f32())
+        out.push(blender_blood.math3d.clamp_f64(acut, 0.0, 1.0).to_f32())
+        out.push(blender_blood.math3d.clamp_f64(trans, 0.0, 1.0).to_f32())
+        out.push(safe_ior.to_f32())
         i = i + 1u64
     }
     out
@@ -1182,6 +1209,143 @@ priv fn sample_rgba_bilinear_raw(
     (r, g, b)
 }
 
+priv fn sample_srgb_bilinear_rgba(
+    img: blender_blood.png_decode.RgbaImage,
+    lut: [f64],
+    u: f64,
+    v: f64,
+    flip_v: bool,
+) -> (f64, f64, f64, f64) {
+    let wf = img.width.to_f64()
+    let hf = img.height.to_f64()
+    let w_u = img.width.to_u64()
+    let wi = img.width.to_i64()
+    let hi = img.height.to_i64()
+    let uu = frac(u)
+    let vv_raw = frac(v)
+    let vv = if flip_v { 1.0 - vv_raw } else { vv_raw }
+    let fx = uu * wf - 0.5
+    let fy = vv * hf - 0.5
+    let x0_i = std.f64.floor(fx).to_i64()
+    let y0_i = std.f64.floor(fy).to_i64()
+    let tx = fx - x0_i.to_f64()
+    let ty = fy - y0_i.to_f64()
+    let x0 = if x0_i < 0i64 { 0i64 } else if x0_i >= wi { wi - 1i64 } else { x0_i }
+    let y0 = if y0_i < 0i64 { 0i64 } else if y0_i >= hi { hi - 1i64 } else { y0_i }
+    let x1 = if x0 + 1i64 >= wi { x0 } else { x0 + 1i64 }
+    let y1 = if y0 + 1i64 >= hi { y0 } else { y0 + 1i64 }
+    let i00 = (y0.to_u64() * w_u + x0.to_u64()) * 4u64
+    let i10 = (y0.to_u64() * w_u + x1.to_u64()) * 4u64
+    let i01 = (y1.to_u64() * w_u + x0.to_u64()) * 4u64
+    let i11 = (y1.to_u64() * w_u + x1.to_u64()) * 4u64
+    let w00 = (1.0 - tx) * (1.0 - ty)
+    let w10 = tx * (1.0 - ty)
+    let w01 = (1.0 - tx) * ty
+    let w11 = tx * ty
+    let r = lut[img.pixels[i00].to_u64()] * w00 + lut[img.pixels[i10].to_u64()] * w10 + lut[img.pixels[i01].to_u64()] * w01 + lut[img.pixels[i11].to_u64()] * w11
+    let g = lut[img.pixels[i00 + 1u64].to_u64()] * w00 + lut[img.pixels[i10 + 1u64].to_u64()] * w10 + lut[img.pixels[i01 + 1u64].to_u64()] * w01 + lut[img.pixels[i11 + 1u64].to_u64()] * w11
+    let b = lut[img.pixels[i00 + 2u64].to_u64()] * w00 + lut[img.pixels[i10 + 2u64].to_u64()] * w10 + lut[img.pixels[i01 + 2u64].to_u64()] * w01 + lut[img.pixels[i11 + 2u64].to_u64()] * w11
+    let a = (img.pixels[i00 + 3u64].to_f64() * w00 + img.pixels[i10 + 3u64].to_f64() * w10 + img.pixels[i01 + 3u64].to_f64() * w01 + img.pixels[i11 + 3u64].to_f64() * w11) / 255.0
+    (r, g, b, a)
+}
+
+priv fn mat_effective_opacity(m: blender_blood.render.RenderMaterial) -> f64 {
+    let raw = if std.f64.abs(m.alpha - 1.0) > 1.0e-5 && std.f64.abs(m.base_color[3u64] - 1.0) <= 1.0e-5 {
+        m.alpha
+    } else {
+        m.base_color[3u64]
+    }
+    blender_blood.math3d.clamp_f64(raw, 0.0, 1.0)
+}
+
+// Compute RGB shadow transmittance in [0, 1] through MASK cutouts and BLEND / transmissive glass.
+pub fn trace_shadow_transmittance(
+    nodes: [PtNode],
+    tris: [PtTri],
+    sc: blender_blood.render.RenderScene,
+    extras: PtSceneExtras,
+    srgb_lut: [f64],
+    origin: blender_blood.math3d.Vec3,
+    dir: blender_blood.math3d.Vec3,
+    min_t: f64,
+    max_t: f64,
+) -> blender_blood.math3d.Vec3 {
+    let trans = blender_blood.math3d.VEC3_ONE
+    let cur_o = origin
+    let rem_t = max_t
+    let skip: u32 = 0u32
+    while skip < 16u32 && rem_t > min_t {
+        let h = trace_bvh_closest(nodes, tris, cur_o, dir, min_t, rem_t)
+        if h.tri_idx < 0i64 {
+            return trans
+        }
+        let tri = tris[h.tri_idx.to_u64()]
+        let mat_idx = tri.mat_idx
+        if mat_idx < 0i32 || mat_idx.to_u64() >= sc.materials.len() {
+            return blender_blood.math3d.VEC3_ZERO
+        }
+        let mu = mat_idx.to_u64()
+        let m = sc.materials[mu]
+        let amode = m.alpha_mode
+        let acut = m.alpha_cutoff
+        let transm = m.transmission
+        if mu < extras.mat_exts.len() {
+            let ext = extras.mat_exts[mu]
+            if ext.alpha_mode > 0u32 { amode = ext.alpha_mode }
+            if std.f64.abs(ext.alpha_cutoff - 0.5) > 1.0e-5 { acut = ext.alpha_cutoff }
+            if ext.transmission > 0.0 { transm = ext.transmission }
+        }
+        if amode == 0u32 && transm <= 0.01 {
+            return blender_blood.math3d.VEC3_ZERO
+        }
+        let base = blender_blood.math3d.Vec3.new(m.base_color[0u64], m.base_color[1u64], m.base_color[2u64])
+        let tex_a: f64 = 1.0
+        if m.tex_idx >= 0i64 && m.tex_idx.to_u64() < sc.textures.len() {
+            let timg = sc.textures[m.tex_idx.to_u64()]
+            if !timg.is_empty() {
+                let w0 = 1.0 - h.u - h.v
+                let uv_u = tri.uv0.x * w0 + tri.uv1.x * h.u + tri.uv2.x * h.v
+                let uv_v = tri.uv0.y * w0 + tri.uv1.y * h.u + tri.uv2.y * h.v
+                let (tr, tg, tb, ta) = sample_srgb_bilinear_rgba(timg, srgb_lut, uv_u, uv_v, sc.flip_v)
+                base = base.mul_comp(blender_blood.math3d.Vec3.new(tr, tg, tb))
+                tex_a = ta
+            }
+        }
+        let eff_a = blender_blood.math3d.clamp_f64(mat_effective_opacity(m) * tex_a, 0.0, 1.0)
+        if amode == 1u32 {
+            if eff_a >= acut {
+                return blender_blood.math3d.VEC3_ZERO
+            }
+        } else {
+            let is_tr = transm > 0.01
+            let eff_opacity = if is_tr {
+                (1.0 - blender_blood.math3d.clamp_f64(transm, 0.0, 1.0)) * eff_a
+            } else {
+                eff_a
+            }
+            let pass = blender_blood.math3d.clamp_f64(1.0 - eff_opacity, 0.0, 1.0)
+            if pass <= 0.005 {
+                return blender_blood.math3d.VEC3_ZERO
+            }
+            let t_amt = if is_tr { 1.0 - blender_blood.math3d.clamp_f64(transm, 0.0, 1.0) } else { eff_a }
+            let tint = blender_blood.math3d.Vec3.new(
+                blender_blood.math3d.lerp_f64(1.0, base.x, t_amt),
+                blender_blood.math3d.lerp_f64(1.0, base.y, t_amt),
+                blender_blood.math3d.lerp_f64(1.0, base.z, t_amt),
+            )
+            trans = trans.mul_comp(tint.scale(pass))
+            if std.f64.max(trans.x, std.f64.max(trans.y, trans.z)) < 0.01 {
+                return blender_blood.math3d.VEC3_ZERO
+            }
+        }
+        let advance = h.t + min_t
+        cur_o = cur_o.add(dir.scale(advance))
+        rem_t = rem_t - advance
+        skip = skip + 1u32
+    }
+    trans
+}
+
 priv fn sample_srgb_bilinear(
     img: blender_blood.png_decode.RgbaImage,
     lut: [f64],
@@ -1406,6 +1570,9 @@ priv fn clamp_radiance(v: blender_blood.math3d.Vec3, max_lum: f64) -> blender_bl
 priv fn eval_direct_lights(
     nodes: [PtNode],
     tris: [PtTri],
+    sc: blender_blood.render.RenderScene,
+    extras: PtSceneExtras,
+    srgb_lut: [f64],
     lights: [AreaLight],
     hit_p: blender_blood.math3d.Vec3,
     n: blender_blood.math3d.Vec3,
@@ -1433,7 +1600,8 @@ priv fn eval_direct_lights(
         if ndotl <= 0.0 { continue }
         let cos_l = l.dir.dot(wi.neg())
         if cos_l <= 0.01 { continue }
-        if trace_bvh_any(nodes, tris, shadow_origin, wi, bias, dist - bias * 2.0) {
+        let sh_trans = trace_shadow_transmittance(nodes, tris, sc, extras, srgb_lut, shadow_origin, wi, bias, dist - bias * 2.0)
+        if sh_trans.x <= 0.001 && sh_trans.y <= 0.001 && sh_trans.z <= 0.001 {
             continue
         }
         let area = 4.0 * l.half_w * l.half_h
@@ -1441,7 +1609,7 @@ priv fn eval_direct_lights(
         let solid_angle = (area * cos_l) / (dist2 + area * 0.35)
         let brdf = eval_cook_torrance(n, wo, wi, albedo, metallic, roughness, coat_w, coat_r)
         let irrad = std.f64.min(l.intensity * solid_angle, 8.0)
-        let lc = blender_blood.math3d.Vec3.new(l.color[0u64], l.color[1u64], l.color[2u64]).scale(irrad * ndotl)
+        let lc = blender_blood.math3d.Vec3.new(l.color[0u64], l.color[1u64], l.color[2u64]).mul_comp(sh_trans).scale(irrad * ndotl)
         sum = sum.add(brdf.mul_comp(lc))
     }
     sum
@@ -1476,6 +1644,8 @@ priv fn trace_path(
     let aov_depth: f64 = 1.0e20
     let max_bounces = opts.bounces
     let bounce: u32 = 0u32
+    let alpha_skips: u32 = 0u32
+    let glass_alpha_acc: f64 = 0.0
 
     while bounce <= max_bounces {
         let hit = trace_scene_closest(
@@ -1485,10 +1655,13 @@ priv fn trace_path(
         if hit.tri_idx == -1i64 {
             if bounce == 0u32 {
                 if opts.transparent_bg {
-                    alpha = 0.0
+                    alpha = blender_blood.math3d.clamp_f64(glass_alpha_acc, 0.0, 1.0)
+                    if glass_alpha_acc > 0.005 {
+                        radiance = radiance.add(throughput.mul_comp(sample_env(env, rd)))
+                    }
                 } else {
                     alpha = 1.0
-                    radiance = radiance.add(eval_backdrop(rd, opts))
+                    radiance = radiance.add(throughput.mul_comp(eval_backdrop(rd, opts)))
                 }
             } else {
                 radiance = radiance.add(throughput.mul_comp(sample_env(env, rd)))
@@ -1508,6 +1681,12 @@ priv fn trace_path(
         let coat_r: f64 = 0.08
         let emissive = blender_blood.math3d.VEC3_ZERO
         let floor_fade: f64 = 1.0
+        let mat_opacity: f64 = 1.0
+        let tex_alpha: f64 = 1.0
+        let alpha_mode: u32 = 0u32
+        let alpha_cutoff: f64 = 0.5
+        let transmission: f64 = 0.0
+        let ior: f64 = 1.5
 
         if is_floor {
             n = blender_blood.math3d.VEC3_Y
@@ -1534,20 +1713,32 @@ priv fn trace_path(
                 let mu = mat_idx.to_u64()
                 let m = sc.materials[mu]
                 albedo = blender_blood.math3d.Vec3.new(m.base_color[0u64], m.base_color[1u64], m.base_color[2u64])
+                mat_opacity = mat_effective_opacity(m)
                 metallic = m.metallic
                 roughness = m.roughness
+                coat_w = m.coat_weight
+                coat_r = m.coat_roughness
                 emissive = blender_blood.math3d.Vec3.new(m.emissive[0u64], m.emissive[1u64], m.emissive[2u64])
+                alpha_mode = m.alpha_mode
+                alpha_cutoff = m.alpha_cutoff
+                transmission = m.transmission
+                ior = if m.ior > 0.0 { m.ior } else { 1.5 }
                 if m.tex_idx >= 0i64 && m.tex_idx.to_u64() < sc.textures.len() {
                     let timg = sc.textures[m.tex_idx.to_u64()]
                     if !timg.is_empty() {
-                        let (tr, tg, tb) = sample_srgb_bilinear(timg, srgb_lut, uv_u, uv_v, sc.flip_v)
+                        let (tr, tg, tb, ta) = sample_srgb_bilinear_rgba(timg, srgb_lut, uv_u, uv_v, sc.flip_v)
                         albedo = albedo.mul_comp(blender_blood.math3d.Vec3.new(tr, tg, tb))
+                        tex_alpha = ta
                     }
                 }
                 if mu < extras.mat_exts.len() {
                     let ext = extras.mat_exts[mu]
                     coat_w = ext.coat_weight
                     coat_r = ext.coat_roughness
+                    if ext.alpha_mode > 0u32 { alpha_mode = ext.alpha_mode }
+                    if std.f64.abs(ext.alpha_cutoff - 0.5) > 1.0e-5 { alpha_cutoff = ext.alpha_cutoff }
+                    if ext.transmission > 0.0 { transmission = ext.transmission }
+                    if std.f64.abs(ext.ior - 1.5) > 1.0e-5 { ior = ext.ior }
                     if ext.roughness_tex_idx >= 0i64 && ext.roughness_tex_idx.to_u64() < extras.extra_textures.len() {
                         let rimg = extras.extra_textures[ext.roughness_tex_idx.to_u64()]
                         if !rimg.is_empty() {
@@ -1581,6 +1772,80 @@ priv fn trace_path(
 
         roughness = blender_blood.math3d.clamp_f64(roughness, 0.04, 1.0)
         metallic = blender_blood.math3d.clamp_f64(metallic, 0.0, 1.0)
+        let eff_alpha = blender_blood.math3d.clamp_f64(mat_opacity * tex_alpha, 0.0, 1.0)
+
+        // MASK cutout: straight pass-through when alpha < alphaCutoff
+        if !is_floor && alpha_mode == 1u32 && eff_alpha < alpha_cutoff && alpha_skips < 16u32 {
+            ro = hit_p.add(rd.scale(bias))
+            alpha_skips = alpha_skips + 1u32
+            continue
+        }
+
+        // BLEND or transmissive glass / acrylic
+        let is_transmissive = !is_floor && transmission > 0.01
+        let is_blend_partial = !is_floor && alpha_mode == 2u32 && eff_alpha < 0.99
+        if (is_transmissive || is_blend_partial) && alpha_skips < 16u32 {
+            if !is_transmissive && eff_alpha < 0.02 {
+                ro = hit_p.add(rd.scale(bias))
+                alpha_skips = alpha_skips + 1u32
+                continue
+            }
+            let is_glass = is_transmissive || (roughness < 0.45 && metallic < 0.25)
+            if !is_glass {
+                // Non-transmissive matte BLEND decal / soft cutout: stochastic alpha pass-through
+                if rng_f64(mut rng) > eff_alpha {
+                    ro = hit_p.add(rd.scale(bias))
+                    alpha_skips = alpha_skips + 1u32
+                    continue
+                }
+            } else {
+                // Thin-walled architectural / automotive glass & acrylic
+                if emissive.length_sq() > 1.0e-8 {
+                    radiance = radiance.add(throughput.mul_comp(emissive))
+                }
+                let safe_ior = blender_blood.math3d.clamp_f64(if ior <= 0.0 { 1.5 } else { ior }, 1.0, 4.0)
+                let f0_s = (safe_ior - 1.0) / (safe_ior + 1.0)
+                let f0_d = f0_s * f0_s
+                let cos_t = blender_blood.math3d.clamp_f64(std.f64.abs(n.dot(wo)), 0.0, 1.0)
+                let fres = f0_d + (1.0 - f0_d) * std.f64.pow(std.f64.max(1.0 - cos_t, 0.0), 5.0)
+                if !is_transmissive && eff_alpha < 0.06 {
+                    fres = fres * blender_blood.math3d.clamp_f64((eff_alpha - 0.02) / 0.04, 0.0, 1.0)
+                }
+                let trans_clear = if is_transmissive {
+                    blender_blood.math3d.clamp_f64(transmission, 0.0, 1.0)
+                } else {
+                    blender_blood.math3d.clamp_f64(1.0 - eff_alpha, 0.0, 1.0)
+                }
+                if bounce == 0u32 {
+                    glass_alpha_acc = std.f64.max(glass_alpha_acc, std.f64.max(fres, 1.0 - trans_clear))
+                }
+                if rng_f64(mut rng) < fres {
+                    // Glossy Fresnel specular reflection
+                    let r_eff = blender_blood.math3d.clamp_f64(roughness, 0.02, 0.65)
+                    let h = sample_ggx_vndf(n, wo, r_eff * r_eff, rng_f64(mut rng), rng_f64(mut rng))
+                    let refl = wo.neg().sub(h.scale(2.0 * wo.neg().dot(h))).normalize()
+                    if n.dot(refl) <= 0.0 {
+                        refl = wo.neg().sub(n.scale(2.0 * wo.neg().dot(n))).normalize()
+                    }
+                    ro = hit_p.add(n.scale(bias))
+                    rd = refl
+                    bounce = bounce + 1u32
+                    continue
+                } else {
+                    // Straight-through thin-walled transmission tinted by mix(1, base, 1 - transmission_clear)
+                    let tint_amt = 1.0 - trans_clear
+                    let tint = blender_blood.math3d.Vec3.new(
+                        blender_blood.math3d.lerp_f64(1.0, albedo.x, tint_amt),
+                        blender_blood.math3d.lerp_f64(1.0, albedo.y, tint_amt),
+                        blender_blood.math3d.lerp_f64(1.0, albedo.z, tint_amt),
+                    )
+                    throughput = throughput.mul_comp(tint)
+                    ro = hit_p.add(rd.scale(bias))
+                    alpha_skips = alpha_skips + 1u32
+                    continue
+                }
+            }
+        }
 
         if bounce == 0u32 {
             aov_albedo = albedo
@@ -1602,9 +1867,9 @@ priv fn trace_path(
                     let wi = tl.scale(1.0 / dist)
                     if n.dot(wi) <= 0.0 { continue }
                     total_l = total_l + 1.0
-                    if trace_bvh_any(nodes, tris, so, wi, bias, dist - bias * 2.0) {
-                        shadow_hits = shadow_hits + 1.0
-                    }
+                    let st = trace_shadow_transmittance(nodes, tris, sc, extras, srgb_lut, so, wi, bias, dist - bias * 2.0)
+                    let st_lum = 0.2126 * st.x + 0.7152 * st.y + 0.0722 * st.z
+                    shadow_hits = shadow_hits + (1.0 - blender_blood.math3d.clamp_f64(st_lum, 0.0, 1.0))
                 }
                 let sh = if total_l > 0.0 { (shadow_hits / total_l) * 0.55 * floor_fade } else { 0.0 }
                 alpha = sh
@@ -1622,7 +1887,7 @@ priv fn trace_path(
 
         // Next Event Estimation (direct soft area lights + soft contact shadows)
         let direct = eval_direct_lights(
-            nodes, tris, lights, hit_p, n, wo, albedo, metallic, roughness, coat_w, coat_r, mut rng, bias,
+            nodes, tris, sc, extras, srgb_lut, lights, hit_p, n, wo, albedo, metallic, roughness, coat_w, coat_r, mut rng, bias,
         )
         if is_floor && bounce == 0u32 {
             // Smoothly blend the studio floor into the backdrop with zero hard disc seam
@@ -2640,12 +2905,40 @@ pub fn extract_glb_extras(
                     ext.normal_tex_idx = tex_to_img[tid.to_u64()]
                 }
             }
+            let amode_str = try { mo.str_or("alphaMode", "OPAQUE")? } catch { std.json.Bad { .. } => "OPAQUE" }
+            let amode_low = blender_blood.cli.to_ascii_lower(amode_str.trim())
+            ext.alpha_mode = if amode_low == "mask" {
+                1u32
+            } else if amode_low == "blend" {
+                2u32
+            } else {
+                0u32
+            }
+            ext.alpha_cutoff = blender_blood.math3d.clamp_f64(
+                try { mo.f64_or("alphaCutoff", 0.5)? } catch { std.json.Bad { .. } => 0.5 },
+                0.0, 1.0,
+            )
+            ext.double_sided = try { mo.bool_or("doubleSided", false)? } catch { std.json.Bad { .. } => false }
             let exts_opt: Option<std.json.Cursor> = try { mo.opt_field("extensions")? } catch { std.json.Bad { .. } => Option.None }
             if exts_opt is .Some(exts) {
                 let cc_opt: Option<std.json.Cursor> = try { exts.opt_field("KHR_materials_clearcoat")? } catch { std.json.Bad { .. } => Option.None }
                 if cc_opt is .Some(cc) {
                     ext.coat_weight = try { cc.f64_or("clearcoatFactor", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
                     ext.coat_roughness = try { cc.f64_or("clearcoatRoughnessFactor", 0.08)? } catch { std.json.Bad { .. } => 0.08 }
+                }
+                let tr_opt: Option<std.json.Cursor> = try { exts.opt_field("KHR_materials_transmission")? } catch { std.json.Bad { .. } => Option.None }
+                if tr_opt is .Some(tr) {
+                    ext.transmission = blender_blood.math3d.clamp_f64(
+                        try { tr.f64_or("transmissionFactor", 0.0)? } catch { std.json.Bad { .. } => 0.0 },
+                        0.0, 1.0,
+                    )
+                }
+                let ior_opt: Option<std.json.Cursor> = try { exts.opt_field("KHR_materials_ior")? } catch { std.json.Bad { .. } => Option.None }
+                if ior_opt is .Some(ior_o) {
+                    ext.ior = blender_blood.math3d.clamp_f64(
+                        try { ior_o.f64_or("ior", 1.5)? } catch { std.json.Bad { .. } => 1.5 },
+                        1.0, 4.0,
+                    )
                 }
             }
             extras.mat_exts.push(ext)

@@ -9,6 +9,11 @@ pub struct Material {
     pub emissive: [f64; 3],
     pub has_base_color_tex: bool,
     pub texture_name: str,
+    pub alpha_mode: u32,    // 0 = OPAQUE, 1 = MASK, 2 = BLEND
+    pub alpha_cutoff: f64,  // default 0.5 for MASK
+    pub double_sided: bool,
+    pub transmission: f64,  // KHR_materials_transmission.transmissionFactor (0..1)
+    pub ior: f64,           // KHR_materials_ior.ior (default 1.5)
 }
 
 pub fn Material.default_named(name: str) -> Material {
@@ -20,6 +25,11 @@ pub fn Material.default_named(name: str) -> Material {
         emissive: [0.0, 0.0, 0.0],
         has_base_color_tex: false,
         texture_name: "",
+        alpha_mode: 0u32,
+        alpha_cutoff: 0.5,
+        double_sided: false,
+        transmission: 0.0,
+        ior: 1.5,
     }
 }
 
@@ -32,6 +42,11 @@ pub fn Material.clone_mat(m: Material) -> Material {
         emissive: m.emissive,
         has_base_color_tex: m.has_base_color_tex,
         texture_name: m.texture_name.clone(),
+        alpha_mode: m.alpha_mode,
+        alpha_cutoff: m.alpha_cutoff,
+        double_sided: m.double_sided,
+        transmission: m.transmission,
+        ior: m.ior,
     }
 }
 

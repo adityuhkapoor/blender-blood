@@ -7,7 +7,7 @@
 
 #define BB_NODE_FLOATS 8u
 #define BB_TRI_FLOATS 24u
-#define BB_MAT_FLOATS 12u
+#define BB_MAT_FLOATS 16u
 #define BB_LIGHT_FLOATS 20u
 #define BB_FLAG_TRANSPARENT 1u
 #define BB_FLAG_FLOOR 4u
