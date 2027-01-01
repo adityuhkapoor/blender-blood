@@ -794,7 +794,9 @@ priv fn parse_gltf_json_and_buffers_ex(
                     let bc = bc_in
                     let vals = try { read_f64_array_cursor(mut bc)? } catch { std.json.Bad { .. } => Vec.new<f64>() }
                     if vals.len() >= 4u64 {
-                        mat.base_color = [vals[0u64], vals[1u64], vals[2u64], vals[3u64]]
+                        mat.base_color = [vals[0u64], vals[1u64], vals[2u64], blender_blood.math3d.clamp_f64(vals[3u64], 0.0, 1.0)]
+                    } else if vals.len() == 3u64 {
+                        mat.base_color = [vals[0u64], vals[1u64], vals[2u64], 1.0]
                     }
                 }
                 mat.metallic = try { pbr.f64_or("metallicFactor", 1.0)? } catch { std.json.Bad { .. } => 1.0 }
@@ -812,6 +814,31 @@ priv fn parse_gltf_json_and_buffers_ex(
                 let vals = try { read_f64_array_cursor(mut ec)? } catch { std.json.Bad { .. } => Vec.new<f64>() }
                 if vals.len() >= 3u64 {
                     mat.emissive = [vals[0u64], vals[1u64], vals[2u64]]
+                }
+            }
+            let amode_str = try { mo.str_or("alphaMode", "OPAQUE")? } catch { std.json.Bad { .. } => "OPAQUE" }
+            let amode_low = blender_blood.cli.to_ascii_lower(amode_str.trim())
+            mat.alpha_mode = if amode_low == "mask" {
+                1u32
+            } else if amode_low == "blend" {
+                2u32
+            } else {
+                0u32
+            }
+            let acut = try { mo.f64_or("alphaCutoff", 0.5)? } catch { std.json.Bad { .. } => 0.5 }
+            mat.alpha_cutoff = blender_blood.math3d.clamp_f64(acut, 0.0, 1.0)
+            mat.double_sided = try { mo.bool_or("doubleSided", false)? } catch { std.json.Bad { .. } => false }
+            let exts_opt: Option<std.json.Cursor> = try { mo.opt_field("extensions")? } catch { std.json.Bad { .. } => Option.None }
+            if exts_opt is .Some(exts) {
+                let tr_opt: Option<std.json.Cursor> = try { exts.opt_field("KHR_materials_transmission")? } catch { std.json.Bad { .. } => Option.None }
+                if tr_opt is .Some(tr) {
+                    let tf = try { tr.f64_or("transmissionFactor", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+                    mat.transmission = blender_blood.math3d.clamp_f64(tf, 0.0, 1.0)
+                }
+                let ior_opt: Option<std.json.Cursor> = try { exts.opt_field("KHR_materials_ior")? } catch { std.json.Bad { .. } => Option.None }
+                if ior_opt is .Some(ior_o) {
+                    let iv = try { ior_o.f64_or("ior", 1.5)? } catch { std.json.Bad { .. } => 1.5 }
+                    mat.ior = blender_blood.math3d.clamp_f64(iv, 1.0, 4.0)
                 }
             }
             out.materials.push(move mat)

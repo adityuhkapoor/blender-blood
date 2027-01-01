@@ -29,8 +29,8 @@ extern "C" {
 //   [20..21] uv1.xy
 //   [22..23] uv2.xy
 //
-// Material (12 x f32 = 48 bytes):
-//   [0..3]   base_color.rgba
+// Material (16 x f32 = 64 bytes):
+//   [0..3]   base_color.rgba ([3] = opacity 0..1)
 //   [4]      metallic
 //   [5]      roughness
 //   [6]      coat_weight
@@ -39,6 +39,10 @@ extern "C" {
 //   [11]     tex_idx (-1 if untextured; 0..65535 = albedo tex index;
 //                     >= 65536 = packed (albedo, roughness):
 //                     65536 + ((rough_idx + 1) << 11) + (albedo_idx + 1))
+//   [12]     alpha_mode (0 = OPAQUE, 1 = MASK, 2 = BLEND)
+//   [13]     alpha_cutoff (default 0.5)
+//   [14]     transmission (0..1, KHR_materials_transmission)
+//   [15]     ior (default 1.5, KHR_materials_ior)
 //
 // Texture meta (4 x u32 = 16 bytes per texture):
 //   [0]      byte_offset (offset in bytes into concatenated tex_data)
@@ -91,7 +95,7 @@ extern "C" {
 
 #define BB_PT_NODE_FLOATS 8u
 #define BB_PT_TRI_FLOATS 24u
-#define BB_PT_MAT_FLOATS 12u
+#define BB_PT_MAT_FLOATS 16u
 #define BB_PT_LIGHT_FLOATS 20u
 #define BB_PT_PARAM_MIN_FLOATS 28u
 #define BB_PT_PARAM_FLOATS 32u

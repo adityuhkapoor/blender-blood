@@ -240,7 +240,7 @@ static int bb_cuda_dispatch_pt(const bb_pt_job *job) {
     size_t nodes_bytes = job->node_count > 0 ? job->node_count * BB_PT_NODE_FLOATS * sizeof(float) : sizeof(float) * 8u;
     size_t tris_bytes = job->tri_count > 0 ? job->tri_count * BB_PT_TRI_FLOATS * sizeof(float) : sizeof(float) * 24u;
     size_t tm_bytes = job->tri_count > 0 ? job->tri_count * sizeof(int32_t) : sizeof(int32_t);
-    size_t mats_bytes = job->mat_count > 0 ? job->mat_count * BB_PT_MAT_FLOATS * sizeof(float) : sizeof(float) * 12u;
+    size_t mats_bytes = job->mat_count > 0 ? job->mat_count * BB_PT_MAT_FLOATS * sizeof(float) : sizeof(float) * BB_PT_MAT_FLOATS;
     size_t lights_bytes = job->light_count > 0 ? job->light_count * BB_PT_LIGHT_FLOATS * sizeof(float) : sizeof(float) * 20u;
     size_t env_bytes = (job->env_rgb && job->env_w > 0 && job->env_h > 0)
         ? (size_t)job->env_w * (size_t)job->env_h * 3u * sizeof(float) : sizeof(float) * 3u;

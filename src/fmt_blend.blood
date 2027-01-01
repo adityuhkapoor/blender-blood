@@ -2381,6 +2381,11 @@ pub fn blend_mesh_to_mesh(
                 emissive: effective_blend_emissive(mat),
                 has_base_color_tex: !mat.base_color_image_name.is_empty(),
                 texture_name: mat.base_color_image_name.clone(),
+                alpha_mode: if mat.base_color[3u64] < 0.999 { 2u32 } else { 0u32 },
+                alpha_cutoff: 0.5,
+                double_sided: false,
+                transmission: 0.0,
+                ior: 1.5,
             })
         } else {
             m.materials.push(blender_blood.mesh.Material.default_named(mname))

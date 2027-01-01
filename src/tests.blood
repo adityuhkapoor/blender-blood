@@ -2500,7 +2500,7 @@ test "pathtrace bvh build and packed buffer layout" {
 
     let extras = blender_blood.pathtrace.PtSceneExtras.empty()
     let packed_mats = blender_blood.pathtrace.pack_materials_f32(sc, extras)
-    assert packed_mats.len() == sc.materials.len() * 12u64
+    assert packed_mats.len() == sc.materials.len() * 16u64
 
     let cam = blender_blood.render.CameraSpec.orbit(bvh.bounds, 35.0, 16.0, 36.0, 1.2)
     let lights = blender_blood.pathtrace.build_studio_lights(bvh.bounds, cam, "studio")
@@ -2639,6 +2639,11 @@ test "pathtrace normal roughness metallic texture sampling" {
         packed_mr: true,
         coat_weight: 0.6,
         coat_roughness: 0.08,
+        alpha_mode: 0u32,
+        alpha_cutoff: 0.5,
+        double_sided: false,
+        transmission: 0.0,
+        ior: 1.5,
     })
 
     let bounds = sc.compute_aabb()
@@ -4288,4 +4293,299 @@ test "blend scene evaluates shape keys and filters collections and visibility" {
         bs, false, false, Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), Map.new<str, f64>(), true, true,
     )
     assert m_all.submeshes.len() == 2u64
+}
+
+priv fn add_quad_z(
+    mut sc: blender_blood.render.RenderScene,
+    cx: f64,
+    cy: f64,
+    z: f64,
+    half: f64,
+    mat_idx: i32,
+) {
+    let base = sc.positions.len().to_u32()
+    sc.positions.push(blender_blood.math3d.Vec3.new(cx - half, cy - half, z))
+    sc.positions.push(blender_blood.math3d.Vec3.new(cx + half, cy - half, z))
+    sc.positions.push(blender_blood.math3d.Vec3.new(cx + half, cy + half, z))
+    sc.positions.push(blender_blood.math3d.Vec3.new(cx - half, cy + half, z))
+    let n = blender_blood.math3d.Vec3.new(0.0, 0.0, 1.0)
+    sc.vertex_normals.push(n); sc.vertex_normals.push(n)
+    sc.vertex_normals.push(n); sc.vertex_normals.push(n)
+    sc.vertex_uvs.push(blender_blood.math3d.Vec2.new(0.0, 0.0))
+    sc.vertex_uvs.push(blender_blood.math3d.Vec2.new(1.0, 0.0))
+    sc.vertex_uvs.push(blender_blood.math3d.Vec2.new(1.0, 1.0))
+    sc.vertex_uvs.push(blender_blood.math3d.Vec2.new(0.0, 1.0))
+    sc.indices.push(base); sc.indices.push(base + 1u32); sc.indices.push(base + 2u32)
+    sc.indices.push(base); sc.indices.push(base + 2u32); sc.indices.push(base + 3u32)
+    sc.tri_materials.push(mat_idx)
+    sc.tri_materials.push(mat_idx)
+}
+
+test "gltf parses alphaMode alphaCutoff doubleSided transmission and ior" {
+    // Build minimal glTF JSON with embedded buffer containing 1 triangle
+    let bin = std.bytes.Bytes.new()
+    blender_blood.math3d.push_f32_le(mut bin, 0.0); blender_blood.math3d.push_f32_le(mut bin, 0.0); blender_blood.math3d.push_f32_le(mut bin, 0.0)
+    blender_blood.math3d.push_f32_le(mut bin, 1.0); blender_blood.math3d.push_f32_le(mut bin, 0.0); blender_blood.math3d.push_f32_le(mut bin, 0.0)
+    blender_blood.math3d.push_f32_le(mut bin, 0.0); blender_blood.math3d.push_f32_le(mut bin, 1.0); blender_blood.math3d.push_f32_le(mut bin, 0.0)
+    let bv = bin.into_vec()
+    let b64 = std.enc.base64_str(bv.view_of(), std.enc.Base64.Standard)
+    let js = std.bytes.Bytes.new()
+    js.push_str("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":36,\"uri\":\"data:application/octet-stream;base64,")
+    js.push_str(b64)
+    js.push_str("\"}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],")
+    js.push_str("\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],")
+    js.push_str("\"materials\":[")
+    js.push_str("{\"name\":\"GlassBlend\",\"doubleSided\":true,\"alphaMode\":\"BLEND\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.4,0.6,0.8,0.22],\"metallicFactor\":0.0,\"roughnessFactor\":0.05}},")
+    js.push_str("{\"name\":\"DecalMask\",\"alphaMode\":\"MASK\",\"alphaCutoff\":0.65,\"pbrMetallicRoughness\":{\"baseColorFactor\":[1.0,1.0,1.0,0.9],\"metallicFactor\":0.0,\"roughnessFactor\":0.7}},")
+    js.push_str("{\"name\":\"CrystalTx\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.8,1.0,0.9,1.0],\"metallicFactor\":0.0,\"roughnessFactor\":0.04},\"extensions\":{\"KHR_materials_transmission\":{\"transmissionFactor\":0.92},\"KHR_materials_ior\":{\"ior\":1.52}}}")
+    js.push_str("],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"material\":0}]}],")
+    js.push_str("\"nodes\":[{\"mesh\":0}],\"scene\":0,\"scenes\":[{\"nodes\":[0]}]}")
+    let gltf_bytes = js.into_vec()
+    let mesh = blender_blood.fmt_gltf.parse_gltf_bytes(gltf_bytes.view_of(), Vec.new<Vec<u8>>())?
+    assert mesh.materials.len() == 3u64
+
+    let m0 = mesh.materials[0u64]
+    assert m0.alpha_mode == 2u32
+    assert std.f64.abs(m0.base_color[3u64] - 0.22) < 1.0e-5
+    assert m0.double_sided
+    assert std.f64.abs(m0.transmission) < 1.0e-5
+    assert std.f64.abs(m0.ior - 1.5) < 1.0e-5
+
+    let m1 = mesh.materials[1u64]
+    assert m1.alpha_mode == 1u32
+    assert std.f64.abs(m1.alpha_cutoff - 0.65) < 1.0e-5
+    assert !m1.double_sided
+
+    let m2 = mesh.materials[2u64]
+    assert m2.alpha_mode == 0u32
+    assert std.f64.abs(m2.transmission - 0.92) < 1.0e-5
+    assert std.f64.abs(m2.ior - 1.52) < 1.0e-5
+
+    let sc = blender_blood.render.RenderScene.from_mesh(mesh)
+    let packed = blender_blood.pathtrace.pack_materials_f32(sc, blender_blood.pathtrace.PtSceneExtras.empty())
+    assert packed.len() == 3u64 * 16u64
+    assert std.f64.abs(packed[3u64].to_f64() - 0.22) < 1.0e-4
+    assert std.f64.abs(packed[12u64].to_f64() - 2.0) < 1.0e-4
+    assert std.f64.abs(packed[16u64 + 12u64].to_f64() - 1.0) < 1.0e-4
+    assert std.f64.abs(packed[16u64 + 13u64].to_f64() - 0.65) < 1.0e-4
+    assert std.f64.abs(packed[32u64 + 14u64].to_f64() - 0.92) < 1.0e-4
+    assert std.f64.abs(packed[32u64 + 15u64].to_f64() - 1.52) < 1.0e-4
+}
+
+test "pathtrace glass blend mask transparency and shadow transmittance" {
+    let sc = blender_blood.render.RenderScene.new()
+    sc.flip_v = false
+
+    // Mat 0: Bright emissive red backdrop behind glass
+    let m_red = blender_blood.render.RenderMaterial.default_named("RedBack")
+    m_red.base_color = [1.0, 0.05, 0.05, 1.0]
+    m_red.emissive = [3.0, 0.05, 0.05]
+    sc.materials.push(m_red)
+
+    // Mat 1: BLEND glass (alpha 0.20, smooth)
+    let m_glass = blender_blood.render.RenderMaterial.default_named("GlassBlend")
+    m_glass.base_color = [0.6, 0.8, 1.0, 0.20]
+    m_glass.metallic = 0.0
+    m_glass.roughness = 0.04
+    m_glass.alpha = 0.20
+    m_glass.alpha_mode = 2u32
+    m_glass.transmission = 0.0
+    m_glass.ior = 1.5
+    sc.materials.push(m_glass)
+
+    // Mat 2: Opaque blocker
+    let m_opq = blender_blood.render.RenderMaterial.default_named("Opaque")
+    m_opq.base_color = [0.2, 0.2, 0.2, 1.0]
+    m_opq.alpha_mode = 0u32
+    sc.materials.push(m_opq)
+
+    // Mat 3: MASK cutout texture (left half alpha=0, right half alpha=255)
+    let mask_px = Vec.new<u8>()
+    let my: u32 = 0u32
+    while my < 4u32 {
+        let mx: u32 = 0u32
+        while mx < 4u32 {
+            if mx < 2u32 {
+                mask_px.push(255u8); mask_px.push(255u8); mask_px.push(255u8); mask_px.push(0u8)
+            } else {
+                mask_px.push(20u8); mask_px.push(20u8); mask_px.push(20u8); mask_px.push(255u8)
+            }
+            mx = mx + 1u32
+        }
+        my = my + 1u32
+    }
+    sc.textures.push(blender_blood.png_decode.RgbaImage { width: 4u32, height: 4u32, pixels: mask_px })
+    let m_mask = blender_blood.render.RenderMaterial.default_named("MaskCutout")
+    m_mask.base_color = [0.1, 0.1, 0.9, 1.0]
+    m_mask.tex_idx = 0i64
+    m_mask.alpha_mode = 1u32
+    m_mask.alpha_cutoff = 0.5
+    sc.materials.push(m_mask)
+
+    // Mat 4: KHR_materials_transmission glass (0.90)
+    let m_tx = blender_blood.render.RenderMaterial.default_named("TxGlass")
+    m_tx.base_color = [0.5, 1.0, 0.7, 1.0]
+    m_tx.metallic = 0.0
+    m_tx.roughness = 0.04
+    m_tx.transmission = 0.90
+    m_tx.ior = 1.5
+    sc.materials.push(m_tx)
+
+    // Quad layout at z = -1.0 (backdrop), z = 0.0 (test panes)
+    // x = -2.0: Red back behind BLEND glass
+    add_quad_z(mut sc, -2.0, 0.0, -1.0, 0.8, 0i32)
+    add_quad_z(mut sc, -2.0, 0.0,  0.0, 0.7, 1i32)
+    // x = 0.0: Red back behind MASK cutout (left side transparent, right side opaque)
+    add_quad_z(mut sc,  0.0, 0.0, -1.0, 0.8, 0i32)
+    add_quad_z(mut sc,  0.0, 0.0,  0.0, 0.7, 3i32)
+    // x = 2.0: Red back behind KHR_materials_transmission glass
+    add_quad_z(mut sc,  2.0, 0.0, -1.0, 0.8, 0i32)
+    add_quad_z(mut sc,  2.0, 0.0,  0.0, 0.7, 4i32)
+    // x = 4.0: Opaque shadow blocker (for transmittance test)
+    add_quad_z(mut sc,  4.0, 0.0,  0.0, 0.7, 2i32)
+
+    let bvh = blender_blood.pathtrace.build_pt_bvh(sc)
+    let extras = blender_blood.pathtrace.PtSceneExtras.empty()
+    let lut = Vec.with_capacity<f64>(256u64)
+    let li: u64 = 0u64
+    while li < 256u64 {
+        lut.push(blender_blood.math3d.srgb_u8_to_linear(li.to_u8()))
+        li = li + 1u64
+    }
+    let fwd = blender_blood.math3d.Vec3.new(0.0, 0.0, -1.0)
+    // Shadow transmittance through BLEND glass (alpha 0.20) => ~0.80
+    let t_blend = blender_blood.pathtrace.trace_shadow_transmittance(
+        bvh.nodes.view_of(), bvh.tris.view_of(), sc, extras, lut.view_of(),
+        blender_blood.math3d.Vec3.new(-2.0, 0.0, 1.0), fwd, 1.0e-4, 1.5,
+    )
+    assert t_blend.x > 0.70 && t_blend.y > 0.70 && t_blend.z > 0.70
+    // Shadow transmittance through KHR_materials_transmission (0.90) => ~0.90
+    let t_tx = blender_blood.pathtrace.trace_shadow_transmittance(
+        bvh.nodes.view_of(), bvh.tris.view_of(), sc, extras, lut.view_of(),
+        blender_blood.math3d.Vec3.new(2.0, 0.0, 1.0), fwd, 1.0e-4, 1.5,
+    )
+    assert t_tx.x > 0.80 && t_tx.y > 0.85 && t_tx.z > 0.80
+    // Shadow transmittance through MASK cutout: left transparent = 1.0, right opaque = 0.0
+    let t_mask_open = blender_blood.pathtrace.trace_shadow_transmittance(
+        bvh.nodes.view_of(), bvh.tris.view_of(), sc, extras, lut.view_of(),
+        blender_blood.math3d.Vec3.new(-0.4, 0.0, 1.0), fwd, 1.0e-4, 1.5,
+    )
+    assert t_mask_open.x > 0.99
+    let t_mask_solid = blender_blood.pathtrace.trace_shadow_transmittance(
+        bvh.nodes.view_of(), bvh.tris.view_of(), sc, extras, lut.view_of(),
+        blender_blood.math3d.Vec3.new(0.4, 0.0, 1.0), fwd, 1.0e-4, 1.5,
+    )
+    assert t_mask_solid.x < 0.01
+    // Shadow transmittance through opaque quad == 0.0
+    let t_opq = blender_blood.pathtrace.trace_shadow_transmittance(
+        bvh.nodes.view_of(), bvh.tris.view_of(), sc, extras, lut.view_of(),
+        blender_blood.math3d.Vec3.new(4.0, 0.0, 1.0), fwd, 1.0e-4, 1.5,
+    )
+    assert t_opq.x < 0.01
+
+    // Pure-Blood path-trace render check: red backdrop clearly visible through BLEND glass
+    let cam = blender_blood.render.CameraSpec {
+        eye: blender_blood.math3d.Vec3.new(-2.0, 0.0, 2.5),
+        target: blender_blood.math3d.Vec3.new(-2.0, 0.0, 0.0),
+        up: blender_blood.math3d.VEC3_Y,
+        fov_deg: 35.0,
+        is_ortho: false,
+        ortho_scale: 1.0,
+        follow_camera_lights: true,
+        light_yaw_deg: 0.0,
+        enable_ground: false,
+        enable_shadows: true,
+        enable_ssao: false,
+        bg_top: [10u8, 10u8, 12u8],
+        bg_bot: [10u8, 10u8, 12u8],
+    }
+    let opts = blender_blood.pathtrace.PtOptions.default()
+    opts.samples = 16u32
+    opts.bounces = 3u32
+    opts.denoise = false
+    opts.enable_floor = false
+    let env = blender_blood.pathtrace.PtEnv.empty()
+    let fb = blender_blood.pathtrace.pathtrace_scene_with_env(
+        sc, cam, 16u32, 16u32, opts, env, Vec.new<blender_blood.pathtrace.AreaLight>(),
+    )
+    let c_idx = (8u64 * 16u64 + 8u64) * 4u64
+    let cr = fb.pixels[c_idx].to_u32()
+    let cg = fb.pixels[c_idx + 1u64].to_u32()
+    let cb = fb.pixels[c_idx + 2u64].to_u32()
+    assert cr > 160u32 && cr > cg + 60u32 && cr > cb + 60u32
+
+    // Native C CPU + Metal GPU parity check (if Metal available)
+    let nodes = blender_blood.pathtrace.pack_bvh_nodes_f32(bvh)
+    let (tris, tri_mats) = blender_blood.pathtrace.pack_bvh_tris_f32(bvh)
+    let mats = blender_blood.pathtrace.pack_materials_f32(sc, extras)
+    let tdata = Vec.new<u8>()
+    let tmeta = Vec.new<u32>()
+    for b in sc.textures[0u64].pixels { tdata.push(b) }
+    tmeta.push(0u32); tmeta.push(4u32); tmeta.push(4u32); tmeta.push(0u32)
+    let lights_f = Vec.new<f32>()
+    let env_f = Vec.new<f32>()
+    let params = blender_blood.render_backend.pack_pt_params(
+        blender_blood.math3d.Vec3.new(-2.0, 0.0, 2.5),
+        blender_blood.math3d.Vec3.new(-2.0, 0.0, 0.0),
+        blender_blood.math3d.VEC3_Y,
+        35.0, 16u32, 16u32, 16u32, 3u32, 42u32,
+        1.0, 1.0, 0.0, -10.0, 0.3, 0.0,
+        0u32, 0u32, 0u32,
+    )
+    let out_cpu = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    provide { blender_blood.render_backend.NativeBackend } {
+        let rc_cpu = blender_blood.render_backend.trace_pt_flat_tex(
+            nodes.view_of(), tris.view_of(), tri_mats.view_of(), mats.view_of(),
+            lights_f.view_of(), env_f.view_of(), tdata.view_of(), tmeta.view_of(),
+            params.view_of(), blender_blood.render_backend.GpuBackend.Cpu, 2u32,
+            mut out_cpu.view_of_mut(),
+        )
+        assert rc_cpu == 1i32
+        assert out_cpu[c_idx].to_u32() > 160u32 && out_cpu[c_idx].to_u32() > out_cpu[c_idx + 1u64].to_u32() + 60u32
+
+        // Also test MASK cutout directly through native CPU path tracer
+        let params_mask = blender_blood.render_backend.pack_pt_params(
+            blender_blood.math3d.Vec3.new(0.0, 0.0, 2.5),
+            blender_blood.math3d.Vec3.new(0.0, 0.0, 0.0),
+            blender_blood.math3d.VEC3_Y,
+            35.0, 16u32, 16u32, 8u32, 3u32, 42u32,
+            1.0, 1.0, 0.0, -10.0, 0.3, 0.0,
+            0u32, 0u32, 0u32,
+        )
+        let out_mask = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+        let rc_mask = blender_blood.render_backend.trace_pt_flat_tex(
+            nodes.view_of(), tris.view_of(), tri_mats.view_of(), mats.view_of(),
+            lights_f.view_of(), env_f.view_of(), tdata.view_of(), tmeta.view_of(),
+            params_mask.view_of(), blender_blood.render_backend.GpuBackend.Cpu, 2u32,
+            mut out_mask.view_of_mut(),
+        )
+        assert rc_mask == 1i32
+        let open_idx = (8u64 * 16u64 + 5u64) * 4u64
+        let solid_idx = (8u64 * 16u64 + 11u64) * 4u64
+        assert out_mask[open_idx].to_u32() > 160u32
+        assert out_mask[open_idx].to_u32() > out_mask[solid_idx].to_u32() + 80u32
+
+        if blender_blood.render_backend.metal_available() {
+            let out_mtl = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+            let rc_mtl = blender_blood.render_backend.trace_pt_flat_tex(
+                nodes.view_of(), tris.view_of(), tri_mats.view_of(), mats.view_of(),
+                lights_f.view_of(), env_f.view_of(), tdata.view_of(), tmeta.view_of(),
+                params.view_of(), blender_blood.render_backend.GpuBackend.Metal, 0u32,
+                mut out_mtl.view_of_mut(),
+            )
+            assert rc_mtl == 4i32
+            assert out_mtl[c_idx].to_u32() > 160u32 && out_mtl[c_idx].to_u32() > out_mtl[c_idx + 1u64].to_u32() + 60u32
+
+            let out_mtl_mask = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+            let rc_mtl_mask = blender_blood.render_backend.trace_pt_flat_tex(
+                nodes.view_of(), tris.view_of(), tri_mats.view_of(), mats.view_of(),
+                lights_f.view_of(), env_f.view_of(), tdata.view_of(), tmeta.view_of(),
+                params_mask.view_of(), blender_blood.render_backend.GpuBackend.Metal, 0u32,
+                mut out_mtl_mask.view_of_mut(),
+            )
+            assert rc_mtl_mask == 4i32
+            assert out_mtl_mask[open_idx].to_u32() > 160u32
+            assert out_mtl_mask[open_idx].to_u32() > out_mtl_mask[solid_idx].to_u32() + 80u32
+        }
+    }
 }

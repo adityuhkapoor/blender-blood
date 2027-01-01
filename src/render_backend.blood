@@ -15,7 +15,7 @@ pub enum GpuBackend {
 
 pub const NODE_FLOATS: u64 = 8u64
 pub const TRI_FLOATS: u64 = 24u64
-pub const MAT_FLOATS: u64 = 12u64
+pub const MAT_FLOATS: u64 = 16u64
 pub const LIGHT_FLOATS: u64 = 20u64
 pub const PARAM_FLOATS: u64 = 32u64
 pub const TEX_META_INTS: u64 = 4u64
@@ -470,6 +470,10 @@ pub fn render_mesh_pt_mt(
         mats_f32.push(mat.emissive[1u64].to_f32())
         mats_f32.push(mat.emissive[2u64].to_f32())
         mats_f32.push(-1.0f32)
+        mats_f32.push(mat.alpha_mode.to_f32())
+        mats_f32.push(mat.alpha_cutoff.to_f32())
+        mats_f32.push(mat.transmission.to_f32())
+        mats_f32.push(mat.ior.to_f32())
     }
 
     let flags: u32 = 0u32

@@ -2905,6 +2905,11 @@ priv fn build_frame_render_scene(
                 coat_weight: inst.coat_weight,
                 coat_roughness: inst.coat_roughness,
                 alpha: mat.base_color[3u64],
+                alpha_mode: mat.alpha_mode,
+                alpha_cutoff: mat.alpha_cutoff,
+                double_sided: mat.double_sided,
+                transmission: mat.transmission,
+                ior: mat.ior,
             })
             mi = mi + 1u64
         }
@@ -2955,6 +2960,11 @@ priv fn build_frame_render_scene(
                 coat_weight: 0.0,
                 coat_roughness: 0.12,
                 alpha: 1.0,
+                alpha_mode: 0u32,
+                alpha_cutoff: 0.5,
+                double_sided: false,
+                transmission: 0.0,
+                ior: 1.5,
             })
         }
         let need_uv_pad = !sc.vertex_uvs.is_empty()
